@@ -44,9 +44,8 @@ const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const GI_SLICES_PER_FRAME: i32 = 8;
 /// One complete z-slice sweep updates every GI probe once.
 const GI_FRAMES_PER_SWEEP: u32 = WZ as u32 / GI_SLICES_PER_FRAME as u32;
-/// Stop GI updates when one sweep's max SH coefficient change is below this.
-const GI_CONVERGENCE_REL_ERROR: f32 = 0.014;
-const GI_REL_ERROR_SCALE: f32 = 2048.0;
+/// Fixed GI update budget. After this many complete sweeps, stop updating.
+const GI_SWEEP_COUNT: u32 = 10;
 const _: () = assert!((WZ as u32) % (GI_SLICES_PER_FRAME as u32) == 0);
 const WORDS_PER_BC_LAYER: u32 = (ATLAS_W / 4) * (ATLAS_H / 4) * 2; // 1664 BC blocks, 2 uints each
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
@@ -2486,10 +2485,6 @@ struct GiResources {
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
     update_pipeline: vk::Pipeline,
-    /// Host-visible convergence statistics written by the last gi_update sweep.
-    stats_buffer: vk::Buffer,
-    stats_memory: vk::DeviceMemory,
-    stats_ptr: *mut u32,
     /// Indexed [frame slot][history set currently used as readable input].
     compute_sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
 }
@@ -2621,21 +2616,6 @@ unsafe fn create_gi_resources(
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp.spv")),
         pipeline_layout,
     )?;
-    let stats_size = (size_of::<u32>() * 3) as u64;
-    let (stats_buffer, stats_memory) = core.create_buffer(
-        stats_size,
-        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-    )?;
-    let stats_ptr = vk_try!(
-        core.device
-            .map_memory(stats_memory, 0, stats_size, vk::MemoryMapFlags::empty()),
-        "map GI convergence stats"
-    ) as *mut u32;
-    *stats_ptr = 0;
-    *stats_ptr.add(1) = 0;
-    *stats_ptr.add(2) = 0;
-
     let mut compute_sets = [[vk::DescriptorSet::null(); 2]; MAX_FRAMES_IN_FLIGHT];
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
         for front in 0..2 {
@@ -2698,15 +2678,6 @@ unsafe fn create_gi_resources(
                 core.sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
-            write_buffer_descriptor(
-                &core.device,
-                set,
-                13,
-                vk::DescriptorType::STORAGE_BUFFER,
-                stats_buffer,
-                0,
-                stats_size,
-            );
             compute_sets[frame][front] = set;
         }
     }
@@ -2716,9 +2687,6 @@ unsafe fn create_gi_resources(
         pipeline_layout,
         copy_pipeline,
         update_pipeline,
-        stats_buffer,
-        stats_memory,
-        stats_ptr,
         compute_sets,
     })
 }
@@ -3141,7 +3109,6 @@ unsafe fn create_compute_set_layout(device: &Device) -> Result<vk::DescriptorSet
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         compute,
     ));
-    bindings.push(binding(13, vk::DescriptorType::STORAGE_BUFFER, compute));
     create_set_layout(device, &bindings)
 }
 
@@ -4285,9 +4252,9 @@ impl Renderer {
     ) -> usize {
         let dev = &self.core.device;
 
-        // Once a full sweep's maximum probe change is below the convergence
-        // threshold there is nothing left to update: skip the history copy
-        // and slice dispatch entirely. A pending reset restarts accumulation.
+        // After the fixed sweep budget is exhausted there is nothing left to
+        // update: skip the history copy and slice dispatch entirely. A pending
+        // reset restarts accumulation.
         if !gi_reset && (!gi_enabled || self.gi_converged) {
             return gi_front;
         }
@@ -4312,34 +4279,6 @@ impl Renderer {
         if !gi_enabled {
             return gi_front;
         }
-        if gi_reset || gi_slice == 0 {
-            // Reset the per-sweep maximum-change counter before recording this
-            // sweep's updates. Subsequent frames atomicMax into it.
-            barrier_memory(
-                dev,
-                cb,
-                vk::PipelineStageFlags2::ALL_COMMANDS,
-                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            );
-            dev.cmd_fill_buffer(
-                cb,
-                self.gi.stats_buffer,
-                0,
-                (size_of::<u32>() * 3) as u64,
-                0,
-            );
-            barrier_memory(
-                dev,
-                cb,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-            );
-        }
-
         let next_front = 1 - gi_front;
         let compute_set = self.gi.compute_sets[frame_slot][gi_front];
 
@@ -4467,23 +4406,6 @@ impl Renderer {
             self.gi_front = next_front;
             self.gi_slice = (self.gi_slice + GI_SLICES_PER_FRAME) % WZ;
             self.gi_frame = self.gi_frame.wrapping_add(1);
-        }
-    }
-
-    /// Reads the completed sweep's probe-change statistics. Call only after
-    /// the GPU work has been fenced.
-    fn read_gi_stats(&self) -> (f32, f32) {
-        unsafe {
-            let p = self.gi.stats_ptr;
-            let max_delta = f32::from_bits(std::ptr::read_volatile(p));
-            let sum = std::ptr::read_volatile(p.add(1));
-            let count = std::ptr::read_volatile(p.add(2));
-            let mean_rel = if count > 0 {
-                sum as f32 / (count as f32 * GI_REL_ERROR_SCALE)
-            } else {
-                0.0
-            };
-            (max_delta, mean_rel)
         }
     }
 
@@ -5112,21 +5034,10 @@ impl Renderer {
             let sweep_end = updated && self.gi_slice + GI_SLICES_PER_FRAME >= WZ;
             self.commit_gi_state(next_front);
             if sweep_end {
-                vk_try!(
-                    self.core
-                        .device
-                        .wait_for_fences(&self.in_flight, true, u64::MAX),
-                    "wait for GI convergence stats"
-                );
-                let (delta, mean_rel) = self.read_gi_stats();
-                if mean_rel <= GI_CONVERGENCE_REL_ERROR {
+                let sweeps = self.gi_frame / GI_FRAMES_PER_SWEEP;
+                if sweeps >= GI_SWEEP_COUNT {
                     self.gi_converged = true;
-                    println!(
-                        "GI converged after {} sweeps (mean relative SH change {:.5}, max delta {:.5})",
-                        self.gi_frame / GI_FRAMES_PER_SWEEP,
-                        mean_rel,
-                        delta
-                    );
+                    println!("GI finished its fixed {}-sweep budget", sweeps);
                 }
             }
         }
@@ -5336,15 +5247,10 @@ impl Renderer {
             let sweep_end = updated && self.gi_slice + GI_SLICES_PER_FRAME >= WZ;
             self.commit_gi_state(next_front);
             if sweep_end {
-                let (delta, mean_rel) = self.read_gi_stats();
-                if mean_rel <= GI_CONVERGENCE_REL_ERROR {
+                let sweeps = self.gi_frame / GI_FRAMES_PER_SWEEP;
+                if sweeps >= GI_SWEEP_COUNT {
                     self.gi_converged = true;
-                    println!(
-                        "GI converged after {} sweeps (mean relative SH change {:.5}, max delta {:.5})",
-                        self.gi_frame / GI_FRAMES_PER_SWEEP,
-                        mean_rel,
-                        delta
-                    );
+                    println!("GI finished its fixed {}-sweep budget", sweeps);
                 }
             }
         }
@@ -5426,9 +5332,6 @@ impl Drop for Renderer {
                     destroy_image(dev, img.image, img.memory, img.view);
                 }
             }
-            dev.unmap_memory(self.gi.stats_memory);
-            destroy_buffer(dev, self.gi.stats_buffer, self.gi.stats_memory);
-
             dev.destroy_pipeline(self.impostor.impostor_pipeline, None);
             dev.destroy_pipeline(self.impostor.compress_pipeline, None);
             dev.destroy_pipeline_layout(self.impostor.impostor_pipeline_layout, None);

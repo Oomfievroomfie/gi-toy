@@ -15,11 +15,6 @@ layout(set = 0, binding = 6, rgba16f) uniform image3D dst0;
 layout(set = 0, binding = 7, rgba16f) uniform image3D dst1;
 layout(set = 0, binding = 8, rgba16f) uniform image3D dst2;
 layout(set = 0, binding = 9, rgba16f) uniform image3D dst3;
-layout(set = 0, binding = 13) buffer GiStats {
-    uint maxDeltaBits;
-    uint sumRelFixed;
-    uint probeCount;
-} giStats;
 
 layout(push_constant) uniform Push {
     ivec4 range; // x = first z slice, y = slice count
@@ -157,32 +152,6 @@ void main() {
     r1 *= shrink;
     r2 *= shrink;
     r3 *= shrink;
-    vec3 d0 = abs(r0 - o0.rgb);
-    vec3 d1 = abs(r1 - o1.rgb);
-    vec3 d2 = abs(r2 - o2.rgb);
-    vec3 d3 = abs(r3 - o3.rgb);
-    float delta = max(
-        max(max(d0.x, d0.y), max(d0.z, max(d1.x, d1.y))),
-        max(max(d1.z, max(d2.x, d2.y)), max(d2.z, max(d3.x, max(d3.y, d3.z))))
-    );
-    atomicMax(giStats.maxDeltaBits, floatBitsToUint(delta));
-    // Convergence residual: RMS change of the reconstructed L1 radiance
-    // relative to the RMS signal, averaged over all updated probes. The L0
-    // and L1 SH terms use their orthogonal-sphere L2 weights.
-    vec3 e0 = d0 * SH_C0;
-    vec3 e1 = d1 * SH_C1;
-    vec3 e2 = d2 * SH_C1;
-    vec3 e3 = d3 * SH_C1;
-    float err2 = dot(e0, e0) + (dot(e1, e1) + dot(e2, e2) + dot(e3, e3)) / 3.0;
-    vec3 g0 = r0 * SH_C0;
-    vec3 g1 = r1 * SH_C1;
-    vec3 g2 = r2 * SH_C1;
-    vec3 g3 = r3 * SH_C1;
-    float signal2 = dot(g0, g0) + (dot(g1, g1) + dot(g2, g2) + dot(g3, g3)) / 3.0;
-    float relError = sqrt(err2 / max(signal2, 1e-9));
-    uint relFixed = uint(clamp(relError, 0.0, 1.0) * 2048.0 + 0.5);
-    atomicAdd(giStats.sumRelFixed, relFixed);
-    atomicAdd(giStats.probeCount, 1u);
 
     imageStore(dst0, c, vec4(r0, countNew));
     imageStore(dst1, c, vec4(r1, 0.0));
