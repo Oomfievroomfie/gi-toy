@@ -135,14 +135,18 @@ void main() {
         // The water normal comes from the surface and the reflection direction
         // is arbitrary relative to all cube-view axes. Production reflections
         // use the current GI trace mode's scene raytracer (I/IX/DDA); the
-        // debug flag forces brute-force DDA as a reference.
+        // debug flag forces brute-force DDA as a reference. Start inside the
+        // water block's metacube (the top face is the boundary at y=SEA+1), so
+        // hybrid I's local DDA covers this block; only foreign blocks use
+        // impostors.
         vec3 reflDir = reflect(-viewDir, n);
+        vec3 rayOrigin = v_pos - n * 0.05;
         bool reflectionDda = u.gi_params.w > 0.5;
         Hit rh;
         vec3 reflection;
         bool hit = reflectionDda
-            ? ddaWorld(v_pos + n * 0.05, reflDir, 500.0, rh)
-            : traceScene(v_pos + n * 0.05, reflDir, 500.0, rh);
+            ? ddaWorld(rayOrigin, reflDir, 500.0, rh)
+            : traceScene(rayOrigin, reflDir, 500.0, rh);
         if (hit) {
             reflection = shadeReflectedHit(rh, reflectionDda);
         } else {
@@ -151,7 +155,9 @@ void main() {
         if (reflectionDda) {
             col = reflection;
         } else {
-            float ndv = clamp(dot(n, viewDir), 0.0, 1.0);
+            // Schlick uses the unsigned incidence cosine; from below the
+            // surface the view vector faces the back side of the normal.
+            float ndv = abs(dot(n, viewDir));
             float f0 = 0.02;
             float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
             vec3 body = vec3(0.018, 0.060, 0.075) * (direct + indirect);
