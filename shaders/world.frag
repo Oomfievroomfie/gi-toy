@@ -109,10 +109,13 @@ void main() {
 
     // Direct sunlight. GI mode traces shadows through the impostor scene;
     // no-GI DDA-shadows mode traces them through exact voxels; no-GI
-    // unshadowed mode leaves visibility at 1.
+    // unshadowed mode leaves visibility at 1. Clean water is a specular
+    // surface: it does not receive a diffuse cast shadow on the surface
+    // plane. Occlusion of the sun appears only in its reflection ray, which
+    // is shaded by shadeReflectedHit.
     float ndl = max(dot(n, sunDir), 0.0);
     float visibility = 1.0;
-    if ((gi_enabled || dda_sun_shadows) && ndl > 0.0) {
+    if (!isWater && (gi_enabled || dda_sun_shadows) && ndl > 0.0) {
         if (u.shadow_params.x > 0.5) {
             visibility = sampleCsm(v_pos, n, ndl);
         } else {
