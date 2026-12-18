@@ -3273,6 +3273,7 @@ struct GraphicsResources {
     shadow_pipeline: vk::Pipeline,
     /// Linear HDR scene -> tonemapped/gamma-encoded presentation target.
     tonemap_pipeline: vk::Pipeline,
+    tonemap_pipeline_ray: Option<vk::Pipeline>,
     /// Indexed [frame slot][GI history set to read].
     sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
 }
@@ -3317,6 +3318,24 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
+    let tonemap_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_frag_ray.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &color_formats,
+                depth_format: vk::Format::UNDEFINED,
+                depth_test: false,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
     let sky_pipeline = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
@@ -3697,6 +3716,7 @@ unsafe fn create_graphics_resources(
         hud_pipeline,
         shadow_pipeline,
         tonemap_pipeline,
+        tonemap_pipeline_ray,
         sets,
     })
 }
@@ -5627,11 +5647,14 @@ impl Renderer {
         dev.cmd_begin_rendering(cb, &final_rendering_info);
         dev.cmd_set_viewport(cb, 0, &[viewport]);
         dev.cmd_set_scissor(cb, 0, &[scissor]);
-        dev.cmd_bind_pipeline(
-            cb,
-            vk::PipelineBindPoint::GRAPHICS,
-            self.gfx.tonemap_pipeline,
-        );
+        let tonemap_pipeline = if self.trace_mode == TraceMode::Raycast {
+            self.gfx
+                .tonemap_pipeline_ray
+                .unwrap_or(self.gfx.tonemap_pipeline)
+        } else {
+            self.gfx.tonemap_pipeline
+        };
+        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, tonemap_pipeline);
         dev.cmd_bind_descriptor_sets(
             cb,
             vk::PipelineBindPoint::GRAPHICS,
@@ -6369,6 +6392,9 @@ impl Drop for Renderer {
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
             dev.destroy_pipeline(self.gfx.tonemap_pipeline, None);
+            if let Some(pipeline) = self.gfx.tonemap_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
             dev.destroy_pipeline_layout(self.gfx.pipeline_layout, None);
             for i in 0..MAX_FRAMES_IN_FLIGHT {
                 dev.unmap_memory(self.billboards.memories[i]);

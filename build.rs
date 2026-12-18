@@ -177,6 +177,7 @@ fn main() {
         ("gi_update.comp", "gi_update_comp_ray.spv"),
         ("world.frag", "world_frag_ray.spv"),
         ("billboard.frag", "billboard_frag_ray.spv"),
+        ("tonemap.frag", "tonemap_frag_ray.spv"),
     ] {
         let input = shader_dir.join(src);
         let output = out_dir.join(dst);
