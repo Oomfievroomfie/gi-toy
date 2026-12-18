@@ -92,7 +92,8 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
 // forceDda is used only by the brute-force reflection debug reference.
 vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
-    bool exactTrace = forceDda || int(u.gi_params.z + 0.5) == 1;
+    int traceType = int(u.gi_params.z + 0.5);
+    bool exactTrace = forceDda || traceType == 1 || traceType == 3;
     // In impostor ray space the estimated hit normal is less reliable than
     // the incoming reflection ray direction. Bias toward the medium the ray
     // came from for the sun/GI lookups, and push reflected-hit shadow rays
@@ -103,7 +104,6 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     float lighting_mode = LIGHTING_MODE;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
     bool dda_sun_shadows = lighting_mode > 1.5;
-    int traceType = int(u.gi_params.z + 0.5);
     bool impostorTrace = traceType == 0 || traceType == 2;
     int sunViewHint = (gi_enabled && !exactTrace && !USE_CSM && impostorTrace)
         ? viewLookup(sunDir)
