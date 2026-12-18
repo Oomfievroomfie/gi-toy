@@ -45,7 +45,7 @@ const GI_SLICES_PER_FRAME: i32 = 8;
 /// One complete z-slice sweep updates every GI probe once.
 const GI_FRAMES_PER_SWEEP: u32 = WZ as u32 / GI_SLICES_PER_FRAME as u32;
 /// Fixed GI update budget. After this many complete sweeps, stop updating.
-const GI_SWEEP_COUNT: u32 = 10;
+const GI_SWEEP_COUNT: u32 = 16;
 const _: () = assert!((WZ as u32) % (GI_SLICES_PER_FRAME as u32) == 0);
 const WORDS_PER_BC_LAYER: u32 = (ATLAS_W / 4) * (ATLAS_H / 4) * 2; // 1664 BC blocks, 2 uints each
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;

@@ -7,6 +7,7 @@
 mod app;
 mod vk;
 
+use gitoy::views::{CLASSIC_VIEW_COUNT, VIEW_COUNT};
 use glam::Vec3;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -259,7 +260,11 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     renderer.set_trace_mode(opts.trace_mode);
     renderer.set_csm_enabled(opts.csm);
     renderer.set_reflection_dda_debug(opts.reflection_dda_debug);
-    renderer.set_impostor_view_count(if opts.views26 { 26 } else { 34 });
+    renderer.set_impostor_view_count(if opts.views26 {
+        CLASSIC_VIEW_COUNT
+    } else {
+        VIEW_COUNT
+    });
 
     let (eye, yaw, pitch) = match opts.camera {
         Some(c) => (c.eye, c.yaw, c.pitch),

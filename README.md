@@ -93,7 +93,7 @@ Press `V` in the window to cycle the view: mesh → impostor billboard debug →
 
 ![Impostor billboard debug view](docs/impostor_billboards.png)
 
-For every non-empty 8³ metacube the CPU builds one billboard quad lying in the image plane of the cube-direction view whose normal is closest to the direction toward the camera. The fragment shader:
+For every non-empty 8³ metacube the CPU builds one billboard quad lying in the image plane of the active view-set direction whose normal is closest to the direction toward the camera. The fragment shader:
 
 1. samples that cube's 32 × 32 BC1 color and BC4 depth texels for the selected view,
 2. discards empty depth texels,
@@ -118,7 +118,7 @@ The remaining cracks between neighboring billboards are inherent to this coarse 
 
 For every metacube with geometry:
 
-- 34 orthographic views (`src/views.rs`): the 18 cube directions with a nonzero Y component, plus the 8 horizontal face/edge directions each split into up/down 15°-tilted directions. They are tiled 17 × 2 in the left 544 × 64 half-layer. The classic 26-view set is packed into the right half; each set's GI view-direction weights are approximate spherical Voronoi solid angles. At runtime `N` / `--views26` switches the active half and resets GI.
+- 34 orthographic views (`src/views.rs`): the 18 cube directions with a nonzero Y component, plus the 8 horizontal face/edge directions each split into up/down 15°-tilted directions. They are tiled 17 × 2 in the left 544 × 64 half-layer. The classic 26-view set is packed into the right half; each set's GI view-direction weights are approximate spherical Voronoi solid angles normalized to sum to 4π. At runtime `N` / `--views26` switches the active half and resets GI.
 - This experiment keeps worst-case nearest-view coverage at about 27.4° (sampled against the previous 27.6° 26-view set) while adding horizontal-view redundancy.
 - A graphics pipeline rasterizes the cube's exposed voxel faces into an `R8G8B8A8_UNORM` color target and an `R32_SFLOAT` depth target with a `D32_SFLOAT` hardware depth buffer. The projection accounts for Vulkan's top-left framebuffer / y-down NDC.
 - A compute shader (`shaders/compress.comp`) encodes each 4 × 4 block into a BC1 color block and a BC4 depth block in storage buffers. Empty color texels use BC1's transparent cutout (alpha 0); mixed/empty blocks therefore use BC1's 3-color + transparent mode.
@@ -132,14 +132,14 @@ Impostor generation is incremental during regular rendering: after filling every
 
 `shaders/common.glsl` implements the shared raytracer used by GI and sun shadows. `B` cycles three trace types (and switching clears GI history so the field is rebuilt):
 
-- **DDA**: exact voxel DDA through the whole world for GI, sun-shadow and water-reflection rays; ground-truth/debug reference (`--dda-debug` headless). Empty 8³ metacubes carry an occupancy quick-out flag used by pure DDA and by the impostor tracer (which skips view selection and atlas lookups for empty cubes). As a conventional DDA GI reference it shoots 16 uniformly random probe-ray directions per update, not the view-aligned cube directions used by I/IX.
+- **DDA**: exact voxel DDA through the whole world for GI, sun-shadow and water-reflection rays; ground-truth/debug reference (`--dda-debug` headless). Empty 8³ metacubes carry an occupancy quick-out flag used by pure DDA and by the impostor tracer (which skips view selection and atlas lookups for empty cubes). As a conventional DDA GI reference it shoots 16 uniformly random probe-ray directions per update, not the active view-aligned directions used by I/IX.
 - **I** (default): hybrid — exact DDA inside the ray's origin metacube, impostor views for every following cube.
 - **IX**: impostor views for every non-empty cube, including the origin cube. There is no intra-cell DDA in this mode, so near-surface hits and self-shadowing get the full impostor error (`--ix` headless). For a same-cell ray whose source-side view is blocked by a surface behind the origin, the tracer also checks the opposite impostor's depth at the point: if solid lies between that point and the outside along the ray, the ray is treated as immediately blocked; if the point can still access the outside, the ray continues normally. This uses the impostor atlases plus the occupancy quick-out (no voxel fill counts or DDA).
 
 - In the default I mode, a ray inside its origin metacube is traced exactly with voxel DDA. DDA mode does this for the whole ray; IX mode does not use DDA at all.
-- Empty impostor depth texels are filled from the nearest actually valid texel in the whole 32×32 view tile (not just the 4×4 compression block). Non-view-aligned sampling uses that filled depth to reproject the lookup first, then tests the cutout at the displaced position so empty/populated edges move with the depth; this single-step (non-POM) mapping is shared by GI tracing and the billboard debug view. View-aligned (cube-direction) rays are exact orthographic rays and skip the reprojection step.
+- Empty impostor depth texels are filled from the nearest actually valid texel in the whole 32×32 view tile (not just the 4×4 compression block). Non-view-aligned sampling uses that filled depth to reproject the lookup first, then tests the cutout at the displaced position so empty/populated edges move with the depth; this single-step (non-POM) mapping is shared by GI tracing and the billboard debug view. View-aligned (exact active view direction) rays are exact orthographic rays and skip the reprojection step.
 - Once the ray leaves the origin cube, each metacube it crosses is tested by sampling its impostor:
-  - choose the cube-direction view whose normal best opposes the ray (`max dot(n, -dir)`),
+- choose the active view-set view whose normal best opposes the ray (`max dot(n, -dir)`),
   - read one BC1 color texel (whose alpha is the coverage cutout) and, only for covered texels, one BC4 depth texel chosen from the ray's absolute orientation after a depth-based lookup shift,
   - decode the surface depth, reject it when it lies outside the cube's ray interval by more than the tolerance below, and reconstruct a shading normal from the depth gradient. Cut-out neighbors in the gradient fall back to the center depth.
 - The lookup shift is a single basic displacement step (non-POM): the first depth sample estimates the surface position along the ray, the lookup is moved to that projected position, and the final sample is taken there.
@@ -169,7 +169,7 @@ No ray-tracing hardware or RT extensions are used.
     - indirect light from the previous frame's probe field, sampled trilinearly at the hit point and projected onto the hit normal.
   - The result is projected into L1 SH (with the 4π measure factor), then blended into the probe with `alpha = 1 / (count + 1)` until the probe reaches 128 samples. Probes at 128 are skipped by `gi_update.comp`.
   - After blending, the L1 coefficients are constrained to keep the reconstructed radiance nonnegative: `|L1| <= L0 * Y0 / Y1`. An unconstrained L1 projection of a bright, localized patch develops a negative lobe (SH ringing), which shows up as a black ring around the patch and grows as the GI converges.
-- GI runs for a fixed **10 sweeps** (16 frames per sweep at 8 slices per frame). After the tenth sweep completes, the history copy and slice-update dispatches are skipped entirely. There is no convergence threshold or probe-statistics readback. A reset, lighting-mode change, or trace-type change restarts accumulation and updates.
+- GI runs for a fixed **16 sweeps** (16 frames per sweep at 8 slices per frame). After the sixteenth sweep completes, the history copy and slice-update dispatches are skipped entirely. There is no convergence threshold or probe-statistics readback. A reset, lighting-mode change, or trace-type change restarts accumulation and updates.
 - While either billboard debug view (`V` / `--impostor-debug` / `--impostor-lit-debug`) is active, GI updates are paused. The plain debug mode also skips the CSM shadow pass; the lit debug mode runs the CSM shadow pass when CSM is enabled so its rendered normals receive the current sun shadows. GI state/history is frozen and resumes when the debug view is left.
 - With GI on, terrain fragments add direct sun (ray-traced shadow, or CSM when `M`/`--csm` is enabled) plus the trilinearly interpolated indirect SH field. Visible only after a few frames as the ping-pong sweeps through the world; `R` clears history.
 - With GI off there are two fallback modes. Both use a hemisphere ambient gradient (cool sky ambient on upward faces blending to warm ground bounce on downward faces) and skip GI lookups. **No GI, no shadows** (`--gi-off`, or `G` once from GI) leaves direct sun unshadowed. **No GI, DDA shadows** (`--dda-shadows`, or `G` again) shadows direct sun with exact voxel DDA instead of impostors. Leaving GI clears both ping-pong history sets, so returning to GI restarts accumulation from zero; the GI history stays cleared while cycling through the two no-GI modes.
@@ -218,4 +218,4 @@ docs/              README screenshots
 - No water, transparency, entities, or physics; this is a noclip fly-through demo.
 - World seed is fixed. Framebuffer images use manual gamma; the swapchain format is chosen as UNORM.
 - The window path currently uses a Win32 surface (with `raw-window-handle`); Linux/macOS window support would need the corresponding surface extensions.
-- The default headless frame count covers incremental impostor generation plus the fixed 10-sweep GI budget.
+- The default headless frame count covers incremental impostor generation plus the fixed 16-sweep GI budget.
