@@ -16,6 +16,7 @@ use ash::khr;
 use ash::vk;
 use ash::{Device, Entry, Instance};
 use bytemuck::{Pod, Zeroable};
+use gitoy::blocks::WATER_LAYER;
 use gitoy::mesh::{
     build_impostor_mesh, build_world_mesh, ImpostorRange, ImpostorVertex, WorldVertex,
 };
@@ -1358,6 +1359,7 @@ struct SceneResources {
     world_vb: vk::Buffer,
     world_vb_memory: vk::DeviceMemory,
     world_vertex_count: u32,
+    shadow_vertex_count: u32,
 }
 
 unsafe fn create_scene_resources(
@@ -1495,6 +1497,12 @@ unsafe fn create_scene_resources(
         bytemuck::cast_slice(world_mesh),
         vk::BufferUsageFlags::VERTEX_BUFFER,
     )?;
+    // Water quads are appended after the opaque terrain mesh. The shadow pass
+    // must stop before them.
+    let shadow_vertex_count = world_mesh
+        .iter()
+        .take_while(|v| v.layer != WATER_LAYER as f32)
+        .count() as u32;
 
     Ok(SceneResources {
         scene_buffers,
@@ -1508,6 +1516,7 @@ unsafe fn create_scene_resources(
         world_vb,
         world_vb_memory,
         world_vertex_count: world_mesh.len() as u32,
+        shadow_vertex_count,
     })
 }
 
@@ -4140,7 +4149,7 @@ impl Renderer {
                 0,
                 bytemuck::cast_slice(&cols),
             );
-            dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
+            dev.cmd_draw(cb, self.scene.shadow_vertex_count, 1, 0, 0);
             dev.cmd_end_rendering(cb);
         }
         barrier_image(
