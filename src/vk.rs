@@ -313,10 +313,22 @@ fn compute_csm_cascades(eye: Vec3) -> CsmCascades {
         // fit depends only on camera position and the sun direction, never on
         // yaw/pitch/aspect, so rotating the view cannot change the shadow fit.
         let radius = splits[i];
-        let light_eye = eye + sun_dir * (radius + 1.0);
+        // Put the light eye beyond the whole shadowed world instead of only
+        // immediately outside the receiver sphere. The orthographic XY box is
+        // still tight around the receiver sphere, but the near/far depth range
+        // must also contain casters between the receivers and the sun. At low
+        // elevations deep underground those casters are much farther away
+        // than `radius`, so clipping them caused CSM light leaks.
+        let light_eye = eye + sun_dir * (SHADOW_FAR + 1.0);
         let light_view = Mat4::look_at_rh(light_eye, eye, Vec3::Y);
-        let light_proj =
-            Mat4::orthographic_rh(-radius, radius, -radius, radius, 1.0, 2.0 * radius + 2.0);
+        let light_proj = Mat4::orthographic_rh(
+            -radius,
+            radius,
+            -radius,
+            radius,
+            0.05,
+            SHADOW_FAR + 1.0 + radius,
+        );
         vps[i] = light_proj * light_view;
     }
     CsmCascades { vps, splits }
