@@ -29,8 +29,7 @@ layout(location = 2) in vec2 v_uv;
 layout(location = 3) flat in float v_layer;
 
 layout(location = 0) out vec4 out_color;
-layout(location = 1) out vec4 out_water_aux;
-layout(location = 2) out float out_water_depth;
+layout(location = 1) out float out_water_depth;
 
 float sampleCsm(vec3 pos, vec3 n, float ndl) {
     // Cascades are isotropic spheres around the camera: selection uses radial
@@ -216,81 +215,16 @@ void main() {
         indirect = hemisphereAmbient(n);
     }
 
-    vec3 col;
-    float outAlpha = 1.0;
-    out_water_aux = vec4(0.0);
-    out_water_depth = 1e30;
     if (shadeWater) {
-        // The water normal comes from the surface and the reflection direction
-        // is arbitrary relative to all cube-view axes. Production reflections
-        // use the current GI trace mode's scene raytracer (I/IX/DDA); the
-        // debug flag forces brute-force DDA as a reference. The water top is
-        // exactly on a metacube boundary, so pick the starting side from the
-        // viewer's side: upward reflection rays start in the cube above the
-        // water, downward rays (underwater view) start in the cube below.
-        vec3 reflDir = reflect(-viewDir, n);
-        float ndv = abs(dot(n, viewDir));
-        float viewSide = dot(n, viewDir) >= 0.0 ? 1.0 : -1.0;
-        vec3 rayOrigin = v_pos + n * (viewSide * 0.05);
-#ifdef FIXED_REFLECTION_DDA
-        const bool reflectionDda = FIXED_REFLECTION_DDA > 0;
-#else
-        bool reflectionDda = u.gi_params.w > 0.5;
-#endif
-        int reflViewHint = (!reflectionDda && impostorTrace) ? viewLookup(reflDir) : -1;
-        Hit rh;
-        vec3 reflection;
-        bool hit = reflectionDda
-            ? ddaWorld(rayOrigin, reflDir, 500.0, rh)
-            : traceSceneHint(rayOrigin, reflDir, 500.0, reflViewHint, false, rh);
-        if (hit) {
-            reflection = shadeReflectedHit(rh, reflectionDda, reflDir);
-        } else {
-            reflection = skyRadiance(reflDir);
-        }
-        // Schlick uses the unsigned incidence cosine; from below the
-        // surface the view vector faces the back side of the normal.
-        float f0 = 0.02;
-        float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
-        // Directional sun specular: Beckmann NDF with separable Smith
-        // masking-shadowing, evaluated from the same H/V/L geometry as the
-        // world reflection. This is the only term the water surface's own
-        // visibility is allowed to shadow.
-        float alpha = 0.01;
-        vec3 halfSum = viewDir + sunDir;
-        float halfLen = length(halfSum);
-        vec3 halfDir = halfLen > 1e-6 ? halfSum / halfLen : n;
-        float ndh = max(dot(n, halfDir), 0.0);
-        float D = ndh > 1e-4 ? distBeckmann(ndh, alpha) : 0.0;
-        float geo = geoSmithBeckmann(n, viewDir, sunDir, alpha);
-        float specFresnel = f0 + (1.0 - f0)
-            * pow(1.0 - clamp(dot(viewDir, halfDir), 0.0, 1.0), 5.0);
-        float sunGlint = specFresnel * D * geo * visibility;
-        vec3 sunSpec = u.sun_color.rgb * sunGlint;
-        // The diffuse body is lit by the GI field (or the non-GI ambient
-        // fallback), so GI occlusion affects the diffuse part; direct cast
-        // shadow still does not apply to the surface plane.
-        vec3 body = vec3(0.018, 0.060, 0.075) * indirect;
-        // A small absorption-term opacity keeps the water tinted while
-        // the rest of the Fresnel energy is transmitted from the already
-        // rendered underwater terrain through alpha blending.
-        float bodyOpacity = 0.22;
-        outAlpha = fresnel + (1.0 - fresnel) * bodyOpacity;
-        col = (reflection * fresnel
-            + body * (1.0 - fresnel) * bodyOpacity
-            + sunSpec) / max(outAlpha, 1e-4);
-
-        float surfaceDist = distance(u.camera_pos.xyz, v_pos);
-        // GI-lit blue-green in-scatter. The final water post-process applies
-        // the exponential depth transmittance using the world/water gbuffers.
-        vec3 fogLight = indirect + direct * 0.4;
-        vec3 fogColor = vec3(0.055, 0.20, 0.30) * fogLight;
-        out_water_aux = vec4(fogColor, 1.0);
-        out_water_depth = surfaceDist;
-    } else {
-        col = albedo * (direct + indirect);
+        // Water G-buffer: only surface normal and linear camera distance.
+        // All water color, reflection, fog and compositing are done in the
+        // fullscreen composition pass after both gbuffers are complete.
+        out_color = vec4(normalize(n), 1.0);
+        out_water_depth = distance(u.camera_pos.xyz, v_pos);
+        return;
     }
+    vec3 col = albedo * (direct + indirect);
     col *= u.gi_params.x;
-    out_water_aux.rgb *= u.gi_params.x;
-    out_color = vec4(col * outAlpha, outAlpha);
+    out_water_depth = 0.0;
+    out_color = vec4(col, 1.0);
 }

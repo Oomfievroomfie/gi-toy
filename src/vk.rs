@@ -936,12 +936,9 @@ struct Swapchain {
 }
 
 struct WaterGbuffer {
-    color_image: vk::Image,
-    color_memory: vk::DeviceMemory,
-    color_view: vk::ImageView,
-    aux_image: vk::Image,
-    aux_memory: vk::DeviceMemory,
-    aux_view: vk::ImageView,
+    normal_image: vk::Image,
+    normal_memory: vk::DeviceMemory,
+    normal_view: vk::ImageView,
     depth_image: vk::Image,
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
@@ -949,10 +946,8 @@ struct WaterGbuffer {
 
 #[derive(Clone, Copy)]
 struct WaterHandles {
-    color_image: vk::Image,
-    color_view: vk::ImageView,
-    aux_image: vk::Image,
-    aux_view: vk::ImageView,
+    normal_image: vk::Image,
+    normal_view: vk::ImageView,
     depth_image: vk::Image,
     depth_view: vk::ImageView,
 }
@@ -960,10 +955,8 @@ struct WaterHandles {
 impl WaterGbuffer {
     fn handles(&self) -> WaterHandles {
         WaterHandles {
-            color_image: self.color_image,
-            color_view: self.color_view,
-            aux_image: self.aux_image,
-            aux_view: self.aux_view,
+            normal_image: self.normal_image,
+            normal_view: self.normal_view,
             depth_image: self.depth_image,
             depth_view: self.depth_view,
         }
@@ -981,7 +974,7 @@ unsafe fn create_water_gbuffer(
         depth: 1,
     };
     let color_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
-    let (color_image, color_memory) = core.create_image(
+    let (normal_image, normal_memory) = core.create_image(
         vk::ImageType::TYPE_2D,
         HDR_SCENE_FORMAT,
         extent,
@@ -990,25 +983,8 @@ unsafe fn create_water_gbuffer(
         vk::ImageTiling::OPTIMAL,
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
     )?;
-    let color_view = core.create_image_view(
-        color_image,
-        vk::ImageViewType::TYPE_2D,
-        HDR_SCENE_FORMAT,
-        vk::ImageAspectFlags::COLOR,
-        0,
-        1,
-    )?;
-    let (aux_image, aux_memory) = core.create_image(
-        vk::ImageType::TYPE_2D,
-        HDR_SCENE_FORMAT,
-        extent,
-        1,
-        color_usage,
-        vk::ImageTiling::OPTIMAL,
-        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-    )?;
-    let aux_view = core.create_image_view(
-        aux_image,
+    let normal_view = core.create_image_view(
+        normal_image,
         vk::ImageViewType::TYPE_2D,
         HDR_SCENE_FORMAT,
         vk::ImageAspectFlags::COLOR,
@@ -1033,7 +1009,7 @@ unsafe fn create_water_gbuffer(
         1,
     )?;
     core.one_time(|device, cb| {
-        for image in [color_image, aux_image, depth_image] {
+        for image in [normal_image, depth_image] {
             barrier_image(
                 device,
                 cb,
@@ -1049,12 +1025,9 @@ unsafe fn create_water_gbuffer(
         }
     })?;
     Ok(WaterGbuffer {
-        color_image,
-        color_memory,
-        color_view,
-        aux_image,
-        aux_memory,
-        aux_view,
+        normal_image,
+        normal_memory,
+        normal_view,
         depth_image,
         depth_memory,
         depth_view,
@@ -1062,12 +1035,9 @@ unsafe fn create_water_gbuffer(
 }
 
 unsafe fn destroy_water_gbuffer(core: &VkCore, water: &WaterGbuffer) {
-    core.device.destroy_image_view(water.color_view, None);
-    core.device.destroy_image(water.color_image, None);
-    core.device.free_memory(water.color_memory, None);
-    core.device.destroy_image_view(water.aux_view, None);
-    core.device.destroy_image(water.aux_image, None);
-    core.device.free_memory(water.aux_memory, None);
+    core.device.destroy_image_view(water.normal_view, None);
+    core.device.destroy_image(water.normal_image, None);
+    core.device.free_memory(water.normal_memory, None);
     core.device.destroy_image_view(water.depth_view, None);
     core.device.destroy_image(water.depth_image, None);
     core.device.free_memory(water.depth_memory, None);
@@ -3320,7 +3290,7 @@ unsafe fn create_graphics_resources(
     );
 
     let color_formats = [swapchain_format];
-    let water_color_formats = [HDR_SCENE_FORMAT, HDR_SCENE_FORMAT, vk::Format::R32_SFLOAT];
+    let water_color_formats = [HDR_SCENE_FORMAT, vk::Format::R32_SFLOAT];
     let tonemap_pipeline = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
@@ -3747,7 +3717,7 @@ unsafe fn create_gfx_set_layout(
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         frag,
     ));
-    for b in [11, 12, 16, 17] {
+    for b in [11, 12, 16] {
         bindings.push(binding(b, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag));
     }
     if ray_query_supported {
@@ -4022,8 +3992,7 @@ unsafe fn write_target_gfx_descriptors(
     sets: &[[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
     world_color_view: vk::ImageView,
     world_depth_view: vk::ImageView,
-    water_color_view: vk::ImageView,
-    water_aux_view: vk::ImageView,
+    water_normal_view: vk::ImageView,
     water_depth_view: vk::ImageView,
 ) {
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
@@ -4041,7 +4010,7 @@ unsafe fn write_target_gfx_descriptors(
                 device,
                 set,
                 12,
-                water_color_view,
+                water_normal_view,
                 sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
@@ -4057,14 +4026,6 @@ unsafe fn write_target_gfx_descriptors(
                 device,
                 set,
                 16,
-                water_aux_view,
-                sampler,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
-            write_sampler_descriptor(
-                device,
-                set,
-                17,
                 water_depth_view,
                 sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -4116,8 +4077,7 @@ unsafe fn create_render_assets(
         &gfx.sets,
         hdr_view,
         depth_view,
-        water.color_view,
-        water.aux_view,
+        water.normal_view,
         water.depth_view,
     );
     let gi_mib = (2.0 * 4.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
@@ -5537,7 +5497,7 @@ impl Renderer {
                         | vk::PipelineStageFlags2::FRAGMENT_SHADER,
                     vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
                 );
-                for image in [water.color_image, water.aux_image, water.depth_image] {
+                for image in [water.normal_image, water.depth_image] {
                     barrier_image(
                         dev,
                         cb,
@@ -5557,15 +5517,9 @@ impl Renderer {
                         float32: [0.0, 0.0, 0.0, 0.0],
                     },
                 };
-                let water_color_attachments = [
+                let water_gbuffer_attachments = [
                     vk::RenderingAttachmentInfo::default()
-                        .image_view(water.color_view)
-                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                        .load_op(vk::AttachmentLoadOp::CLEAR)
-                        .store_op(vk::AttachmentStoreOp::STORE)
-                        .clear_value(water_clear),
-                    vk::RenderingAttachmentInfo::default()
-                        .image_view(water.aux_view)
+                        .image_view(water.normal_view)
                         .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                         .load_op(vk::AttachmentLoadOp::CLEAR)
                         .store_op(vk::AttachmentStoreOp::STORE)
@@ -5585,7 +5539,7 @@ impl Renderer {
                 let water_rendering_info = vk::RenderingInfo::default()
                     .render_area(render_area)
                     .layer_count(1)
-                    .color_attachments(&water_color_attachments)
+                    .color_attachments(&water_gbuffer_attachments)
                     .depth_attachment(&water_depth_attachment);
                 dev.cmd_begin_rendering(cb, &water_rendering_info);
                 dev.cmd_set_viewport(cb, 0, &[viewport]);
@@ -5603,7 +5557,7 @@ impl Renderer {
                 dev.cmd_draw(cb, water_vertex_count, 1, self.scene.shadow_vertex_count, 0);
                 dev.cmd_end_rendering(cb);
 
-                for image in [water.color_image, water.aux_image, water.depth_image] {
+                for image in [water.normal_image, water.depth_image] {
                     barrier_image(
                         dev,
                         cb,
@@ -5746,8 +5700,7 @@ impl Renderer {
             &self.gfx.sets,
             new_swapchain.hdr_view,
             new_swapchain.depth_view,
-            new_swapchain.water.color_view,
-            new_swapchain.water.aux_view,
+            new_swapchain.water.normal_view,
             new_swapchain.water.depth_view,
         );
         self.swapchain = Some(new_swapchain);
