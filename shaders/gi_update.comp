@@ -56,19 +56,17 @@ vec3 randomDirection(ivec3 probe, uint frame, uint ray) {
     return vec3(r * cos(phi), y, r * sin(phi));
 }
 
-vec3 probeOffset(ivec3 probe, uint frame) {
+vec2 probeJitter(ivec3 probe, uint frame, uint ray) {
     uint h = uint(probe.x) * 73856093u
            ^ uint(probe.y) * 19349663u
            ^ uint(probe.z) * 83492791u
            ^ (frame + 29u) * 2654435761u;
+    h ^= (ray + 43u) * 1597334677u;
     h = hashU(h);
     float ux = float(h & 0xFFFFFFu) / 16777216.0;
     h = hashU(h);
     float uy = float(h & 0xFFFFFFu) / 16777216.0;
-    h = hashU(h);
-    float uz = float(h & 0xFFFFFFu) / 16777216.0;
-    // This probe owns the entire one-cell cube around it, not a sphere.
-    return vec3(ux, uy, uz) - 0.5;
+    return vec2(ux, uy);
 }
 
 void main() {
@@ -107,34 +105,11 @@ void main() {
     bool uniformReference = traceType == 1 || traceType == 3;
     int rayCount = uniformReference ? DDA_RAY_COUNT : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
-    vec3 rayOrigin = probePos;
-    if (!uniformReference) {
-        // One random offset per probe per update, uniformly inside this
-        // probe's own one-cell cube and shared by every view ray. Adjacent
-        // cubes touch at their faces, so neighbouring probes' sampling regions
-        // reach the same boundary while each sample remains attributable to
-        // its own cell. Moving an orthographic view ray's origin does not
-        // change its view alignment.
-        // Reject positions where blocker masks say this probe is no longer
-        // interpolatable.
-        vec3 offset = probeOffset(c, pc.frame);
-        vec3 shifted = probePos + offset;
-        vec3 lattice = vec3(c) + offset;
-        ivec3 base = ivec3(floor(lattice));
-        vec3 frac = lattice - vec3(base);
-        int octant = (frac.x >= 0.5 ? 1 : 0)
-            | (frac.y >= 0.5 ? 2 : 0)
-            | (frac.z >= 0.5 ? 4 : 0);
-        ivec3 corner = c - base;
-        int cornerIndex = corner.x | (corner.y << 1) | (corner.z << 2);
-        if (probeMaskAllowed(base, octant, cornerIndex)) {
-            rayOrigin = shifted;
-        }
-    }
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
         float weight;
         int viewHint = -1;
+        vec3 rayOrigin = probePos;
         if (uniformReference) {
             dir = randomDirection(c, pc.frame, uint(r));
             weight = 12.566370614359172 / float(DDA_RAY_COUNT);
@@ -143,10 +118,44 @@ void main() {
             dir = -view_dir;
             weight = u.view_n[r].w; // spherical Voronoi solid angle
             viewHint = r;
+            // One-half impostor texel in this view's image plane. The view
+            // is orthographic, so only lateral offset changes the raster
+            // lookup; staying inside half a texel avoids stepping across
+            // empty silhouette texels that caused sky light leaks in caves.
+            const float HALF_TEXEL = R_BOUND / float(VIEW_RES);
+            vec2 jitter = (probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0) * HALF_TEXEL;
+            vec3 offset =
+                u.view_u[r].xyz * jitter.x + u.view_v[r].xyz * jitter.y;
+            vec3 shifted = probePos + offset;
+            vec3 lattice = vec3(c) + offset;
+            ivec3 base = ivec3(floor(lattice));
+            vec3 frac = lattice - vec3(base);
+            int octant = (frac.x >= 0.5 ? 1 : 0)
+                | (frac.y >= 0.5 ? 2 : 0)
+                | (frac.z >= 0.5 ? 4 : 0);
+            ivec3 corner = c - base;
+            int cornerIndex = corner.x | (corner.y << 1) | (corner.z << 2);
+            if (probeMaskAllowed(base, octant, cornerIndex)) {
+                rayOrigin = shifted;
+            }
         }
         Hit h;
         vec3 radiance;
-        if (!traceSceneHint(rayOrigin, dir, GI_MAX_DIST, viewHint, viewHint >= 0, h)) {
+        bool hit = traceSceneHint(rayOrigin, dir, GI_MAX_DIST, viewHint, viewHint >= 0, h);
+        if (!hit && rayOrigin != probePos) {
+            // A shifted origin can still land on an empty texel at a
+            // silhouette. Retry the unjittered probe center before allowing
+            // this ray to escape to the sky.
+            hit = traceSceneHint(
+                probePos,
+                dir,
+                GI_MAX_DIST,
+                viewHint,
+                viewHint >= 0,
+                h
+            );
+        }
+        if (!hit) {
             radiance = skyRadiance(dir);
         } else {
             vec3 n = h.normal;
