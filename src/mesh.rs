@@ -132,31 +132,43 @@ pub fn build_world_mesh(world: &World) -> Vec<WorldVertex> {
         }
     }
 
-    // Opaque reflective sea surface: one top quad over every column whose
-    // sea-level cell belongs to outdoor airspace. Flood-filling air from the
-    // sky and outer boundary keeps water under open-sided overhangs while
-    // leaving sealed low caves dry. Water is intentionally not part of the
-    // voxel grid, so GI/ray tracing keeps treating it as air and the surface
-    // can reflect the current GI probe field directly.
-    // Lift the water surface quads slightly above the top voxel faces they
-    // overlap, avoiding coplanar z-fighting.
-    let water_top_y = SEA_LEVEL as f32 + 0.001;
-    let water_corners = &FACE_CORNERS[2];
-    let water_normal = FACE_NORMALS[2];
+    // Flooded voxel water volume: emit every exposed water/air boundary face.
+    // The water mask is flood-filled sideways and down from sea-level outdoor
+    // air, so cave pools and flooded tunnels get their own surfaces instead of
+    // inheriting a per-column sea-level top.
     let order = [0usize, 1, 2, 0, 2, 3];
     for z in 0..WZ {
         for x in 0..WX {
-            if !world.outdoor_air[index(x, SEA_LEVEL, z)] {
-                continue;
-            }
-            for &ci in &order {
-                let (off, uv) = water_corners[ci];
-                verts.push(WorldVertex {
-                    pos: [x as f32 + off[0], water_top_y + off[1], z as f32 + off[2]],
-                    normal: water_normal,
-                    uv,
-                    layer: WATER_LAYER as f32,
-                });
+            for y in 0..=SEA_LEVEL {
+                if !world.water[index(x, y, z)] {
+                    continue;
+                }
+                for face in 0..6 {
+                    let d = FACE_DIRS[face];
+                    let (nx, ny, nz) = (x + d[0], y + d[1], z + d[2]);
+                    if nx < 0 || ny < 0 || nz < 0 || nx >= WX || ny >= crate::world::WY || nz >= WZ
+                    {
+                        continue;
+                    }
+                    if world.water[index(nx, ny, nz)] || world.is_solid(nx, ny, nz) {
+                        continue;
+                    }
+                    let corners = &FACE_CORNERS[face];
+                    let normal = FACE_NORMALS[face];
+                    for &ci in &order {
+                        let (off, uv) = corners[ci];
+                        verts.push(WorldVertex {
+                            pos: [
+                                x as f32 + off[0],
+                                y as f32 + off[1] + 0.001,
+                                z as f32 + off[2],
+                            ],
+                            normal,
+                            uv,
+                            layer: WATER_LAYER as f32,
+                        });
+                    }
+                }
             }
         }
     }
@@ -279,12 +291,10 @@ mod tests {
             .collect();
         assert!(!water.is_empty());
         assert_eq!(water.len() % 6, 0);
-        let expected_y = SEA_LEVEL as f32 + 0.001 + 1.0;
-        assert!(water
-            .iter()
-            .all(|v| v.pos[1] == expected_y && v.normal == [0.0, 1.0, 0.0]));
+        let expected_y = SEA_LEVEL as f32 + 1.0 + 0.001;
         let water_columns: std::collections::HashSet<(i32, i32)> = water
             .chunks(6)
+            .filter(|quad| quad[0].normal == [0.0, 1.0, 0.0] && quad[0].pos[1] == expected_y)
             .map(|quad| {
                 let x = quad.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
                 let z = quad.iter().map(|v| v.pos[2]).fold(f32::INFINITY, f32::min);
@@ -293,9 +303,10 @@ mod tests {
             .collect();
         let expected: std::collections::HashSet<(i32, i32)> = (0..WZ)
             .flat_map(|z| (0..WX).map(move |x| (x, z)))
-            .filter(|&(x, z)| w.outdoor_air[index(x, SEA_LEVEL, z)])
+            .filter(|&(x, z)| w.water[index(x, SEA_LEVEL, z)] && !w.is_solid(x, SEA_LEVEL + 1, z))
             .collect();
         assert_eq!(water_columns, expected);
+        assert!((0..SEA_LEVEL).any(|y| (0..WZ).any(|z| (0..WX).any(|x| w.water[index(x, y, z)]))));
         assert!(
             water_columns
                 .iter()

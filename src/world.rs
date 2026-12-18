@@ -45,6 +45,9 @@ pub struct World {
     /// Air cells reachable from the sky or the outer boundary through air.
     /// Water may only occupy columns whose sea-level cell is in this set.
     pub outdoor_air: Vec<bool>,
+    /// Flood-filled voxel water volume: sea-level outdoor air spreads sideways
+    /// and down through air cells. This is the authoritative underwater test.
+    pub water: Vec<bool>,
 }
 
 impl World {
@@ -66,12 +69,12 @@ impl World {
     /// surface in columns connected to the outdoor airspace are underwater.
     pub fn is_underwater(&self, p: [f32; 3]) -> bool {
         let x = p[0].floor() as i32;
-        let y = p[1].floor() as i32;
         let z = p[2].floor() as i32;
-        if !in_bounds(x, y, z) || y > SEA_LEVEL {
+        if !in_bounds(x, 0, z) || p[1] < 0.0 || p[1] >= SEA_LEVEL as f32 + 1.0 + 0.001 {
             return false;
         }
-        self.outdoor_air[index(x, SEA_LEVEL, z)] && !self.is_solid(x, y, z)
+        let y = (p[1].floor() as i32).min(SEA_LEVEL);
+        self.water[index(x, y, z)]
     }
 
     pub fn top_at(&self, x: i32, z: i32) -> i32 {
@@ -331,8 +334,8 @@ pub fn generate(seed: u64) -> World {
     }
     while let Some(i) = air_queue.pop_front() {
         let x = (i % WX as usize) as i32;
-        let z = ((i / WX as usize) % WZ as usize) as i32;
-        let y = (i / (WX * WZ) as usize) as i32;
+        let y = ((i / WX as usize) % WY as usize) as i32;
+        let z = (i / (WX * WY) as usize) as i32;
         for (dx, dy, dz) in [
             (1, 0, 0),
             (-1, 0, 0),
@@ -353,6 +356,39 @@ pub fn generate(seed: u64) -> World {
         }
     }
 
+    // ---- Voxel water volume ----
+    // Outdoor air at sea level is the water source. Water then spreads only
+    // sideways and downward through air; it never climbs back above sea level.
+    // This floods connected caves and pockets instead of assuming a flat
+    // per-column water slab.
+    let mut water = vec![false; voxels.len()];
+    let mut water_queue = VecDeque::new();
+    for z in 0..WZ {
+        for x in 0..WX {
+            let i = index(x, SEA_LEVEL, z);
+            if outdoor_air[i] && !is_solid(voxels[i]) {
+                water[i] = true;
+                water_queue.push_back(i);
+            }
+        }
+    }
+    while let Some(i) = water_queue.pop_front() {
+        let x = (i % WX as usize) as i32;
+        let y = ((i / WX as usize) % WY as usize) as i32;
+        let z = (i / (WX * WY) as usize) as i32;
+        for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+            let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+            if !in_bounds(nx, ny, nz) {
+                continue;
+            }
+            let ni = index(nx, ny, nz);
+            if !water[ni] && !is_solid(voxels[ni]) {
+                water[ni] = true;
+                water_queue.push_back(ni);
+            }
+        }
+    }
+
     // Spawn above the center of the map.
     let sx = WX / 2;
     let sz = WZ * 3 / 4;
@@ -365,6 +401,7 @@ pub fn generate(seed: u64) -> World {
         spawn,
         columns,
         outdoor_air,
+        water,
     }
 }
 

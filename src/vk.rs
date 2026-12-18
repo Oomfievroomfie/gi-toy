@@ -3782,23 +3782,17 @@ struct WorldData {
 /// water. Voxel worlds are an occupancy lookup; the trimesh quarry pond has
 /// real water columns (surface-to-terrain volume) instead of a single plane.
 struct CameraWater {
-    voxel_voxels: Vec<u8>,
-    voxel_outdoor_air: Vec<bool>,
+    voxel_water: Vec<bool>,
     trimesh: Option<trimesh_scene::WaterVolume>,
 }
 
 impl CameraWater {
     fn from_world_data(data: &WorldData) -> Self {
         Self {
-            voxel_voxels: if data.water_volume.is_some() {
+            voxel_water: if data.water_volume.is_some() {
                 Vec::new()
             } else {
-                data.world.voxels.clone()
-            },
-            voxel_outdoor_air: if data.water_volume.is_some() {
-                Vec::new()
-            } else {
-                data.world.outdoor_air.clone()
+                data.world.water.clone()
             },
             trimesh: data.water_volume.clone(),
         }
@@ -3809,14 +3803,12 @@ impl CameraWater {
             return volume.contains(p);
         }
         let x = p.x.floor() as i32;
-        let y = p.y.floor() as i32;
         let z = p.z.floor() as i32;
-        if !world::in_bounds(x, y, z) || y > world::SEA_LEVEL {
+        if !world::in_bounds(x, 0, z) || p.y < 0.0 || p.y >= world::SEA_LEVEL as f32 + 1.0 + 0.001 {
             return false;
         }
-        let sea = world::index(x, world::SEA_LEVEL, z);
-        self.voxel_outdoor_air[sea]
-            && !gitoy::blocks::is_solid(self.voxel_voxels[world::index(x, y, z)])
+        let y = (p.y.floor() as i32).min(world::SEA_LEVEL);
+        self.voxel_water[world::index(x, y, z)]
     }
 }
 

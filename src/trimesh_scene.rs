@@ -1850,6 +1850,7 @@ pub fn generate(seed: u64) -> TrimeshData {
         ],
         columns,
         outdoor_air: Vec::new(),
+        water: Vec::new(),
     };
 
     let mut world_mesh = Vec::new();
