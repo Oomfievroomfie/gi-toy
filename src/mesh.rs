@@ -1,8 +1,8 @@
 //! CPU mesh builders for the visible terrain and for the per-cube impostor
 //! source geometry.
 
-use crate::blocks::{block_layer, is_solid};
-use crate::world::{World, CUBE, CUBE_COUNT, NCX, NCY, NCZ};
+use crate::blocks::{block_layer, is_solid, WATER_LAYER};
+use crate::world::{World, CUBE, CUBE_COUNT, NCX, NCY, NCZ, SEA_LEVEL, WX, WZ};
 
 /// Face order: +X, -X, +Y, -Y, +Z, -Z.
 pub const FACE_DIRS: [[i32; 3]; 6] = [
@@ -130,6 +130,31 @@ pub fn build_world_mesh(world: &World) -> Vec<WorldVertex> {
             }
         }
     }
+
+    // Opaque reflective sea surface: one top quad over every column whose
+    // terrain top is below sea level. Water is intentionally not part of the
+    // voxel grid, so GI/ray tracing keeps treating it as air and the surface
+    // can reflect the current GI probe field directly.
+    let water_top_y = SEA_LEVEL as f32;
+    let water_corners = &FACE_CORNERS[2];
+    let water_normal = FACE_NORMALS[2];
+    let order = [0usize, 1, 2, 0, 2, 3];
+    for z in 0..WZ {
+        for x in 0..WX {
+            if world.top_at(x, z) >= SEA_LEVEL {
+                continue;
+            }
+            for &ci in &order {
+                let (off, uv) = water_corners[ci];
+                verts.push(WorldVertex {
+                    pos: [x as f32 + off[0], water_top_y + off[1], z as f32 + off[2]],
+                    normal: water_normal,
+                    uv,
+                    layer: WATER_LAYER as f32,
+                });
+            }
+        }
+    }
     verts
 }
 
@@ -236,5 +261,20 @@ mod tests {
         assert!(imp
             .iter()
             .all(|v| v.pos.iter().all(|&p| (0.0..=8.0).contains(&p))));
+    }
+
+    #[test]
+    fn water_surface_covers_lowland_columns() {
+        let w = generate(0x5EED);
+        let mesh = build_world_mesh(&w);
+        let water: Vec<_> = mesh
+            .iter()
+            .filter(|v| v.layer == WATER_LAYER as f32)
+            .collect();
+        assert!(!water.is_empty());
+        assert_eq!(water.len() % 6, 0);
+        assert!(water
+            .iter()
+            .all(|v| v.pos[1] == SEA_LEVEL as f32 + 1.0 && v.normal == [0.0, 1.0, 0.0]));
     }
 }

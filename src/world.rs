@@ -14,8 +14,9 @@ pub const NCX: i32 = WX / CUBE;
 pub const NCY: i32 = WY / CUBE;
 pub const NCZ: i32 = WZ / CUBE;
 pub const CUBE_COUNT: usize = (NCX * NCY * NCZ) as usize;
-/// Lowlands at or below this terrain top become sandy beaches.
-pub const SEA_LEVEL: i32 = 13;
+/// Lowlands at or below this terrain top become sandy beaches; water covers
+/// columns whose top is below it, up to the surface at SEA_LEVEL + 1.
+pub const SEA_LEVEL: i32 = 15;
 /// High terrain at or above this top is snow-capped.
 pub const SNOW_LINE: i32 = 29;
 

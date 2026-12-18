@@ -31,6 +31,9 @@ pub const L_LOG_TOP: u32 = 7;
 pub const L_LEAVES: u32 = 8;
 pub const L_BEDROCK: u32 = 9;
 pub const LAYER_COUNT: u32 = 10;
+/// Synthetic vertex-layer id for the reflective water surface. It is not a
+/// texture-atlas layer; world.frag branches on it before sampling the atlas.
+pub const WATER_LAYER: u32 = 10;
 pub const TEX_SIZE: usize = 16;
 
 #[inline]

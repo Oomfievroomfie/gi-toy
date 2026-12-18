@@ -43,8 +43,22 @@ float sampleCsm(vec3 pos, vec3 n, float ndl) {
 }
 
 void main() {
-    vec3 albedo = texture(u_atlas, vec3(v_uv, v_layer)).rgb;
+    bool isWater = v_layer > 9.5; // blocks::WATER_LAYER
+    vec3 albedo = vec3(1.0);
+    if (!isWater) {
+        albedo = texture(u_atlas, vec3(v_uv, v_layer)).rgb;
+    }
     vec3 n = normalize(v_normal);
+    vec3 viewDir = normalize(u.camera_pos.xyz - v_pos);
+    if (isWater) {
+        // Small static ripples give the mirror reflection a varied normal.
+        float rx = v_pos.x * 1.31 + v_pos.z * 0.77;
+        float rz = v_pos.z * 1.17 - v_pos.x * 0.63;
+        n = normalize(vec3(sin(rx) * 0.045, 1.0, sin(rz) * 0.045));
+        if (dot(n, viewDir) < 0.0) {
+            n = -n;
+        }
+    }
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = u.gi_params.y;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
@@ -85,7 +99,23 @@ void main() {
         indirect = mix(ground_ambient, sky_ambient, 0.5 + 0.5 * n.y);
     }
 
-    vec3 col = albedo * (direct + indirect);
+    vec3 col;
+    if (isWater) {
+        // The water normal comes from the surface; the reflection direction is
+        // arbitrary relative to all cube-view axes, so it is reconstructed
+        // directly from the same L1 GI radiance probes rather than SSR, a
+        // mirror camera, or a separate ray trace.
+        vec3 reflDir = reflect(-viewDir, n);
+        vec3 reflection = gi_enabled
+            ? sampleGiRadiance(v_pos + n * 0.75, reflDir)
+            : skyRadiance(reflDir);
+        float ndv = clamp(dot(n, viewDir), 0.0, 1.0);
+        float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+        vec3 body = vec3(0.018, 0.060, 0.075) * (direct + indirect);
+        col = mix(body, reflection, fresnel);
+    } else {
+        col = albedo * (direct + indirect);
+    }
     col *= u.gi_params.x;
     col = col / (1.0 + col);
     col = pow(col, vec3(1.0 / 2.2));
