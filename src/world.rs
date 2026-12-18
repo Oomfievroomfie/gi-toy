@@ -5,6 +5,7 @@
 
 use crate::blocks::*;
 use crate::noise::{splitmix64, Perlin};
+use std::collections::VecDeque;
 
 pub const WX: i32 = 128;
 pub const WY: i32 = 48;
@@ -15,7 +16,7 @@ pub const NCY: i32 = WY / CUBE;
 pub const NCZ: i32 = WZ / CUBE;
 pub const CUBE_COUNT: usize = (NCX * NCY * NCZ) as usize;
 /// Lowlands at or below this terrain top become sandy beaches; water covers
-/// columns whose top is below it, up to the surface at SEA_LEVEL + 1.
+/// sea-level cells connected to outdoor air, up to the surface at SEA_LEVEL + 1.
 pub const SEA_LEVEL: i32 = 15;
 /// High terrain at or above this top is snow-capped.
 pub const SNOW_LINE: i32 = 29;
@@ -41,6 +42,9 @@ pub struct World {
     pub spawn: [f32; 3],
     /// Highest solid block per column, for debugging / stats.
     pub columns: Vec<i32>,
+    /// Air cells reachable from the sky or the outer boundary through air.
+    /// Water may only occupy columns whose sea-level cell is in this set.
+    pub outdoor_air: Vec<bool>,
 }
 
 impl World {
@@ -282,6 +286,61 @@ pub fn generate(seed: u64) -> World {
         }
     }
 
+    // ---- Air connectivity to the outdoors (for overhang-aware water) ----
+    // Seed every non-solid boundary cell and flood through six-connected air.
+    // This is the actual outdoor airspace, including covered cave mouths and
+    // overhangs; sealed underground pockets stay unreachable.
+    let mut outdoor_air = vec![false; voxels.len()];
+    let mut air_queue = VecDeque::new();
+    let seed_air =
+        |x: i32, y: i32, z: i32, outdoor: &mut Vec<bool>, queue: &mut VecDeque<usize>| {
+            if !is_solid(voxels[index(x, y, z)]) {
+                let i = index(x, y, z);
+                if !outdoor[i] {
+                    outdoor[i] = true;
+                    queue.push_back(i);
+                }
+            }
+        };
+    for z in 0..WZ {
+        for x in 0..WX {
+            seed_air(x, WY - 1, z, &mut outdoor_air, &mut air_queue);
+        }
+    }
+    for y in 0..WY {
+        for z in 0..WZ {
+            seed_air(0, y, z, &mut outdoor_air, &mut air_queue);
+            seed_air(WX - 1, y, z, &mut outdoor_air, &mut air_queue);
+        }
+        for x in 0..WX {
+            seed_air(x, y, 0, &mut outdoor_air, &mut air_queue);
+            seed_air(x, y, WZ - 1, &mut outdoor_air, &mut air_queue);
+        }
+    }
+    while let Some(i) = air_queue.pop_front() {
+        let x = (i % WX as usize) as i32;
+        let z = ((i / WX as usize) % WZ as usize) as i32;
+        let y = (i / (WX * WZ) as usize) as i32;
+        for (dx, dy, dz) in [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ] {
+            let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+            if !in_bounds(nx, ny, nz) {
+                continue;
+            }
+            let ni = index(nx, ny, nz);
+            if !outdoor_air[ni] && !is_solid(voxels[ni]) {
+                outdoor_air[ni] = true;
+                air_queue.push_back(ni);
+            }
+        }
+    }
+
     // Spawn above the center of the map.
     let sx = WX / 2;
     let sz = WZ * 3 / 4;
@@ -293,6 +352,7 @@ pub fn generate(seed: u64) -> World {
         seed,
         spawn,
         columns,
+        outdoor_air,
     }
 }
 

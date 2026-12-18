@@ -1592,8 +1592,14 @@ struct ImpostorResources {
     compress_set_layout: vk::DescriptorSetLayout,
     impostor_pipeline_layout: vk::PipelineLayout,
     compress_pipeline_layout: vk::PipelineLayout,
-    _impostor_set: vk::DescriptorSet,
-    _compress_set: vk::DescriptorSet,
+    impostor_set: vk::DescriptorSet,
+    compress_set: vk::DescriptorSet,
+    impostor_vb: vk::Buffer,
+    impostor_vb_memory: vk::DeviceMemory,
+    ranges: Vec<ImpostorRange>,
+    next_cube: usize,
+    completed_cubes: usize,
+    done: bool,
     nonempty_cubes: usize,
     total_view_draws: usize,
     nonempty_layers: Vec<u32>,
@@ -1617,8 +1623,6 @@ unsafe fn create_impostor_resources(
         ));
     }
 
-    let views34 = views::view_bases();
-    let views26 = views::view_bases_26();
     let layer_count = CUBE_COUNT as u32;
     let atlas_extent = vk::Extent3D {
         width: ATLAS_W,
@@ -1974,11 +1978,18 @@ unsafe fn create_impostor_resources(
     );
 
     let layer_bytes = WORDS_PER_BC_LAYER as u64 * 4;
-    let mut nonempty_cubes = 0usize;
-    let mut total_view_draws = 0usize;
+    let nonempty_layers: Vec<u32> = ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, range)| range.count > 0)
+        .map(|(index, _)| index as u32)
+        .collect();
+    let nonempty_cubes = nonempty_layers.len();
+    let total_view_draws = nonempty_cubes * (VIEW_COUNT + CLASSIC_VIEW_COUNT);
 
     core.one_time(|device, cb| {
-        // Destination image layouts for the compressed atlas copies.
+        // Start with every layer at the transparent default. Non-empty cubes
+        // will overwrite their layer incrementally during rendering.
         for image in [bc1_image, bc4_image, normal_image] {
             barrier_image(
                 device,
@@ -1993,242 +2004,14 @@ unsafe fn create_impostor_resources(
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
         }
-        // Empty cubes are never visited by the compress shader. Their initial
-        // BC1 blocks must decode as transparent cutout (alpha 0), not opaque
-        // zero: c0 == c1 == 0xFFFF with every 2-bit index == 3 is transparent.
-        // A zero-filled BC1 block would otherwise read as opaque black now
-        // that coverage comes from BC1 alpha instead of depth == 0.
         device.cmd_fill_buffer(cb, bc1_buffer, 0, words_bytes, 0xFFFF_FFFF);
         device.cmd_fill_buffer(cb, bc4_buffer, 0, words_bytes, 0);
+        device.cmd_fill_buffer(cb, normal_buffer, 0, words_bytes, 0);
         barrier_memory(
             device,
             cb,
             vk::PipelineStageFlags2::TRANSFER,
             vk::AccessFlags2::TRANSFER_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-        );
-
-        for image in [target_color_image, target_depth_image, target_normal_image] {
-            barrier_image(
-                device,
-                cb,
-                image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            );
-        }
-        barrier_image(
-            device,
-            cb,
-            target_hw_depth_image,
-            vk::ImageAspectFlags::DEPTH,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-        );
-
-        let clear_color = vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: [0.0, 0.0, 0.0, 0.0],
-            },
-        };
-        let clear_depth = vk::ClearValue {
-            depth_stencil: vk::ClearDepthStencilValue {
-                depth: 1.0,
-                stencil: 0,
-            },
-        };
-        let render_area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D {
-                width: ATLAS_W,
-                height: ATLAS_H,
-            },
-        };
-        let vertex_buffers = [impostor_vb];
-        let vertex_offsets = [0u64];
-
-        for (cube_idx, range) in ranges.iter().enumerate() {
-            if range.count == 0 {
-                continue;
-            }
-            nonempty_cubes += 1;
-            total_view_draws += VIEW_COUNT + CLASSIC_VIEW_COUNT;
-
-            let color_attachments = [
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(target_color_view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::CLEAR)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(clear_color),
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(target_depth_view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::CLEAR)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(clear_color),
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(target_normal_view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::CLEAR)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(clear_color),
-            ];
-            let depth_attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(target_hw_depth_view)
-                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .clear_value(clear_depth);
-            let rendering_info = vk::RenderingInfo::default()
-                .render_area(render_area)
-                .layer_count(1)
-                .color_attachments(&color_attachments)
-                .depth_attachment(&depth_attachment);
-
-            device.cmd_begin_rendering(cb, &rendering_info);
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, impostor_pipeline);
-            device.cmd_bind_descriptor_sets(
-                cb,
-                vk::PipelineBindPoint::GRAPHICS,
-                impostor_pipeline_layout,
-                0,
-                &[impostor_set],
-                &[],
-            );
-            device.cmd_bind_vertex_buffers(cb, 0, &vertex_buffers, &vertex_offsets);
-
-            for (mode, view_set, view_count) in [
-                (0usize, &views34, VIEW_COUNT),
-                (1usize, &views26, CLASSIC_VIEW_COUNT),
-            ] {
-                for (view_idx, basis) in view_set.iter().take(view_count).enumerate() {
-                    let col = (view_idx % VIEW_COLS) as u32 + (mode * VIEW_COLS) as u32;
-                    let row = (view_idx / VIEW_COLS) as u32;
-                    let viewport = vk::Viewport {
-                        x: (col * VIEW_RES) as f32,
-                        y: (row * VIEW_RES) as f32,
-                        width: VIEW_RES as f32,
-                        height: VIEW_RES as f32,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    };
-                    let scissor = vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: (col * VIEW_RES) as i32,
-                            y: (row * VIEW_RES) as i32,
-                        },
-                        extent: vk::Extent2D {
-                            width: VIEW_RES,
-                            height: VIEW_RES,
-                        },
-                    };
-                    device.cmd_set_viewport(cb, 0, &[viewport]);
-                    device.cmd_set_scissor(cb, 0, &[scissor]);
-                    let push = ViewPush {
-                        u: [basis.u.x, basis.u.y, basis.u.z, 0.0],
-                        v: [basis.v.x, basis.v.y, basis.v.z, 0.0],
-                        n: [basis.n.x, basis.n.y, basis.n.z, 0.0],
-                    };
-                    device.cmd_push_constants(
-                        cb,
-                        impostor_pipeline_layout,
-                        vk::ShaderStageFlags::VERTEX,
-                        0,
-                        bytemuck::bytes_of(&push),
-                    );
-                    device.cmd_draw(cb, range.count, 1, range.start, 0);
-                }
-            }
-            device.cmd_end_rendering(cb);
-
-            // Colour + depth-out + normal targets: render -> compute read.
-            for image in [target_color_image, target_depth_image, target_normal_image] {
-                barrier_image(
-                    device,
-                    cb,
-                    image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ,
-                );
-            }
-            // Hardware depth is cleared again by the next cube's render pass.
-            barrier_image(
-                device,
-                cb,
-                target_hw_depth_image,
-                vk::ImageAspectFlags::DEPTH,
-                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-            );
-
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, compress_pipeline);
-            device.cmd_bind_descriptor_sets(
-                cb,
-                vk::PipelineBindPoint::COMPUTE,
-                compress_pipeline_layout,
-                0,
-                &[compress_set],
-                &[],
-            );
-            let push = CompressPush {
-                layer: cube_idx as u32,
-                pad: [0; 3],
-            };
-            device.cmd_push_constants(
-                cb,
-                compress_pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytemuck::bytes_of(&push),
-            );
-            let compress_groups_x = (ATLAS_W / 4).div_ceil(8);
-            let compress_groups_y = (ATLAS_H / 4).div_ceil(8);
-            device.cmd_dispatch(cb, compress_groups_x, compress_groups_y, 1);
-
-            for image in [target_color_image, target_depth_image, target_normal_image] {
-                barrier_image(
-                    device,
-                    cb,
-                    image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                );
-            }
-        }
-
-        // Compressed blocks are ready for the transfer to the texture arrays.
-        barrier_memory(
-            device,
-            cb,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_WRITE,
             vk::PipelineStageFlags2::TRANSFER,
             vk::AccessFlags2::TRANSFER_READ,
         );
@@ -2282,21 +2065,37 @@ unsafe fn create_impostor_resources(
                 vk::AccessFlags2::SHADER_READ,
             );
         }
+        for image in [target_color_image, target_depth_image, target_normal_image] {
+            barrier_image(
+                device,
+                cb,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+        }
+        barrier_image(
+            device,
+            cb,
+            target_hw_depth_image,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+        );
     })?;
 
-    // The source vertex buffer is no longer needed.
-    core.device.destroy_buffer(impostor_vb, None);
-    core.device.free_memory(impostor_vb_memory, None);
-
-    let nonempty_layers: Vec<u32> = ranges
-        .iter()
-        .enumerate()
-        .filter(|(_, range)| range.count > 0)
-        .map(|(index, _)| index as u32)
-        .collect();
-
     println!(
-        "impostors: {} cubes x ({} + {} views) (32x32) rasterized, encoded to BC1 color/normal + BC4 depth ({:.1} MiB per format)",
+        "impostors: {} cubes x ({} + {} views) queued for incremental rasterization ({:.1} MiB per format)",
         nonempty_cubes,
         VIEW_COUNT,
         CLASSIC_VIEW_COUNT,
@@ -2337,12 +2136,340 @@ unsafe fn create_impostor_resources(
         compress_set_layout,
         impostor_pipeline_layout,
         compress_pipeline_layout,
-        _impostor_set: impostor_set,
-        _compress_set: compress_set,
+        impostor_set,
+        compress_set,
+        impostor_vb,
+        impostor_vb_memory,
+        ranges: ranges.to_vec(),
+        next_cube: 0,
+        completed_cubes: 0,
+        done: false,
         nonempty_cubes,
         total_view_draws,
         nonempty_layers,
     })
+}
+
+unsafe fn record_impostor_batch(
+    device: &Device,
+    cb: vk::CommandBuffer,
+    impostor: &mut ImpostorResources,
+    views34: &[views::ViewBasis; VIEW_COUNT],
+    views26: &[views::ViewBasis; VIEW_COUNT],
+) {
+    const MAX_CUBES_PER_BATCH: usize = 32;
+    if impostor.done {
+        return;
+    }
+    let target_color_image = impostor.target_color_image;
+    let target_color_view = impostor.target_color_view;
+    let target_depth_image = impostor.target_depth_image;
+    let target_depth_view = impostor.target_depth_view;
+    let target_normal_image = impostor.target_normal_image;
+    let target_normal_view = impostor.target_normal_view;
+    let target_hw_depth_image = impostor.target_hw_depth_image;
+    let target_hw_depth_view = impostor.target_hw_depth_view;
+    let impostor_pipeline = impostor.impostor_pipeline;
+    let impostor_set = impostor.impostor_set;
+    let impostor_pipeline_layout = impostor.impostor_pipeline_layout;
+    let impostor_vb = impostor.impostor_vb;
+    let compress_pipeline = impostor.compress_pipeline;
+    let compress_set = impostor.compress_set;
+    let compress_pipeline_layout = impostor.compress_pipeline_layout;
+    let bc1_buffer = impostor.bc1_buffer;
+    let bc4_buffer = impostor.bc4_buffer;
+    let normal_buffer = impostor.normal_buffer;
+    let bc1_image = impostor.bc1_image;
+    let bc4_image = impostor.bc4_image;
+    let normal_image = impostor.normal_image;
+    let atlas_extent = vk::Extent3D {
+        width: ATLAS_W,
+        height: ATLAS_H,
+        depth: 1,
+    };
+    let layer_bytes = WORDS_PER_BC_LAYER as u64 * 4;
+    let clear_color = vk::ClearValue {
+        color: vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 0.0],
+        },
+    };
+    let clear_depth = vk::ClearValue {
+        depth_stencil: vk::ClearDepthStencilValue {
+            depth: 1.0,
+            stencil: 0,
+        },
+    };
+    let render_area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: ATLAS_W,
+            height: ATLAS_H,
+        },
+    };
+    let vertex_buffers = [impostor_vb];
+    let vertex_offsets = [0u64];
+    let mut processed_layers: Vec<u32> = Vec::with_capacity(MAX_CUBES_PER_BATCH);
+
+    while impostor.next_cube < impostor.ranges.len() && processed_layers.len() < MAX_CUBES_PER_BATCH
+    {
+        let cube_idx = impostor.next_cube;
+        let range = impostor.ranges[cube_idx];
+        impostor.next_cube += 1;
+        if range.count == 0 {
+            continue;
+        }
+        processed_layers.push(cube_idx as u32);
+
+        let color_attachments = [
+            vk::RenderingAttachmentInfo::default()
+                .image_view(target_color_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear_color),
+            vk::RenderingAttachmentInfo::default()
+                .image_view(target_depth_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear_color),
+            vk::RenderingAttachmentInfo::default()
+                .image_view(target_normal_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear_color),
+        ];
+        let depth_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(target_hw_depth_view)
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .clear_value(clear_depth);
+        let rendering_info = vk::RenderingInfo::default()
+            .render_area(render_area)
+            .layer_count(1)
+            .color_attachments(&color_attachments)
+            .depth_attachment(&depth_attachment);
+
+        device.cmd_begin_rendering(cb, &rendering_info);
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, impostor_pipeline);
+        device.cmd_bind_descriptor_sets(
+            cb,
+            vk::PipelineBindPoint::GRAPHICS,
+            impostor_pipeline_layout,
+            0,
+            &[impostor_set],
+            &[],
+        );
+        device.cmd_bind_vertex_buffers(cb, 0, &vertex_buffers, &vertex_offsets);
+
+        for (mode, view_set, view_count) in [
+            (0usize, &views34, VIEW_COUNT),
+            (1usize, &views26, CLASSIC_VIEW_COUNT),
+        ] {
+            for (view_idx, basis) in view_set.iter().take(view_count).enumerate() {
+                let col = (view_idx % VIEW_COLS) as u32 + (mode * VIEW_COLS) as u32;
+                let row = (view_idx / VIEW_COLS) as u32;
+                let viewport = vk::Viewport {
+                    x: (col * VIEW_RES) as f32,
+                    y: (row * VIEW_RES) as f32,
+                    width: VIEW_RES as f32,
+                    height: VIEW_RES as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                };
+                let scissor = vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: (col * VIEW_RES) as i32,
+                        y: (row * VIEW_RES) as i32,
+                    },
+                    extent: vk::Extent2D {
+                        width: VIEW_RES,
+                        height: VIEW_RES,
+                    },
+                };
+                device.cmd_set_viewport(cb, 0, &[viewport]);
+                device.cmd_set_scissor(cb, 0, &[scissor]);
+                let push = ViewPush {
+                    u: [basis.u.x, basis.u.y, basis.u.z, 0.0],
+                    v: [basis.v.x, basis.v.y, basis.v.z, 0.0],
+                    n: [basis.n.x, basis.n.y, basis.n.z, 0.0],
+                };
+                device.cmd_push_constants(
+                    cb,
+                    impostor_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytemuck::bytes_of(&push),
+                );
+                device.cmd_draw(cb, range.count, 1, range.start, 0);
+            }
+        }
+        device.cmd_end_rendering(cb);
+
+        // Colour + depth-out + normal targets: render -> compute read.
+        for image in [target_color_image, target_depth_image, target_normal_image] {
+            barrier_image(
+                device,
+                cb,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+        }
+        // Hardware depth is cleared again by the next cube's render pass.
+        barrier_image(
+            device,
+            cb,
+            target_hw_depth_image,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+        );
+
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, compress_pipeline);
+        device.cmd_bind_descriptor_sets(
+            cb,
+            vk::PipelineBindPoint::COMPUTE,
+            compress_pipeline_layout,
+            0,
+            &[compress_set],
+            &[],
+        );
+        let push = CompressPush {
+            layer: cube_idx as u32,
+            pad: [0; 3],
+        };
+        device.cmd_push_constants(
+            cb,
+            compress_pipeline_layout,
+            vk::ShaderStageFlags::COMPUTE,
+            0,
+            bytemuck::bytes_of(&push),
+        );
+        let compress_groups_x = (ATLAS_W / 4).div_ceil(8);
+        let compress_groups_y = (ATLAS_H / 4).div_ceil(8);
+        device.cmd_dispatch(cb, compress_groups_x, compress_groups_y, 1);
+
+        for image in [target_color_image, target_depth_image, target_normal_image] {
+            barrier_image(
+                device,
+                cb,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+        }
+    }
+
+    if !processed_layers.is_empty() {
+        // Compressed blocks are ready for the transfer to the texture arrays.
+        barrier_memory(
+            device,
+            cb,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        );
+        for image in [bc1_image, bc4_image, normal_image] {
+            barrier_image(
+                device,
+                cb,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+        }
+        for &layer in &processed_layers {
+            let region = vk::BufferImageCopy {
+                buffer_offset: layer as u64 * layer_bytes,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: layer,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: atlas_extent,
+            };
+            device.cmd_copy_buffer_to_image(
+                cb,
+                bc1_buffer,
+                bc1_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            device.cmd_copy_buffer_to_image(
+                cb,
+                bc4_buffer,
+                bc4_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            device.cmd_copy_buffer_to_image(
+                cb,
+                normal_buffer,
+                normal_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        for image in [bc1_image, bc4_image, normal_image] {
+            barrier_image(
+                device,
+                cb,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+        }
+        barrier_memory(
+            device,
+            cb,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+        );
+    }
+
+    impostor.completed_cubes += processed_layers.len();
+    if impostor.next_cube >= impostor.ranges.len() {
+        impostor.done = true;
+        println!(
+            "impostors: all {} metacubes rasterized incrementally",
+            impostor.nonempty_cubes
+        );
+    }
 }
 
 // ---- GI probe resources ----------------------------------------------------
@@ -3560,6 +3687,8 @@ fn hud_lines(
     csm: bool,
     fps: f32,
     view_count: usize,
+    impostor_completed: usize,
+    impostor_total: usize,
 ) -> [String; 2] {
     let line1 = format!(
         "POS {:.2} {:.2} {:.2}  YAW {:.3}  PITCH {:.3}",
@@ -3569,13 +3698,21 @@ fn hud_lines(
     let vsync_label = if vsync { "ON" } else { "OFF" };
     let csm_label = if csm { "ON" } else { "OFF" };
     let mut line2 = match mode {
-        LightingMode::Gi => format!(
-            "GI ON  TRACE {}  VIEW {}  VSYNC {}  CSM {}",
-            trace_mode.label(),
-            view,
-            vsync_label,
-            csm_label
-        ),
+        LightingMode::Gi => {
+            let gi_state = if impostor_completed >= impostor_total {
+                "GI ON"
+            } else {
+                "GI WAIT"
+            };
+            format!(
+                "{}  TRACE {}  VIEW {}  VSYNC {}  CSM {}",
+                gi_state,
+                trace_mode.label(),
+                view,
+                vsync_label,
+                csm_label
+            )
+        }
         LightingMode::NoGiNoShadows => format!(
             "GI OFF  SUN UNSHADOWED  VIEW {}  VSYNC {}  CSM {}",
             view, vsync_label, csm_label
@@ -3586,7 +3723,14 @@ fn hud_lines(
         ),
     };
     line2.push_str(&format!("  FPS {:.0}", fps));
-    line2.push_str(&format!("  IMP {}", view_count));
+    if impostor_completed < impostor_total {
+        line2.push_str(&format!(
+            "  IMP {} {}/{}",
+            view_count, impostor_completed, impostor_total
+        ));
+    } else {
+        line2.push_str(&format!("  IMP {}", view_count));
+    }
     [line1, line2]
 }
 
@@ -4068,6 +4212,20 @@ impl Renderer {
 
     pub fn impostor_stats(&self) -> (usize, usize) {
         (self.impostor.nonempty_cubes, self.impostor.total_view_draws)
+    }
+
+    /// Rasterize and compress one batch of metacube view atlases. Runs through
+    /// a synchronous one-shot submission so the atlas images are complete and
+    /// readable before the normal frame is recorded.
+    unsafe fn advance_impostor_generation(&mut self) -> Result<(), String> {
+        if self.impostor.done {
+            return Ok(());
+        }
+        let core = &self.core;
+        let views34 = &self.views_34;
+        let views26 = &self.views_26;
+        let impostor = &mut self.impostor;
+        core.one_time(|device, cb| record_impostor_batch(device, cb, impostor, views34, views26))
     }
 
     /// Schedules a PNG dump of the next rendered frame. In windowed mode this
@@ -4658,6 +4816,8 @@ impl Renderer {
             self.csm_enabled,
             self.fps_display,
             self.impostor_view_count,
+            self.impostor.completed_cubes,
+            self.impostor.nonempty_cubes,
         );
         let verts = hud_vertices(&lines, extent);
         let count = verts.len().min(MAX_HUD_VERTICES);
@@ -4677,6 +4837,7 @@ impl Renderer {
         if self.swapchain_dirty {
             self.recreate_swapchain()?;
         }
+        self.advance_impostor_generation()?;
         let sc = self
             .swapchain
             .as_ref()
@@ -4729,13 +4890,14 @@ impl Renderer {
         // Update this frame slot's UBO now that its previous GPU work has finished.
         let aspect = swapchain_extent.width as f32 / swapchain_extent.height.max(1) as f32;
         let cascades = compute_csm_cascades(eye);
+        let gi_active = self.gi_enabled && self.impostor.done;
         let mut ubo = SceneUbo::new(
             eye,
             yaw,
             pitch,
             aspect,
             self.active_views(),
-            self.gi_enabled,
+            gi_active,
             self.trace_mode,
             self.non_gi_dda_shadows,
             &cascades,
@@ -4805,7 +4967,7 @@ impl Renderer {
                 cb,
                 frame,
                 self.gi_front,
-                self.gi_enabled,
+                gi_active,
                 self.gi_reset_pending,
                 self.gi_slice,
                 self.gi_frame,
@@ -4992,6 +5154,7 @@ impl Renderer {
     }
 
     unsafe fn render_headless(&mut self, eye: Vec3, yaw: f32, pitch: f32) -> Result<(), String> {
+        self.advance_impostor_generation()?;
         let target = self
             .headless
             .as_ref()
@@ -5026,13 +5189,14 @@ impl Renderer {
 
         let aspect = width as f32 / height.max(1) as f32;
         let cascades = compute_csm_cascades(eye);
+        let gi_active = self.gi_enabled && self.impostor.done;
         let mut ubo = SceneUbo::new(
             eye,
             yaw,
             pitch,
             aspect,
             self.active_views(),
-            self.gi_enabled,
+            gi_active,
             self.trace_mode,
             self.non_gi_dda_shadows,
             &cascades,
@@ -5081,7 +5245,7 @@ impl Renderer {
                 cb,
                 frame_slot,
                 self.gi_front,
-                self.gi_enabled,
+                gi_active,
                 self.gi_reset_pending,
                 self.gi_slice,
                 self.gi_frame,
@@ -5327,6 +5491,11 @@ impl Drop for Renderer {
                 dev,
                 self.impostor.normal_buffer,
                 self.impostor.normal_buffer_memory,
+            );
+            destroy_buffer(
+                dev,
+                self.impostor.impostor_vb,
+                self.impostor.impostor_vb_memory,
             );
 
             destroy_buffer(dev, self.scene.world_vb, self.scene.world_vb_memory);

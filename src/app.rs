@@ -230,7 +230,7 @@ impl ApplicationHandler for App {
         };
         println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N toggle 26/34 impostor views, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
-        println!("ready: {nonempty} non-empty metacubes, {draws} impostor view draws in the atlas layer set");
+        println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
         let now = Instant::now();
         self.state = Some(AppState {
             renderer,
