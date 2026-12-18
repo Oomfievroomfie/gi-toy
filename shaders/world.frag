@@ -89,20 +89,6 @@ void main() {
     }
     vec3 n = normalize(v_normal);
     vec3 viewDir = normalize(u.camera_pos.xyz - v_pos);
-    if (isWater) {
-        // Tight, animated capillary ripples (shadow_params.z carries seconds).
-        float time = u.shadow_params.z;
-        float rx = v_pos.x * 5.3 + v_pos.z * 2.1 + time * 1.7;
-        float rz = v_pos.z * 4.7 - v_pos.x * 1.9 + time * 2.3;
-        float rx2 = v_pos.x * 11.3 - v_pos.z * 4.1 - time * 2.9;
-        float rz2 = v_pos.z * 10.7 + v_pos.x * 3.7 + time * 3.1;
-        float nx = (sin(rx) + 0.5 * sin(rx2)) * 0.045;
-        float nz = (sin(rz) + 0.5 * sin(rz2)) * 0.045;
-        n = normalize(vec3(nx, 1.0, nz));
-        if (dot(n, viewDir) < 0.0) {
-            n = -n;
-        }
-    }
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = u.gi_params.y;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
