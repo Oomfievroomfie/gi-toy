@@ -228,16 +228,9 @@ void main() {
         // rendered underwater terrain through alpha blending.
         float bodyOpacity = 0.22;
         outAlpha = fresnel + (1.0 - fresnel) * bodyOpacity;
-        if (reflectionDda) {
-            // The debug reference uses the identical reflection and sun
-            // glint shading, differing only in opaque/no-Fresnel output.
-            outAlpha = 1.0;
-            col = reflection + sunSpec;
-        } else {
-            col = (reflection * fresnel
-                + body * (1.0 - fresnel) * bodyOpacity
-                + sunSpec) / max(outAlpha, 1e-4);
-        }
+        col = (reflection * fresnel
+            + body * (1.0 - fresnel) * bodyOpacity
+            + sunSpec) / max(outAlpha, 1e-4);
     } else {
         col = albedo * (direct + indirect);
     }
