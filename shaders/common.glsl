@@ -427,7 +427,11 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
     // hits act as occluders outside their cube, causing cell-border artifacts.
     // The depth codec (BC4) is responsible for keeping the stored depth close
     // enough to the true surface that genuine hits stay inside this window.
-    const float EARLY_TOLERANCE = 1.05;
+    // Origin-cube impostor hits are accepted up to this far behind the ray
+    // start. Keep it below the 0.6 normal bias: 1.05 treated GI points just
+    // above a hillside as hits on the surface behind them, producing false
+    // grazing-sun shadows.
+    const float EARLY_TOLERANCE = 0.35;
     const float LATE_TOLERANCE = 1.05;
     float earlyTol = EARLY_TOLERANCE;
     float lateTol = LATE_TOLERANCE;
