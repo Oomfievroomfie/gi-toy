@@ -174,6 +174,22 @@ int chunkNonEmpty(ivec3 c) {
     return int(u_voxels.voxel_words[base + index] & 1u);
 }
 
+// Per-interpolation-cell directional masks are appended after the chunk flags
+// in the voxel SSBO: two u32 words per cell, each byte one of the eight sample
+// octants. A set bit means that corner probe may contribute for that octant.
+bool probeMaskAllowed(ivec3 base, int octant, int corner) {
+    ivec3 dims = u.dims.xyz;
+    if (any(lessThan(base, ivec3(0))) || any(greaterThanEqual(base, dims))) {
+        return true;
+    }
+    uint cellIndex = uint(base.x + dims.x * (base.y + dims.y * base.z));
+    uint maskBase = uint(dims.x * dims.y * dims.z) >> 2;
+    maskBase += uint(u.cube_dims.x * u.cube_dims.y * u.cube_dims.z);
+    uint word = u_voxels.voxel_words[maskBase + cellIndex * 2u + uint(octant >> 2)];
+    uint mask = (word >> uint((octant & 3) * 8)) & 255u;
+    return (mask & (1u << uint(corner))) != 0u;
+}
+
 // Texture array layer for a block and face index (+X,-X,+Y,-Y,+Z,-Z).
 int blockLayer(int block, int face) {
     if (block == 1) { // grass
@@ -831,6 +847,9 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
     ivec3 base = ivec3(floor(q));
     vec3 f = q - vec3(base);
     ivec3 dims = u.dims.xyz;
+    int octant = (f.x >= 0.5 ? 1 : 0)
+        | (f.y >= 0.5 ? 2 : 0)
+        | (f.z >= 0.5 ? 4 : 0);
 
     vec3 a0 = vec3(0.0);
     vec3 ax = vec3(0.0);
@@ -846,6 +865,10 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
                     continue;
                 }
                 if (voxelAt(cell) != 0) {
+                    continue;
+                }
+                int corner = dx | (dy << 1) | (dz << 2);
+                if (!probeMaskAllowed(base, octant, corner)) {
                     continue;
                 }
                 vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
