@@ -257,6 +257,12 @@ float depthToZ(float depth) {
 }
 
 bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, out Hit hit) {
+    // Same per-metacube occupancy quick-out as pure DDA. Empty cubes have no
+    // geometry and their atlas layer stays transparent, so skip view selection
+    // and all atlas lookups for them.
+    if (chunkNonEmpty(cube) == 0) {
+        return false;
+    }
     vec3 center = (vec3(cube) + 0.5) * float(CUBE_SIZE);
     vec3 p0 = origin + dir * tStart;
     vec3 local = p0 - center;
