@@ -119,6 +119,69 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     return rh.albedo * (direct + indirect);
 }
 
+// L0-only probe lookup for participating water media. This mirrors the air
+// probe interpolation in sampleGiBounce but ignores the directional L1 term:
+// fog in-scatter is isotropic and only needs the zeroth-order radiance.
+vec3 sampleGiS0(vec3 p) {
+    vec3 q = p - 0.5;
+    ivec3 base = ivec3(floor(q));
+    vec3 f = q - vec3(base);
+    ivec3 dims = u.dims.xyz;
+    int octant = (f.x >= 0.5 ? 1 : 0)
+        | (f.y >= 0.5 ? 2 : 0)
+        | (f.z >= 0.5 ? 4 : 0);
+    vec3 a0 = vec3(0.0);
+    float wsum = 0.0;
+    for (int dz = 0; dz < 2; dz++) {
+        for (int dy = 0; dy < 2; dy++) {
+            for (int dx = 0; dx < 2; dx++) {
+                ivec3 cell = base + ivec3(dx, dy, dz);
+                if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
+                    continue;
+                }
+                if (voxelAt(cell) != 0) {
+                    continue;
+                }
+                int corner = dx | (dy << 1) | (dz << 2);
+                if (!probeMaskAllowed(base, octant, corner)) {
+                    continue;
+                }
+                vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
+                float w = wv.x * wv.y * wv.z;
+                if (w <= 0.0) {
+                    continue;
+                }
+                a0 += imageLoad(gi0, cell).rgb * w;
+                wsum += w;
+            }
+        }
+    }
+    if (wsum <= 1e-6) {
+        return hemisphereAmbient(vec3(0.0, 1.0, 0.0));
+    }
+    return a0 / wsum * SH_C0;
+}
+
+void waterFogMarch(vec3 start, vec3 dir, float dist, out float transmit, out vec3 inScatter) {
+    const float DENSITY = 0.11;
+    const int STEPS = 6;
+    transmit = exp(-DENSITY * dist);
+    inScatter = vec3(0.0);
+    if (dist <= 1e-5) {
+        return;
+    }
+    float stepLen = dist / float(STEPS);
+    float stepT = exp(-DENSITY * stepLen);
+    float runningT = 1.0;
+    for (int i = 0; i < STEPS; i++) {
+        float t = (float(i) + 0.5) * stepLen;
+        vec3 giS0 = sampleGiS0(start + dir * t);
+        vec3 scatter = vec3(0.055, 0.20, 0.30) * giS0 * u.gi_params.x;
+        inScatter += scatter * runningT * (1.0 - stepT);
+        runningT *= stepT;
+    }
+}
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     vec3 world = texelFetch(u_world_color, px, 0).rgb;
@@ -137,10 +200,8 @@ void main() {
         float waterDist = texelFetch(u_water_depth, px, 0).r;
         bool hasWater = waterNormal.a > 0.5 && waterDist > 0.0;
         float exposure = u.gi_params.x;
-        const float WATER_FOG_DENSITY = 0.11;
 
         vec3 waterPremul = vec3(0.0);
-        vec3 fogColor = vec3(0.0);
         float waterAlpha = 0.0;
         if (hasWater) {
             vec3 v_pos = u.camera_pos.xyz + rayDir * waterDist;
@@ -233,29 +294,28 @@ void main() {
             waterPremul = (reflection * fresnel
                 + body * (1.0 - fresnel) * bodyOpacity
                 + sunSpec) * exposure;
-            fogColor = vec3(0.055, 0.20, 0.30) * (indirect + direct * 0.4) * exposure;
         }
 
         if (u.water_params.x > 0.5) {
             if (hasWater) {
-                float transmit = exp(-WATER_FOG_DENSITY * waterDist);
                 vec3 combined = waterPremul + (1.0 - waterAlpha) * world;
-                col = fogColor * (1.0 - transmit) + combined * transmit;
+                float transmit;
+                vec3 inScatter;
+                waterFogMarch(u.camera_pos.xyz, rayDir, waterDist, transmit, inScatter);
+                col = inScatter + combined * transmit;
             } else {
-                float transmit = exp(-WATER_FOG_DENSITY * worldDist);
-                vec3 n = vec3(0.0, 1.0, 0.0);
-                vec3 gi = sampleGiBounce(worldPos + n * 0.25, n);
-                vec3 fallback =
-                    vec3(0.055, 0.20, 0.30)
-                    * (gi + u.sun_color.rgb
-                        * max(dot(n, normalize(u.sun_dir.xyz)), 0.0) * 0.4)
-                    * exposure;
-                col = fallback * (1.0 - transmit) + world * transmit;
+                float transmit;
+                vec3 inScatter;
+                waterFogMarch(u.camera_pos.xyz, rayDir, worldDist, transmit, inScatter);
+                col = inScatter + world * transmit;
             }
         } else if (hasWater) {
             float path = max(worldDist - waterDist, 0.0);
-            float transmit = exp(-WATER_FOG_DENSITY * path);
-            vec3 fogged = fogColor * (1.0 - transmit) + world * transmit;
+            vec3 surfacePoint = u.camera_pos.xyz + rayDir * waterDist;
+            float transmit;
+            vec3 inScatter;
+            waterFogMarch(surfacePoint, rayDir, path, transmit, inScatter);
+            vec3 fogged = inScatter + world * transmit;
             col = waterPremul + (1.0 - waterAlpha) * fogged;
         }
     }
