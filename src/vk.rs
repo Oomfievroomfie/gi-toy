@@ -1205,6 +1205,7 @@ struct GraphicsPipelineDesc<'a> {
     color_formats: &'a [vk::Format],
     depth_format: vk::Format,
     depth_test: bool,
+    blend: bool,
     layout: vk::PipelineLayout,
 }
 
@@ -1263,7 +1264,13 @@ unsafe fn create_graphics_pipeline(
         .iter()
         .map(|_| {
             vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(false)
+                .blend_enable(desc.blend)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
                 .color_write_mask(vk::ColorComponentFlags::RGBA)
         })
         .collect();
@@ -1739,6 +1746,7 @@ unsafe fn create_impostor_resources(
             color_formats: &target_formats,
             depth_format: DEPTH_FORMAT,
             depth_test: true,
+            blend: false,
             layout: impostor_pipeline_layout,
         },
     )?;
@@ -2491,6 +2499,7 @@ unsafe fn create_graphics_resources(
             color_formats: &color_formats,
             depth_format: DEPTH_FORMAT,
             depth_test: false,
+            blend: false,
             layout: pipeline_layout,
         },
     )?;
@@ -2536,6 +2545,7 @@ unsafe fn create_graphics_resources(
             color_formats: &color_formats,
             depth_format: DEPTH_FORMAT,
             depth_test: true,
+            blend: true,
             layout: pipeline_layout,
         },
     )?;
@@ -2575,6 +2585,7 @@ unsafe fn create_graphics_resources(
             color_formats: &color_formats,
             depth_format: DEPTH_FORMAT,
             depth_test: true,
+            blend: false,
             layout: pipeline_layout,
         },
     )?;
@@ -2608,6 +2619,7 @@ unsafe fn create_graphics_resources(
             color_formats: &color_formats,
             depth_format: DEPTH_FORMAT,
             depth_test: false,
+            blend: false,
             layout: pipeline_layout,
         },
     )?;
@@ -2621,6 +2633,7 @@ unsafe fn create_graphics_resources(
             color_formats: &[],
             depth_format: DEPTH_FORMAT,
             depth_test: true,
+            blend: false,
             layout: pipeline_layout,
         },
     )?;

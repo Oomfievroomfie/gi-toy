@@ -42,6 +42,45 @@ float sampleCsm(vec3 pos, vec3 n, float ndl) {
     return texture(u_shadow, vec4(uv, float(cascade), ndc.z - bias));
 }
 
+// Shades a secondary reflection hit like an ordinary opaque surface: the
+// current lighting mode picks GI/fallback indirect light and shadow method.
+// forceDda is used only by the brute-force reflection debug reference.
+vec3 shadeReflectedHit(Hit rh, bool forceDda) {
+    vec3 rn = normalize(rh.normal);
+    vec3 sunDir = normalize(u.sun_dir.xyz);
+    float lighting_mode = u.gi_params.y;
+    bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
+    bool dda_sun_shadows = lighting_mode > 1.5;
+    float ndl = max(dot(rn, sunDir), 0.0);
+    float visibility = 1.0;
+    if ((forceDda || gi_enabled || dda_sun_shadows) && ndl > 0.0) {
+        if (!forceDda && u.shadow_params.x > 0.5) {
+            visibility = sampleCsm(rh.pos, rn, ndl);
+        } else {
+            Hit shadowHit;
+            bool blocked;
+            if (forceDda || dda_sun_shadows) {
+                blocked = ddaWorld(rh.pos + rn * 0.6, sunDir, 300.0, shadowHit);
+            } else {
+                blocked = traceScene(rh.pos + rn * 0.6, sunDir, 300.0, shadowHit);
+            }
+            if (blocked) {
+                visibility = 0.0;
+            }
+        }
+    }
+    vec3 direct = u.sun_color.rgb * (ndl * visibility);
+    vec3 indirect = vec3(0.0);
+    if (gi_enabled) {
+        indirect = sampleGiBounce(rh.pos + rn * 0.8, rn);
+    } else {
+        vec3 sky_ambient = vec3(0.36, 0.44, 0.56);
+        vec3 ground_ambient = vec3(0.18, 0.16, 0.14);
+        indirect = mix(ground_ambient, sky_ambient, 0.5 + 0.5 * rn.y);
+    }
+    return rh.albedo * (direct + indirect);
+}
+
 void main() {
     bool isWater = v_layer > 9.5; // blocks::WATER_LAYER
     vec3 albedo = vec3(1.0);
@@ -100,50 +139,37 @@ void main() {
     }
 
     vec3 col;
+    float outAlpha = 1.0;
     if (isWater) {
         // The water normal comes from the surface and the reflection direction
-        // is arbitrary relative to all cube-view axes.
+        // is arbitrary relative to all cube-view axes. Production reflections
+        // use the current GI trace mode's scene raytracer (I/IX/DDA); the
+        // debug flag forces brute-force DDA as a reference.
         vec3 reflDir = reflect(-viewDir, n);
-        if (u.gi_params.w > 0.5) {
-            // Debug reference: exact, non-aligned voxel DDA for the mirror ray.
-            // The hit is shaded like an ordinary opaque surface with exact DDA
-            // sun visibility plus the current GI field.
-            Hit rh;
-            vec3 reflection;
-            if (ddaWorld(v_pos + n * 0.05, reflDir, 500.0, rh)) {
-                vec3 rn = normalize(rh.normal);
-                float rndl = max(dot(rn, sunDir), 0.0);
-                float rvis = 1.0;
-                if (rndl > 0.0) {
-                    Hit rshadow;
-                    if (ddaWorld(rh.pos + rn * 0.6, sunDir, 300.0, rshadow)) {
-                        rvis = 0.0;
-                    }
-                }
-                vec3 rdirect = u.sun_color.rgb * (rndl * rvis);
-                vec3 rindirect = vec3(0.0);
-                if (gi_enabled) {
-                    rindirect = sampleGiBounce(rh.pos + rn * 0.8, rn);
-                } else {
-                    vec3 sky_ambient = vec3(0.36, 0.44, 0.56);
-                    vec3 ground_ambient = vec3(0.18, 0.16, 0.14);
-                    rindirect = mix(ground_ambient, sky_ambient, 0.5 + 0.5 * rn.y);
-                }
-                reflection = rh.albedo * (rdirect + rindirect);
-            } else {
-                reflection = skyRadiance(reflDir);
-            }
+        bool reflectionDda = u.gi_params.w > 0.5;
+        Hit rh;
+        vec3 reflection;
+        bool hit = reflectionDda
+            ? ddaWorld(v_pos + n * 0.05, reflDir, 500.0, rh)
+            : traceScene(v_pos + n * 0.05, reflDir, 500.0, rh);
+        if (hit) {
+            reflection = shadeReflectedHit(rh, reflectionDda);
+        } else {
+            reflection = skyRadiance(reflDir);
+        }
+        if (reflectionDda) {
             col = reflection;
         } else {
-            // Cheap GI approximation: reconstruct arbitrary-direction radiance
-            // from the L1 SH probe field. No SSR, second camera, or extra RT.
-            vec3 reflection = gi_enabled
-                ? sampleGiRadiance(v_pos + n * 0.75, reflDir)
-                : skyRadiance(reflDir);
             float ndv = clamp(dot(n, viewDir), 0.0, 1.0);
             float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
             vec3 body = vec3(0.018, 0.060, 0.075) * (direct + indirect);
-            col = mix(body, reflection, fresnel);
+            // A small absorption-term opacity keeps the water tinted while
+            // the rest of the Fresnel energy is transmitted from the already
+            // rendered underwater terrain through alpha blending.
+            float bodyOpacity = 0.22;
+            outAlpha = fresnel + (1.0 - fresnel) * bodyOpacity;
+            col = (reflection * fresnel + body * (1.0 - fresnel) * bodyOpacity)
+                / max(outAlpha, 1e-4);
         }
     } else {
         col = albedo * (direct + indirect);
@@ -151,5 +177,5 @@ void main() {
     col *= u.gi_params.x;
     col = col / (1.0 + col);
     col = pow(col, vec3(1.0 / 2.2));
-    out_color = vec4(col, 1.0);
+    out_color = vec4(col, outAlpha);
 }

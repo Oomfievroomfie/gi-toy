@@ -4,9 +4,9 @@ A small Minecraft-style voxel world in Rust using **Vulkan 1.3**, **winit**, and
 
 The world is 128 × 48 × 128 voxels generated with 3D Perlin noise (terrain heights, mountains, caves, trees). It is divided into 1536 **GI metacubes** of 8 × 8 × 8 voxels. Each metacube has 26 impostor views (the 26 cube-face, edge and vertex directions) rasterized at 32 × 32, stored as BC1 color + BC4 depth texture arrays, and ray traced in compute shaders for GI. No hardware ray tracing is used.
 
-Lowland columns below sea level are covered by a flat, opaque water surface at `SEA_LEVEL + 1`. Water is not part of the voxel grid or GI tracing. Its Fresnel reflection direction is evaluated directly against the same arbitrary-direction L1 GI radiance probe field (`sampleGiRadiance`), not with SSR, a second mirrored camera, or an extra ray trace. Press `T` (or `--reflection-dda-debug`) to replace that with a brute-force non-aligned voxel-DDA reflection debug reference.
+Lowland columns below sea level are covered by a flat water surface at `SEA_LEVEL + 1`. Water is not part of the voxel grid, but its arbitrary reflection direction is traced by the current GI trace mode's scene raytracer (`traceScene`: I, IX, or DDA) and the hit is shaded with the current lighting mode — no SSR, mirrored camera, or extra ray tracer. The water pass is alpha-blended: after a small absorption-term opacity, the rest of the Fresnel energy transmits to the already-rendered underwater terrain. Press `T` (or `--reflection-dda-debug`) to force the brute-force non-aligned voxel-DDA reflection debug reference instead.
 
-![Water reflecting the tree-lined shore via the GI probe field](docs/water.png)
+![Transparent Fresnel water reflection traced with the current GI mode](docs/water.png)
 
 ![Brute-force DDA reflection debug reference for the same water view](docs/water_reflection_dda.png)
 
