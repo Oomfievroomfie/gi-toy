@@ -58,12 +58,16 @@ vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA s
     vec4 view_v[VIEW_COUNT];
     mat4 shadow_vp[SHADOW_CASCADES];
     vec4 shadow_splits;  // far view depth of each cascade
-    vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size, z = lit billboard debug
+    vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size, z = lit billboard debug, w = active view count
 };
 
 layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
     Scene u;
 };
+
+int activeViewCount() {
+    return int(u.shadow_params.w + 0.5);
+}
 
 layout(set = 0, binding = BC1_BINDING) uniform sampler2DArray u_bc1;
 layout(set = 0, binding = BC4_BINDING) uniform sampler2DArray u_bc4;
@@ -169,7 +173,8 @@ bool ddaVoxels(ivec3 cube, float tStart, float tEnd, vec3 origin, vec3 dir, out 
 
     float tCur = tStart;
     int lastAxis = -1;
-    for (int i = 0; i < 48; i++) {
+    int maxSteps = u.cube_dims.w * 6;
+    for (int i = 0; i < maxSteps; i++) {
         int block = voxelAt(v);
         if (block != 0) {
             vec3 n;
@@ -264,7 +269,7 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
     // Pick the cube face/edge/vertex view looking most directly into the ray.
     int best = 0;
     float bestDot = -1e9;
-    for (int i = 0; i < VIEW_SET_COUNT; i++) {
+    for (int i = 0; i < activeViewCount(); i++) {
         float d = dot(u.view_n[i].xyz, -dir);
         if (d > bestDot) {
             bestDot = d;
@@ -323,7 +328,7 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
         // cube in the ray direction.
         int opposite = 0;
         float oppositeDot = -1e9;
-        for (int i = 0; i < VIEW_SET_COUNT; i++) {
+        for (int i = 0; i < activeViewCount(); i++) {
             float d = dot(u.view_n[i].xyz, dir);
             if (d > oppositeDot) {
                 oppositeDot = d;
@@ -440,7 +445,8 @@ bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 
     float tCur = 0.0;
     int lastAxis = -1;
-    for (int i = 0; i < 512; i++) {
+    int maxSteps = u.dims.x + u.dims.y + u.dims.z;
+    for (int i = 0; i < maxSteps; i++) {
         ivec3 chunk = v / CUBE_SIZE;
         if (chunkNonEmpty(chunk) == 0) {
             // Quick-out for an empty 8x8x8 metacube: jump to its exit instead
@@ -585,7 +591,8 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     }
 
     // 2. For every following metacube test its impostor views.
-    for (int i = 0; i < 256; i++) {
+    int maxCells = u.cube_dims.x + u.cube_dims.y + u.cube_dims.z;
+    for (int i = 0; i < maxCells; i++) {
         int axis = 0;
         if (tMaxC[1] < tMaxC[axis]) axis = 1;
         if (tMaxC[2] < tMaxC[axis]) axis = 2;

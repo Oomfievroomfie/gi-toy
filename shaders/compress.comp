@@ -23,6 +23,9 @@ layout(push_constant) uniform Push {
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+shared int sBest[1024];
+shared float sDepth[1024];
+
 const ivec2 ATLAS_SIZE = ivec2(1088, 64);
 const uint BLOCKS_X = 272u;  // 1088 / 4
 const uint BLOCKS_Y = 16u;   // 64 / 4
@@ -275,6 +278,7 @@ void main() {
         return;
     }
     ivec2 base = block * 4;
+    ivec2 relBase = ivec2(gl_LocalInvocationID.xy) * 4;
     vec3 colors[16];
     vec3 normalColors[16];
     float depths[16];
@@ -287,56 +291,71 @@ void main() {
             colors[i] = color.rgb;
             normalColors[i] = texelFetch(u_normal, p, 0).rgb;
             depths[i] = texelFetch(u_depth, p, 0).r;
+            int tileIndex = (relBase.y + y) * 32 + relBase.x + x;
+            sDepth[tileIndex] = depths[i];
+            sBest[tileIndex] = color.a > 0.5 ? tileIndex : -1;
             if (color.a > 0.5) {
                 validMask |= 1u << uint(i);
             }
         }
     }
     // Empty texels carry no depth. Fill each from the nearest actually filled
-    // texel in the whole 32x32 view tile (not just this 4x4 block), so empty
-    // pixels inherit a meaningful neighboring depth even across block edges.
-    // The BC1 cutout remains the only occupancy test in the shaders.
-    float filled[16];
-    for (int i = 0; i < 16; i++) {
-        filled[i] = 0.0;
-        if (((validMask >> uint(i)) & 1u) != 0u) {
-            filled[i] = depths[i];
-            continue;
-        }
-        ivec2 p = base + ivec2(i & 3, i >> 2);
-        ivec2 tileMin = (p / 32) * 32;
-        ivec2 tileMax = tileMin + 31;
-        float bestDepth = 0.0;
-        int bestD2 = 1 << 30;
-        for (int r = 1; r <= 32; r++) {
-            bool found = false;
-            for (int dy = -r; dy <= r; dy++) {
-                for (int dx = -r; dx <= r; dx++) {
-                    if (abs(dx) != r && abs(dy) != r) {
-                        continue;
-                    }
-                    ivec2 q = p + ivec2(dx, dy);
-                    if (q.x < tileMin.x || q.y < tileMin.y
-                        || q.x > tileMax.x || q.y > tileMax.y) {
-                        continue;
-                    }
-                    if (texelFetch(u_color, q, 0).a > 0.5) {
-                        int d2 = dx * dx + dy * dy;
+    // texel in the whole 32x32 view tile using a shared-memory jump flood
+    // instead of a per-texel whole-tile search. The BC1 cutout remains the
+    // only occupancy test in the shaders.
+    barrier();
+    for (int step = 16; step >= 1; step >>= 1) {
+        int nextBest[16];
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                int i = y * 4 + x;
+                ivec2 p = relBase + ivec2(x, y);
+                int tileIndex = p.y * 32 + p.x;
+                int bestOwner = sBest[tileIndex];
+                int bestD2 = 1 << 30;
+                if (bestOwner >= 0) {
+                    ivec2 c = ivec2(bestOwner % 32, bestOwner / 32);
+                    ivec2 d = p - c;
+                    bestD2 = d.x * d.x + d.y * d.y;
+                }
+                for (int oy = -1; oy <= 1; oy++) {
+                    for (int ox = -1; ox <= 1; ox++) {
+                        if (ox == 0 && oy == 0) {
+                            continue;
+                        }
+                        ivec2 np = p + ivec2(ox, oy) * step;
+                        if (np.x < 0 || np.y < 0 || np.x >= 32 || np.y >= 32) {
+                            continue;
+                        }
+                        int cand = sBest[np.y * 32 + np.x];
+                        if (cand < 0) {
+                            continue;
+                        }
+                        ivec2 c = ivec2(cand % 32, cand / 32);
+                        ivec2 d = p - c;
+                        int d2 = d.x * d.x + d.y * d.y;
                         if (d2 < bestD2) {
                             bestD2 = d2;
-                            bestDepth = texelFetch(u_depth, q, 0).r;
-                            found = true;
+                            bestOwner = cand;
                         }
                     }
                 }
-            }
-            if (found) {
-                break;
+                nextBest[i] = bestOwner;
             }
         }
-        if (bestD2 < (1 << 30)) {
-            filled[i] = bestDepth;
+        barrier();
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                int i = y * 4 + x;
+                sBest[(relBase.y + y) * 32 + relBase.x + x] = nextBest[i];
+            }
         }
+        barrier();
+    }
+    float filled[16];
+    for (int i = 0; i < 16; i++) {
+        int owner = sBest[(relBase.y + (i >> 2)) * 32 + relBase.x + (i & 3)];
+        filled[i] = owner >= 0 ? sDepth[owner] : 0.0;
     }
     uvec2 colorBlock = encodeBc1(colors, validMask);
     uvec2 normalBlock = encodeBc1(normalColors, validMask);

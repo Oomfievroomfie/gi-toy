@@ -4798,6 +4798,7 @@ impl Renderer {
         } else {
             0.0
         };
+        ubo.shadow_params[3] = self.impostor_view_count as f32;
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.cascade_vps = cascades.vps;
         if self.billboard_mode != BillboardMode::Normal {
@@ -5094,6 +5095,7 @@ impl Renderer {
         } else {
             0.0
         };
+        ubo.shadow_params[3] = self.impostor_view_count as f32;
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.cascade_vps = cascades.vps;
         if self.billboard_mode != BillboardMode::Normal {
