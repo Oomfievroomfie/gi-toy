@@ -2,7 +2,7 @@
 
 A small Minecraft-style voxel world in Rust using **Vulkan 1.3**, **winit**, and a primitive metacube-impostor global illumination system.
 
-The world is 128 × 48 × 128 voxels generated with 3D Perlin noise (terrain heights, mountains, caves, trees). It is divided into 1536 **GI metacubes** of 8 × 8 × 8 voxels. Each metacube has 26 impostor views (the 26 cube-face, edge and vertex directions) rasterized at 32 × 32, stored as BC1 color + BC4 depth texture arrays, and ray traced in compute shaders for GI. No hardware ray tracing is used.
+The world is 128 × 48 × 128 voxels generated with 3D Perlin noise (terrain heights, mountains, caves, trees). It is divided into 1536 **GI metacubes** of 8 × 8 × 8 voxels. Each metacube has 34 impostor views — the 18 vertical face/edge/vertex directions plus ±15° tilted splits of the 8 horizontal face/edge directions — rasterized at 32 × 32, stored as BC1 color + BC4 depth + BC1 normal texture arrays, and ray traced in compute shaders for GI. No hardware ray tracing is used.
 
 Lowland columns below sea level are covered by a flat water surface at `SEA_LEVEL + 1`. Water is not part of the voxel grid, but its arbitrary reflection direction is traced by the current GI trace mode's scene raytracer (`traceScene`: I, IX, or DDA) and the hit is shaded with the current lighting mode — no SSR, mirrored camera, or extra ray tracer. Because the surface lies on a metacube boundary, reflection rays start just above or below it on the viewer's side: upward rays in the upper cube, underwater/downward rays in the lower cube. Hybrid I therefore uses its local DDA for the starting cube and impostors only for foreign cubes. Reflected-hit shadow lookups in impostor trace modes use a separate sun-direction bias and ray-side offset to avoid reflected self-shadow seams; pure DDA keeps the normal-based reference bias. Fresnel uses Schlick with F0 = 0.02 and the unsigned incidence cosine, so it stays correct when viewed underwater. The water pass is alpha-blended: after a small absorption-term opacity, the rest of the Fresnel energy transmits to the already-rendered underwater terrain. Water is excluded from the CSM shadow pass. Press `T` (or `--reflection-dda-debug`) to force the brute-force non-aligned voxel-DDA reflection debug reference instead.
 
@@ -99,9 +99,9 @@ For every non-empty 8³ metacube the CPU builds one billboard quad lying in the 
 4. reconstructs the displaced point and writes `gl_FragDepth` so the billboards depth-sort against each other,
 5. in the first debug mode uses only simple view-axis lighting (no world DDA, terrain mesh, GI field, or actual-world shadows).
 
-The third view mode samples a rendered world-normal impostor atlas (the same 26 views; world-space normals encoded as `n*0.5+0.5` and compressed to BC1) at the displaced lookup. It lights with those per-texel normals using the current direct-sun shadow method — CSM when enabled, otherwise the current GI trace mode's shadow tracer, or exact DDA in the no-GI DDA-shadows mode — and does not enable or sample GI.
+The third view mode samples a rendered world-normal impostor atlas (the same 34 views; world-space normals encoded as `n*0.5+0.5` and compressed to BC1) at the displaced lookup. It lights with those per-texel normals using the current direct-sun shadow method — CSM when enabled, otherwise the current GI trace mode's shadow tracer, or exact DDA in the no-GI DDA-shadows mode — and does not enable or sample GI.
 
-The remaining cracks between neighboring billboards are inherent to this coarse 26-view, 32 × 32 impostor approximation. No conservative rasterization, dilation, or world expansion is used.
+The remaining cracks between neighboring billboards are inherent to this coarse 34-view, 32 × 32 impostor approximation. No conservative rasterization, dilation, or world expansion is used.
 
 ## How it works
 
@@ -112,16 +112,16 @@ The remaining cracks between neighboring billboards are inherent to this coarse 
 - Block types: grass, dirt, stone, sand, snow, log, leaves, bedrock. Block textures are generated procedurally into a 16×16 texture array (`src/blocks.rs`).
 - A static terrain mesh is built from exposed voxel faces (`src/mesh.rs`).
 
-### 2. Runtime impostor generation (26 views → BC1 + BC4 + normals)
+### 2. Runtime impostor generation (34 views → BC1 + BC4 + BC1 normals)
 
 For every metacube with geometry:
 
-- 26 orthographic views come from the 26 nonzero cube-face/edge/vertex directions, `{-1, 0, 1}³` normalized (`src/views.rs`), tiled 13 × 2 in a 416 × 64 layer.
-- Against 120k uniform sphere samples, this set lowers the worst-case nearest-view angle from about 37.3° (the old 20-face icosahedron set) to 27.6°, and the mean angle from 18.0° to 15.5°. It uses 39 MiB total for both texture arrays instead of 30 MiB (+30%). For comparison, a 32-direction set made from the 12 icosahedron vertices plus its 20 face normals reaches 22.7° coverage at 48 MiB total.
+- 34 orthographic views (`src/views.rs`): the 18 cube directions with a nonzero Y component, plus the 8 horizontal face/edge directions each split into up/down 15°-tilted directions. They are tiled 17 × 2 in a 544 × 64 layer. GI view-direction weights are the approximate spherical Voronoi solid angles of this tilted set.
+- This experiment keeps worst-case nearest-view coverage at about 27.4° (sampled against the previous 27.6° 26-view set) while adding horizontal-view redundancy.
 - A graphics pipeline rasterizes the cube's exposed voxel faces into an `R8G8B8A8_UNORM` color target and an `R32_SFLOAT` depth target with a `D32_SFLOAT` hardware depth buffer. The projection accounts for Vulkan's top-left framebuffer / y-down NDC.
 - A compute shader (`shaders/compress.comp`) encodes each 4 × 4 block into a BC1 color block and a BC4 depth block in storage buffers. Empty color texels use BC1's transparent cutout (alpha 0); mixed/empty blocks therefore use BC1's 3-color + transparent mode.
 - Empty depth texels are not encoded as depth 0. Each is filled from the nearest valid texel in the same 4 × 4 block before BC4 encoding (an all-empty block stays zero), and the shaders use the BC1 alpha cutout to decide whether a depth is real. This keeps BC4's endpoints and 3-bit levels confined to actual surface depths instead of wasting range on zeros.
-- The buffers are copied into two texture arrays (`BC1_RGBA_UNORM_BLOCK` and `BC4_UNORM_BLOCK`), one layer per metacube (19.5 MiB each for 1536 layers, 39 MiB total). Empty metacube color layers are initialized to transparent cutout blocks (c0 == c1 with all indices 3), not zero BC1 blocks, since an all-zero BC1 block decodes as opaque; empty depth layers are zero.
+- The buffers are copied into three texture arrays (`BC1_RGBA_UNORM_BLOCK` color, `BC4_UNORM_BLOCK` depth, `BC1_RGBA_UNORM_BLOCK` normals), one layer per metacube (~25.5 MiB per BC1 array and ~12.75 MiB for BC4). Empty metacube color layers are initialized to transparent cutout blocks (c0 == c1 with all indices 3), not zero BC1 blocks, since an all-zero BC1 block decodes as opaque; empty depth layers are zero.
 - The same raster pass also writes world-space vertex normals (`n*0.5+0.5`, RGBA8); the compression shader encodes them with BC1 into their own texture array. This atlas is sampled only by the lit billboard debug mode.
 
 The generation is one-time startup work; all of the above happens at runtime on the GPU.
@@ -161,7 +161,7 @@ No ray-tracing hardware or RT extensions are used.
 - Two history sets are ping-ponged (8 images total, 48 MiB). Solid voxels get zero probes and are skipped during interpolation.
 - While GI is active, not paused, and not yet converged, every frame:
   - `gi_copy.comp` copies the current history into the write set (clearing solid probes).
-  - `gi_update.comp` updates 8 z-slices of probes. In I and IX, each air probe shoots rays along the 26 cube face/edge/vertex directions (the same directions as the impostor views), weighted by their spherical Voronoi solid angles. Every cube the ray enters then selects the exactly opposite orthographic view, so its projection matches the ray direction and cannot leak through silhouette/edge mismatch. DDA mode is the conventional reference: it instead shoots 16 uniformly random directions per update with 4π/N Monte Carlo weights, using exact voxel traversal.
+- `gi_update.comp` updates 8 z-slices of probes. In I and IX, each air probe shoots rays along the 34 impostor view directions, weighted by their precomputed spherical Voronoi solid angles (stored in the fourth component of `view_n`). Every cube the ray enters then selects the exactly matching orthographic view, so its projection matches the ray direction. DDA mode is the conventional reference: it instead shoots 16 uniformly random directions per update with 4π/N Monte Carlo weights, using exact voxel traversal.
   - A ray that hits a surface evaluates:
     - direct sun with a shadow ray through the same scene, and
     - indirect light from the previous frame's probe field, sampled trilinearly at the hit point and projected onto the hit normal.
@@ -210,7 +210,7 @@ docs/              README screenshots
 
 ## Limitations / notes
 
-- The 32 × 32, 26-view impostors are deliberately primitive. Nearest-view selection and single-texel sampling produce visible seams, blockiness, and angular error. The single displacement step reduces the angle error but does not eliminate it.
+- The 32 × 32, 34-view impostors are deliberately primitive. Nearest-view selection and single-texel sampling produce visible seams, blockiness, and angular error. The single displacement step reduces the angle error but does not eliminate it.
 - The debug billboard view intentionally shows those impostors directly; gaps between billboards remain.
 - GI is indirect-light-only in the probe field; direct sun is added analytically in the shading pass. Sky visibility comes from probes missing the world and seeing the sky dome.
 - No water, transparency, entities, or physics; this is a noclip fly-through demo.

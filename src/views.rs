@@ -1,11 +1,8 @@
 //! Impostor view directions used by the GI metacubes.
 //!
-//! Instead of the 20 face normals of an icosahedron, each cube uses the 26
-//! directions of a cube's faces, edges and vertices: every nonzero vector in
-//! {-1, 0, 1}^3, normalized. Compared with the icosahedron set this lowers the
-//! worst-case angular error from about 37.3 degrees to 27.6 degrees (and the
-//! mean nearest-view error from about 18.0 to 15.5 degrees) for 30% more view
-//! storage.
+//! Instead of the 20 face normals of an icosahedron, each cube uses the cube's
+//! faces, edges and vertices, with each horizontal face/edge direction split
+//! into two directions tilted +/-15 degrees up/down. That gives 34 views.
 //!
 //! Every view is orthographic from direction `n` (the direction from the cube
 //! toward its view camera). `u` and `v` are the image right and up axes. The
@@ -13,10 +10,11 @@
 //! raytracer agree on view selection and projection.
 
 use glam::Vec3;
+use std::f32::consts::TAU;
 
-pub const VIEW_COUNT: usize = 26;
-/// The views are tiled 13 by 2 in each cube's atlas layer (416 x 64 pixels).
-pub const VIEW_COLS: usize = 13;
+pub const VIEW_COUNT: usize = 34;
+/// The views are tiled 17 by 2 in each cube's atlas layer (544 x 64 pixels).
+pub const VIEW_COLS: usize = 17;
 pub const VIEW_ROWS: usize = 2;
 pub const VIEW_RES: u32 = 32;
 pub const ATLAS_W: u32 = VIEW_COLS as u32 * VIEW_RES;
@@ -33,10 +31,13 @@ pub struct ViewBasis {
     pub u: Vec3,
     /// Image +Y (up) axis.
     pub v: Vec3,
+    /// Approximate spherical Voronoi weight (solid angle in steradians).
+    pub weight: f32,
 }
 
-/// Returns the 26 orthonormal view bases, ordered by their integer direction
-/// (x, y, z nested from -1 to 1, skipping zero).
+/// Returns the 34 orthonormal view bases. The horizontal cube-face and
+/// horizontal edge directions are each split into up/down 15-degree tilts;
+/// the remaining 18 vertical face/edge/vertex directions are unchanged.
 pub fn view_bases() -> [ViewBasis; VIEW_COUNT] {
     let mut dirs = Vec::with_capacity(VIEW_COUNT);
     for x in -1..=1 {
@@ -45,7 +46,14 @@ pub fn view_bases() -> [ViewBasis; VIEW_COUNT] {
                 if x == 0 && y == 0 && z == 0 {
                     continue;
                 }
-                dirs.push(Vec3::new(x as f32, y as f32, z as f32).normalize());
+                if y == 0 {
+                    let h = Vec3::new(x as f32, 0.0, z as f32).normalize();
+                    let tilt = 15.0f32.to_radians();
+                    dirs.push((h * tilt.cos() + Vec3::Y * tilt.sin()).normalize());
+                    dirs.push((h * tilt.cos() - Vec3::Y * tilt.sin()).normalize());
+                } else {
+                    dirs.push(Vec3::new(x as f32, y as f32, z as f32).normalize());
+                }
             }
         }
     }
@@ -55,6 +63,7 @@ pub fn view_bases() -> [ViewBasis; VIEW_COUNT] {
         n: Vec3::X,
         u: Vec3::Y,
         v: Vec3::Z,
+        weight: 0.0,
     }; VIEW_COUNT];
 
     for (i, n) in dirs.into_iter().enumerate() {
@@ -64,9 +73,47 @@ pub fn view_bases() -> [ViewBasis; VIEW_COUNT] {
         let f = -n;
         let s = f.cross(up).normalize();
         let v = s.cross(f).normalize();
-        views[i] = ViewBasis { n, u: s, v };
+        views[i] = ViewBasis {
+            n,
+            u: s,
+            v,
+            weight: 0.0,
+        };
+    }
+    let weights = view_weights(&views);
+    for (view, weight) in views.iter_mut().zip(weights) {
+        view.weight = weight;
     }
     views
+}
+
+fn view_weights(views: &[ViewBasis; VIEW_COUNT]) -> [f32; VIEW_COUNT] {
+    // Approximate the spherical Voronoi solid angle of each view direction by
+    // deterministic uniform-sphere sampling, then normalize the total to 4π.
+    const SAMPLES: usize = 65536;
+    let mut weights = [0f32; VIEW_COUNT];
+    let golden = std::f32::consts::PI * (3.0 - 5.0f32.sqrt());
+    for i in 0..SAMPLES {
+        let y = 1.0 - 2.0 * (i as f32 + 0.5) / SAMPLES as f32;
+        let r = (1.0 - y * y).sqrt();
+        let phi = i as f32 * golden;
+        let d = Vec3::new(r * phi.cos(), y, r * phi.sin());
+        let mut best = 0usize;
+        let mut best_dot = f32::NEG_INFINITY;
+        for (j, view) in views.iter().enumerate() {
+            let dot = view.n.dot(d);
+            if dot > best_dot {
+                best_dot = dot;
+                best = j;
+            }
+        }
+        weights[best] += 1.0;
+    }
+    let total: f32 = weights.iter().sum();
+    for w in &mut weights {
+        *w *= TAU / total;
+    }
+    weights
 }
 
 /// Select the view whose outward normal best opposes a ray direction, i.e.
@@ -89,7 +136,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn twenty_six_distinct_and_well_distributed_views() {
+    fn thirty_four_distinct_and_well_distributed_views() {
         let views = view_bases();
         assert_eq!(views.len(), VIEW_COUNT);
         for (i, v) in views.iter().enumerate() {
@@ -102,8 +149,8 @@ mod tests {
             }
         }
 
-        // Every direction should have a view within about 27.6 degrees. This
-        // is the main improvement over the old 20-view icosahedron set (~37.3).
+        // The split horizontal views should keep worst-case coverage at least
+        // as tight as the old 26-view set.
         let mut worst = 1.0f32;
         for i in 0..4000 {
             let y = 1.0 - 2.0 * (i as f32 + 0.5) / 4000.0;

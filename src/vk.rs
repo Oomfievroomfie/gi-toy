@@ -1,8 +1,8 @@
 //! Raw Vulkan 1.3 renderer.
 //!
 //! Pipeline overview:
-//! 1. At start-up the 26 cube-face/edge/vertex views of every 8^3 GI metacube
-//!    are rasterized with a normal graphics pipeline into a 416x64 RGBA8 target
+//! 1. At start-up the 34 impostor views of every 8^3 GI metacube
+//!    are rasterized with a normal graphics pipeline into a 544x64 RGBA8 target
 //!    plus an R32F depth target. A compute shader immediately encodes both as
 //!    BC1 and BC4 blocks into staging storage buffers.
 //! 2. Those buffers are copied into two texture arrays (BC1 color, BC4 depth).
@@ -156,7 +156,7 @@ struct SceneUbo {
     shadow_splits: [f32; CASCADE_COUNT],
     shadow_params: [f32; 4],
 }
-const _: () = assert!(size_of::<SceneUbo>() == 1808);
+const _: () = assert!(size_of::<SceneUbo>() == 2192);
 
 impl SceneUbo {
     #[allow(deprecated)]
@@ -215,7 +215,7 @@ impl SceneUbo {
         ubo.cube_dims = [NCX, NCY, NCZ, CUBE];
         for i in 0..VIEW_COUNT {
             let v = views[i];
-            ubo.view_n[i] = [v.n.x, v.n.y, v.n.z, 0.0];
+            ubo.view_n[i] = [v.n.x, v.n.y, v.n.z, v.weight];
             ubo.view_u[i] = [v.u.x, v.u.y, v.u.z, 0.0];
             ubo.view_v[i] = [v.v.x, v.v.y, v.v.z, 0.0];
         }
@@ -3184,7 +3184,7 @@ unsafe fn create_render_assets(
     )?;
     let gi_mib = (2.0 * 4.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
     println!(
-        "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), {} slices updated per frame, 26 cube-direction rays per probe per update",
+        "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), {} slices updated per frame, view-direction rays per probe per update",
         WX * WY * WZ, gi_mib, GI_SLICES_PER_FRAME
     );
     Ok(RenderAssets {

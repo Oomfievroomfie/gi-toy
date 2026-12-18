@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 // Progressive GI: for each air probe in the selected z-slice range, shoot the
-// 26 view-aligned cube directions through the metacube impostors / DDA, shade
+// 34 view-aligned directions through the metacube impostors / DDA, shade
 // first hits with sun + previous-frame indirect light, project the weighted
 // result into L1 spherical harmonics, and blend it into the probe history.
 //
@@ -87,7 +87,7 @@ void main() {
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
-    // I/IX shoot along the 26 cube face/edge/vertex directions so every
+    // I/IX shoot along the 34 orthographic impostor view directions so every
     // crossed cube has an exactly matching orthographic impostor view. DDA is
     // the conventional reference and instead uses uniform random directions
     // with Monte Carlo 4*pi/N weights; DDA does not need view-aligned rays.
@@ -102,10 +102,7 @@ void main() {
         } else {
             vec3 view_dir = u.view_n[r].xyz;
             dir = -view_dir;
-            int nonZero = int(abs(view_dir.x) > 0.01)
-                + int(abs(view_dir.y) > 0.01)
-                + int(abs(view_dir.z) > 0.01);
-            weight = nonZero == 1 ? 0.57528 : (nonZero == 2 ? 0.46471 : 0.44227);
+            weight = u.view_n[r].w; // spherical Voronoi solid angle
         }
         Hit h;
         vec3 radiance;

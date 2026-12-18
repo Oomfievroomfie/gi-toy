@@ -27,11 +27,11 @@
 #endif
 
 const int CUBE_SIZE = 8;
-const int VIEW_COUNT = 26;   // cube faces + edges + vertices
-const int VIEW_COLS = 13;    // 26 views tiled 13 x 2
+const int VIEW_COUNT = 34;   // cube faces + edges + vertices, horizontal views split +/-15 deg
+const int VIEW_COLS = 17;    // 34 views tiled 17 x 2
 const int VIEW_RES = 32;
 const int SHADOW_CASCADES = 4;
-const float ATLAS_W = 416.0;
+const float ATLAS_W = 544.0;
 const float ATLAS_H = 64.0;
 const float R_BOUND = 6.928203230275509; // half diagonal of an 8^3 cube
 const float SH_C0 = 0.28209479177387814;
@@ -215,10 +215,10 @@ bool ddaVoxels(ivec3 cube, float tStart, float tEnd, vec3 origin, vec3 dir, out 
 }
 
 // ---------------------------------------------------------------------------
-// Impostor sampling: choose one of 26 views from the ray's absolute direction,
+// Impostor sampling: choose one of the 34 views from the ray's absolute direction,
 // project the ray/entry point into that view and read one texel of the BC1
 // color and BC4 depth atlases. View tiles are 32x32, tiled 13 columns by 2
-// rows inside each cube's 416x64 atlas layer.
+// rows inside each cube's 544x64 atlas layer.
 // ---------------------------------------------------------------------------
 vec2 impostorUV(int view, float un, float vn) {
     vec2 tile = vec2(float(view % VIEW_COLS), float(view / VIEW_COLS));

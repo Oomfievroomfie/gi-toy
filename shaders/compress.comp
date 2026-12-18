@@ -1,7 +1,7 @@
 #version 460
 
-// Compresses one impostor atlas (26 views, each 32x32, tiled 13x2 into
-// 416x64) into BC1 colour blocks and BC4 depth blocks. Runs for each metacube
+// Compresses one impostor atlas (34 views, each 32x32, tiled 17x2 into
+// 544x64) into BC1 colour/normal blocks and BC4 depth blocks. Runs for each metacube
 // right after its views have been rasterized. Output is written to storage
 // buffers that are copied into the BC1 / BC4 texture arrays.
 
@@ -22,8 +22,8 @@ layout(push_constant) uniform Push {
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-const ivec2 ATLAS_SIZE = ivec2(416, 64);
-const uint BLOCKS_X = 104u;  // 416 / 4
+const ivec2 ATLAS_SIZE = ivec2(544, 64);
+const uint BLOCKS_X = 136u;  // 544 / 4
 const uint BLOCKS_Y = 16u;   // 64 / 4
 const uint WORDS_PER_LAYER = BLOCKS_X * BLOCKS_Y * 2u; // 3328 uints = 13312 bytes
 
