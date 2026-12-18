@@ -57,13 +57,18 @@ vec3 randomDirection(ivec3 probe, uint frame, uint ray) {
 }
 
 vec3 probeOffset(ivec3 probe, uint frame) {
-    vec3 d = randomDirection(probe, frame, 41u);
     uint h = uint(probe.x) * 73856093u
            ^ uint(probe.y) * 19349663u
            ^ uint(probe.z) * 83492791u
            ^ (frame + 29u) * 2654435761u;
-    float u = float(hashU(h) & 0xFFFFFFu) / 16777216.0;
-    return d * (0.75 * pow(u, 1.0 / 3.0));
+    h = hashU(h);
+    float ux = float(h & 0xFFFFFFu) / 16777216.0;
+    h = hashU(h);
+    float uy = float(h & 0xFFFFFFu) / 16777216.0;
+    h = hashU(h);
+    float uz = float(h & 0xFFFFFFu) / 16777216.0;
+    // This probe owns the entire one-cell cube around it, not a sphere.
+    return vec3(ux, uy, uz) - 0.5;
 }
 
 void main() {
@@ -104,10 +109,12 @@ void main() {
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
     vec3 rayOrigin = probePos;
     if (!uniformReference) {
-        // One random offset per probe per update, shared by every view ray.
-        // The offset is > half a cell so neighbouring probes' sample volumes
-        // overlap, spreading their occlusion tests around. Moving an
-        // orthographic view ray's origin does not change its view alignment.
+        // One random offset per probe per update, uniformly inside this
+        // probe's own one-cell cube and shared by every view ray. Adjacent
+        // cubes touch at their faces, so neighbouring probes' sampling regions
+        // reach the same boundary while each sample remains attributable to
+        // its own cell. Moving an orthographic view ray's origin does not
+        // change its view alignment.
         // Reject positions where blocker masks say this probe is no longer
         // interpolatable.
         vec3 offset = probeOffset(c, pc.frame);
