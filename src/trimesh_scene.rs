@@ -1,8 +1,9 @@
 //! Large procedural triangle-mesh scene for exercising the impostor GI path
 //! without voxel geometry.
 //!
-//! The visible world is a dense heightfield with a settlement of houses,
-//! watchtowers, trees, rocks, fences and a road, plus a few abstract tori.
+//! The visible world is a dense heightfield with a settlement of hollow
+//! houses, watchtowers, trees, rocks, fences, a gatehouse wall, a pavilion,
+//! a road and a quarry pond, plus a few abstract tori.
 //! Every source triangle is clipped against the 8x8x8 metacube bounds it
 //! overlaps; those clipped pieces become the impostor source geometry,
 //! ordered by cube. A coarse voxel occupancy grid is built only to tell GI
@@ -53,7 +54,13 @@ fn terrain_height(terrain: &Perlin, detail: &Perlin, mountain: &Perlin, x: f32, 
     // read as an inhabited game-world settlement rather than noise + props.
     let d = ((x - 64.0).powi(2) + (z - 70.0).powi(2)).sqrt();
     let town = 1.0 - smoothstep(18.0, 34.0, d);
-    raw * (1.0 - town) + 20.5 * town
+    let mut h = raw * (1.0 - town) + 20.5 * town;
+    // A deep quarry pond inside the clearing, with its water plane at y=16
+    // (a metacube boundary, matching the voxel scene's water convention).
+    let pond_d = ((x - 57.0).powi(2) + (z - 73.0).powi(2)).sqrt();
+    let pond = 1.0 - smoothstep(2.8, 6.5, pond_d);
+    h = h * (1.0 - pond) + 10.8 * pond;
+    h
 }
 
 fn clip_plane(poly: &mut Vec<ClipVertex>, axis: usize, plane: f32, keep_above: bool) {
@@ -583,15 +590,51 @@ fn push_house(
         stone,
         stone,
     );
-    push_box(
-        world_mesh,
-        cube_verts,
-        Vec3::new(cx, base + wall_h * 0.5, cz),
-        Vec3::new(width * 0.5, wall_h * 0.5, depth * 0.5),
-        yaw,
-        wall_layer,
-        wall_layer,
-    );
+    // Hollow walls. The front wall is split around an open doorway so the
+    // houses have real interiors that GI and shadows can reach and occlude.
+    let thickness = 0.26;
+    let half_t = thickness * 0.5;
+    let wall_center_y = base + wall_h * 0.5;
+    let wall_half = Vec3::new(width * 0.5, wall_h * 0.5, half_t);
+    let side_half = Vec3::new(half_t, wall_h * 0.5, depth * 0.5);
+    let back_front = depth * 0.5 - half_t;
+    for (lx, lz, half) in [
+        (0.0, -back_front, wall_half),
+        (-(width * 0.5 - half_t), 0.0, side_half),
+        (width * 0.5 - half_t, 0.0, side_half),
+    ] {
+        let p = center + rot_y(Vec3::new(lx, wall_center_y, lz), yaw);
+        push_box(world_mesh, cube_verts, p, half, yaw, wall_layer, wall_layer);
+    }
+    let door_w = 1.15f32;
+    let door_h = 1.9f32.min(wall_h - 0.55);
+    let side_half_x = (width - door_w) * 0.25;
+    let side_center_x = -(door_w * 0.5 + side_half_x);
+    for lx in [side_center_x, -side_center_x] {
+        let p = center + rot_y(Vec3::new(lx, wall_center_y, back_front), yaw);
+        push_box(
+            world_mesh,
+            cube_verts,
+            p,
+            Vec3::new(side_half_x, wall_h * 0.5, half_t),
+            yaw,
+            wall_layer,
+            wall_layer,
+        );
+    }
+    let above = wall_h - door_h;
+    if above > 0.05 {
+        let p = center + rot_y(Vec3::new(0.0, base + door_h + above * 0.5, back_front), yaw);
+        push_box(
+            world_mesh,
+            cube_verts,
+            p,
+            Vec3::new(door_w * 0.5, above * 0.5, half_t),
+            yaw,
+            wall_layer,
+            wall_layer,
+        );
+    }
     // Timber corner posts.
     for sx in [-1.0f32, 1.0] {
         for sz in [-1.0f32, 1.0] {
@@ -611,10 +654,9 @@ fn push_house(
             );
         }
     }
-    // Door and two front windows on the +Z wall.
+    // Two front windows and a timber lintel over the open doorway.
     let front_z = depth * 0.5 + 0.04;
     for (lx, ly, hx, hy, layer) in [
-        (0.0, base + 0.95, 0.48, 0.95, log),
         (-width * 0.27, base + wall_h * 0.58, 0.38, 0.36, window),
         (width * 0.27, base + wall_h * 0.58, 0.38, 0.36, window),
     ] {
@@ -629,6 +671,20 @@ fn push_house(
             layer,
         );
     }
+    let lintel = center
+        + rot_y(
+            Vec3::new(0.0, base + door_h + 0.08, depth * 0.5 + 0.02),
+            yaw,
+        );
+    push_box(
+        world_mesh,
+        cube_verts,
+        lintel,
+        Vec3::new(door_w * 0.5 + 0.12, 0.09, 0.08),
+        yaw,
+        log,
+        log,
+    );
     // Gabled roof with overhang and a stone chimney.
     let roof_base = base + wall_h;
     push_gable_roof(
@@ -864,6 +920,173 @@ pub fn generate(seed: u64) -> TrimeshData {
         );
     }
 
+    // Fortified wall with a walk-through gatehouse and crenellated parapet.
+    let gate_z = 55.0f32;
+    let gate_x = 64.0 + 4.0 * (gate_z * 0.09).sin();
+    let gate_ground = height_at(gate_x, gate_z);
+    for side in [-1.0f32, 1.0] {
+        let px = gate_x + side * 2.55;
+        let g = height_at(px, gate_z);
+        push_box(
+            &mut world_mesh,
+            &mut cube_verts,
+            Vec3::new(px, g + 2.2, gate_z),
+            Vec3::new(0.72, 2.6, 1.05),
+            0.0,
+            stone_layer,
+            stone_layer,
+        );
+        for k in 0..3 {
+            let off = (k as f32 - 1.0) * 0.48;
+            push_box(
+                &mut world_mesh,
+                &mut cube_verts,
+                Vec3::new(px + off, g + 5.12, gate_z),
+                Vec3::new(0.22, 0.35, 1.05),
+                0.0,
+                stone_layer,
+                stone_layer,
+            );
+        }
+    }
+    push_box(
+        &mut world_mesh,
+        &mut cube_verts,
+        Vec3::new(gate_x, gate_ground + 5.55, gate_z),
+        Vec3::new(3.25, 0.35, 1.15),
+        0.0,
+        stone_layer,
+        stone_layer,
+    );
+    for off in [-2.4f32, 0.0, 2.4] {
+        push_box(
+            &mut world_mesh,
+            &mut cube_verts,
+            Vec3::new(gate_x + off, gate_ground + 6.25, gate_z),
+            Vec3::new(0.45, 0.38, 1.05),
+            0.0,
+            stone_layer,
+            stone_layer,
+        );
+    }
+    for side in [-1.0f32, 1.0] {
+        let (start, end) = if side < 0.0 {
+            (34.0, gate_x - 3.45)
+        } else {
+            (gate_x + 3.45, 94.0)
+        };
+        let mut x = start;
+        while x < end - 0.05 {
+            let len = (end - x).min(3.8);
+            let cx = x + len * 0.5;
+            let g = height_at(cx, gate_z);
+            push_box(
+                &mut world_mesh,
+                &mut cube_verts,
+                Vec3::new(cx, g + 2.2, gate_z),
+                Vec3::new(len * 0.5, 2.8, 0.5),
+                0.0,
+                stone_layer,
+                stone_layer,
+            );
+            push_box(
+                &mut world_mesh,
+                &mut cube_verts,
+                Vec3::new(cx, g + 5.10, gate_z),
+                Vec3::new(len * 0.5 + 0.16, 0.18, 0.66),
+                0.0,
+                stone_layer,
+                stone_layer,
+            );
+            let battens = (len / 1.45).floor().max(1.0) as usize;
+            for k in 0..battens {
+                let mx = x + (k as f32 + 0.5) * len / battens as f32;
+                push_box(
+                    &mut world_mesh,
+                    &mut cube_verts,
+                    Vec3::new(mx, g + 5.66, gate_z),
+                    Vec3::new(0.31, 0.38, 0.48),
+                    0.0,
+                    stone_layer,
+                    stone_layer,
+                );
+            }
+            x += len;
+        }
+    }
+
+    // Open-sided market pavilion: overhanging roof on four posts with a table.
+    let pav_x = 75.0f32;
+    let pav_z = 68.0f32;
+    let pav_g = height_at(pav_x, pav_z);
+    for sx in [-1.0f32, 1.0] {
+        for sz in [-1.0f32, 1.0] {
+            push_box(
+                &mut world_mesh,
+                &mut cube_verts,
+                Vec3::new(pav_x + sx * 1.8, pav_g + 1.6, pav_z + sz * 1.55),
+                Vec3::new(0.12, 1.6, 0.12),
+                0.0,
+                log_layer,
+                log_layer,
+            );
+        }
+    }
+    push_gable_roof(
+        &mut world_mesh,
+        &mut cube_verts,
+        Vec3::new(pav_x, 0.0, pav_z),
+        pav_g + 3.2,
+        2.45,
+        2.05,
+        1.1,
+        0.0,
+        leaves_layer,
+        log_layer,
+    );
+    push_box(
+        &mut world_mesh,
+        &mut cube_verts,
+        Vec3::new(pav_x, pav_g + 0.42, pav_z),
+        Vec3::new(0.85, 0.38, 0.55),
+        0.2,
+        log_layer,
+        log_layer,
+    );
+
+    // Split-rail fences flanking the foreground approach road.
+    for side in [-1.0f32, 1.0] {
+        let mut z = 24.0f32;
+        let mut prev: Option<Vec3> = None;
+        while z <= 50.0 {
+            let x = 64.0 + 4.0 * (z * 0.09).sin() + side * 2.6;
+            let g = height_at(x, z);
+            push_box(
+                &mut world_mesh,
+                &mut cube_verts,
+                Vec3::new(x, g + 0.65, z),
+                Vec3::new(0.11, 0.75, 0.11),
+                0.0,
+                log_layer,
+                log_layer,
+            );
+            if let Some(p) = prev {
+                for h in [0.42f32, 0.95f32] {
+                    push_beam(
+                        &mut world_mesh,
+                        &mut cube_verts,
+                        Vec3::new(p.x, p.y + h, p.z),
+                        Vec3::new(x, g + h, z),
+                        0.055,
+                        log_layer,
+                    );
+                }
+            }
+            prev = Some(Vec3::new(x, g, z));
+            z += 2.0;
+        }
+    }
+
     // Four stone watchtowers mark the corners of the settlement.
     for &(tx, tz) in &[(40.0, 82.0), (88.0, 84.0), (88.0, 51.0), (40.0, 49.0)] {
         let g = height_at(tx, tz);
@@ -1019,6 +1242,43 @@ pub fn generate(seed: u64) -> TrimeshData {
             layer,
         );
         tori += 1;
+    }
+
+    // Quarry-pond water surface at y=16 (a metacube boundary, same as the
+    // voxel scene). Water is appended last so the CSM shadow pass can exclude
+    // it by stopping before the first WATER_LAYER vertex.
+    let water_top = 16.0f32;
+    let water_layer = blocks::WATER_LAYER as f32;
+    let water_x0 = 49.5f32;
+    let water_z0 = 65.5f32;
+    let water_x1 = 64.5f32;
+    let water_z1 = 80.5f32;
+    let water_step = 0.5f32;
+    let water_nx = ((water_x1 - water_x0) / water_step).ceil() as usize;
+    let water_nz = ((water_z1 - water_z0) / water_step).ceil() as usize;
+    for iz in 0..water_nz {
+        for ix in 0..water_nx {
+            let x = water_x0 + ix as f32 * water_step;
+            let z = water_z0 + iz as f32 * water_step;
+            if height_at(x + water_step * 0.5, z + water_step * 0.5) >= water_top {
+                continue;
+            }
+            let x1 = x + water_step;
+            let z1 = z + water_step;
+            let p00 = [x, water_top, z];
+            let p10 = [x1, water_top, z];
+            let p01 = [x, water_top, z1];
+            let p11 = [x1, water_top, z1];
+            let uv = |px: f32, pz: f32| [px * 0.4, pz * 0.4];
+            for pos in [p00, p01, p10, p10, p01, p11] {
+                world_mesh.push(WorldVertex {
+                    pos,
+                    normal: [0.0, 1.0, 0.0],
+                    uv: uv(pos[0], pos[2]),
+                    layer: water_layer,
+                });
+            }
+        }
     }
 
     let mut impostor_mesh = Vec::new();
