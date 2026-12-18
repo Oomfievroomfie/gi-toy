@@ -152,7 +152,8 @@ void main() {
             col = reflection;
         } else {
             float ndv = clamp(dot(n, viewDir), 0.0, 1.0);
-            float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+            float f0 = 0.02;
+            float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
             vec3 body = vec3(0.018, 0.060, 0.075) * (direct + indirect);
             // A small absorption-term opacity keeps the water tinted while
             // the rest of the Fresnel energy is transmitted from the already
