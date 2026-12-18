@@ -99,7 +99,7 @@ For every non-empty 8³ metacube the CPU builds one billboard quad lying in the 
 4. reconstructs the displaced point and writes `gl_FragDepth` so the billboards depth-sort against each other,
 5. in the first debug mode uses only simple view-axis lighting (no world DDA, terrain mesh, GI field, or actual-world shadows).
 
-The third view mode samples a rendered world-normal impostor atlas (the same 26 views, uncompressed RGBA8 normals with `n*0.5+0.5` encoding) at the displaced lookup. It lights with those per-texel normals using the current direct-sun shadow method — CSM when enabled, otherwise the current GI trace mode's shadow tracer, or exact DDA in the no-GI DDA-shadows mode — and does not enable or sample GI.
+The third view mode samples a rendered world-normal impostor atlas (the same 26 views; world-space normals encoded as `n*0.5+0.5` and compressed to BC1) at the displaced lookup. It lights with those per-texel normals using the current direct-sun shadow method — CSM when enabled, otherwise the current GI trace mode's shadow tracer, or exact DDA in the no-GI DDA-shadows mode — and does not enable or sample GI.
 
 The remaining cracks between neighboring billboards are inherent to this coarse 26-view, 32 × 32 impostor approximation. No conservative rasterization, dilation, or world expansion is used.
 
@@ -122,7 +122,7 @@ For every metacube with geometry:
 - A compute shader (`shaders/compress.comp`) encodes each 4 × 4 block into a BC1 color block and a BC4 depth block in storage buffers. Empty color texels use BC1's transparent cutout (alpha 0); mixed/empty blocks therefore use BC1's 3-color + transparent mode.
 - Empty depth texels are not encoded as depth 0. Each is filled from the nearest valid texel in the same 4 × 4 block before BC4 encoding (an all-empty block stays zero), and the shaders use the BC1 alpha cutout to decide whether a depth is real. This keeps BC4's endpoints and 3-bit levels confined to actual surface depths instead of wasting range on zeros.
 - The buffers are copied into two texture arrays (`BC1_RGBA_UNORM_BLOCK` and `BC4_UNORM_BLOCK`), one layer per metacube (19.5 MiB each for 1536 layers, 39 MiB total). Empty metacube color layers are initialized to transparent cutout blocks (c0 == c1 with all indices 3), not zero BC1 blocks, since an all-zero BC1 block decodes as opaque; empty depth layers are zero.
-- The same raster pass also writes world-space vertex normals (`n*0.5+0.5`, RGBA8) and copies each cube's layer into an uncompressed normal texture array. This atlas is sampled only by the lit billboard debug mode.
+- The same raster pass also writes world-space vertex normals (`n*0.5+0.5`, RGBA8); the compression shader encodes them with BC1 into their own texture array. This atlas is sampled only by the lit billboard debug mode.
 
 The generation is one-time startup work; all of the above happens at runtime on the GPU.
 

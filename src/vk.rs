@@ -1568,6 +1568,8 @@ struct ImpostorResources {
     bc1_buffer_memory: vk::DeviceMemory,
     bc4_buffer: vk::Buffer,
     bc4_buffer_memory: vk::DeviceMemory,
+    normal_buffer: vk::Buffer,
+    normal_buffer_memory: vk::DeviceMemory,
     target_color_image: vk::Image,
     target_color_memory: vk::DeviceMemory,
     target_color_view: vk::ImageView,
@@ -1654,11 +1656,11 @@ unsafe fn create_impostor_resources(
         0,
         layer_count,
     )?;
-    // Uncompressed world-space normal atlas (encoded as n*0.5+0.5). It is
-    // used only by the lit billboard debug mode.
+    // World-space normal atlas (encoded as n*0.5+0.5, then BC1 compressed).
+    // It is used only by the lit billboard debug mode.
     let (normal_image, normal_memory) = core.create_image(
         vk::ImageType::TYPE_2D,
-        IMPOSTOR_NORMAL_FORMAT,
+        vk::Format::BC1_RGBA_UNORM_BLOCK,
         atlas_extent,
         layer_count,
         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
@@ -1668,7 +1670,7 @@ unsafe fn create_impostor_resources(
     let normal_view = core.create_image_view(
         normal_image,
         vk::ImageViewType::TYPE_2D_ARRAY,
-        IMPOSTOR_NORMAL_FORMAT,
+        vk::Format::BC1_RGBA_UNORM_BLOCK,
         vk::ImageAspectFlags::COLOR,
         0,
         layer_count,
@@ -1683,6 +1685,13 @@ unsafe fn create_impostor_resources(
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
     )?;
     let (bc4_buffer, bc4_buffer_memory) = core.create_buffer(
+        words_bytes,
+        vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let (normal_buffer, normal_buffer_memory) = core.create_buffer(
         words_bytes,
         vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
@@ -1730,7 +1739,7 @@ unsafe fn create_impostor_resources(
         IMPOSTOR_NORMAL_FORMAT,
         atlas_extent,
         1,
-        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
         vk::ImageTiling::OPTIMAL,
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
     )?;
@@ -1809,6 +1818,16 @@ unsafe fn create_impostor_resources(
             ),
             binding(
                 3,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::ShaderStageFlags::COMPUTE,
+            ),
+            binding(
+                4,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::ShaderStageFlags::COMPUTE,
+            ),
+            binding(
+                5,
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::ShaderStageFlags::COMPUTE,
             ),
@@ -1928,6 +1947,23 @@ unsafe fn create_impostor_resources(
         3,
         vk::DescriptorType::STORAGE_BUFFER,
         bc4_buffer,
+        0,
+        vk::WHOLE_SIZE,
+    );
+    write_sampler_descriptor(
+        &core.device,
+        compress_set,
+        4,
+        target_normal_view,
+        core.sampler,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    write_buffer_descriptor(
+        &core.device,
+        compress_set,
+        5,
+        vk::DescriptorType::STORAGE_BUFFER,
+        normal_buffer,
         0,
         vk::WHOLE_SIZE,
     );
@@ -2107,8 +2143,8 @@ unsafe fn create_impostor_resources(
             }
             device.cmd_end_rendering(cb);
 
-            // Colour + depth-out targets: render -> compute read.
-            for image in [target_color_image, target_depth_image] {
+            // Colour + depth-out + normal targets: render -> compute read.
+            for image in [target_color_image, target_depth_image, target_normal_image] {
                 barrier_image(
                     device,
                     cb,
@@ -2122,56 +2158,6 @@ unsafe fn create_impostor_resources(
                     vk::AccessFlags2::SHADER_READ,
                 );
             }
-            // Copy the normal target into this cube's uncompressed atlas layer.
-            barrier_image(
-                device,
-                cb,
-                target_normal_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
-            );
-            let normal_copy = vk::ImageCopy {
-                src_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                dst_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: cube_idx as u32,
-                    layer_count: 1,
-                },
-                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                extent: atlas_extent,
-            };
-            device.cmd_copy_image(
-                cb,
-                target_normal_image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                normal_image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[normal_copy],
-            );
-            barrier_image(
-                device,
-                cb,
-                target_normal_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            );
             // Hardware depth is cleared again by the next cube's render pass.
             barrier_image(
                 device,
@@ -2211,7 +2197,7 @@ unsafe fn create_impostor_resources(
             let compress_groups_y = (ATLAS_H / 4).div_ceil(8);
             device.cmd_dispatch(cb, compress_groups_x, compress_groups_y, 1);
 
-            for image in [target_color_image, target_depth_image] {
+            for image in [target_color_image, target_depth_image, target_normal_image] {
                 barrier_image(
                     device,
                     cb,
@@ -2264,6 +2250,13 @@ unsafe fn create_impostor_resources(
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
             );
+            device.cmd_copy_buffer_to_image(
+                cb,
+                normal_buffer,
+                normal_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
         }
         for image in [bc1_image, bc4_image, normal_image] {
             barrier_image(
@@ -2313,6 +2306,8 @@ unsafe fn create_impostor_resources(
         bc1_buffer_memory,
         bc4_buffer,
         bc4_buffer_memory,
+        normal_buffer,
+        normal_buffer_memory,
         target_color_image,
         target_color_memory,
         target_color_view,
@@ -5246,6 +5241,11 @@ impl Drop for Renderer {
                 dev,
                 self.impostor.bc4_buffer,
                 self.impostor.bc4_buffer_memory,
+            );
+            destroy_buffer(
+                dev,
+                self.impostor.normal_buffer,
+                self.impostor.normal_buffer_memory,
             );
 
             destroy_buffer(dev, self.scene.world_vb, self.scene.world_vb_memory);

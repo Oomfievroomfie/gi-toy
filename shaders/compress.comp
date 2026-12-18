@@ -7,9 +7,11 @@
 
 layout(set = 0, binding = 0) uniform sampler2D u_color;
 layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(set = 0, binding = 4) uniform sampler2D u_normal;
 
 layout(std430, set = 0, binding = 2) buffer Bc1Out { uint words[]; } bc1;
 layout(std430, set = 0, binding = 3) buffer Bc4Out { uint words[]; } bc4;
+layout(std430, set = 0, binding = 5) buffer NormalOut { uint words[]; } normalOut;
 
 layout(push_constant) uniform Push {
     uint layer;
@@ -273,6 +275,7 @@ void main() {
     }
     ivec2 base = block * 4;
     vec3 colors[16];
+    vec3 normalColors[16];
     float depths[16];
     uint validMask = 0u;
     for (int y = 0; y < 4; y++) {
@@ -281,6 +284,7 @@ void main() {
             int i = y * 4 + x;
             vec4 color = texelFetch(u_color, p, 0);
             colors[i] = color.rgb;
+            normalColors[i] = texelFetch(u_normal, p, 0).rgb;
             depths[i] = texelFetch(u_depth, p, 0).r;
             if (color.a > 0.5) {
                 validMask |= 1u << uint(i);
@@ -334,11 +338,14 @@ void main() {
         }
     }
     uvec2 colorBlock = encodeBc1(colors, validMask);
+    uvec2 normalBlock = encodeBc1(normalColors, validMask);
     uvec2 depthBlock = encodeBc4(filled);
     uint blockIndex = uint(block.y) * BLOCKS_X + uint(block.x);
     uint wordBase = pc.layer * WORDS_PER_LAYER + blockIndex * 2u;
     bc1.words[wordBase] = colorBlock.x;
     bc1.words[wordBase + 1u] = colorBlock.y;
+    normalOut.words[wordBase] = normalBlock.x;
+    normalOut.words[wordBase + 1u] = normalBlock.y;
     bc4.words[wordBase] = depthBlock.x;
     bc4.words[wordBase + 1u] = depthBlock.y;
 }
