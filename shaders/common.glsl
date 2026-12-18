@@ -68,7 +68,7 @@ vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA s
     vec4 view_v[VIEW_COUNT];
     mat4 shadow_vp[SHADOW_CASCADES];
     vec4 shadow_splits;  // far view depth of each cascade
-    vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size, z = lit billboard debug, w = active view count
+    vec4 shadow_params;  // x = render-sun-with-CSM, y = CSM depth-range base, z = lit billboard debug, w = active view count
     uvec4 view_lut[384]; // 6 faces * 32x32 cells, four view-index bytes per u32
     vec4 water_params;   // x = camera center inside water volume, y = water gbuffer valid
 };

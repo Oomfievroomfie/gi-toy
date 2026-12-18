@@ -51,7 +51,9 @@ float sampleCsm(vec3 pos, vec3 n, float ndl) {
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
         return 1.0;
     }
-    float bias = 0.0015 + 0.0020 * (1.0 - ndl);
+    float depthRange = u.shadow_params.y + u.shadow_splits[cascade];
+    float texelWorld = 2.0 * u.shadow_splits[cascade] / 2048.0;
+    float bias = texelWorld * (1.0 + (1.0 - ndl)) / depthRange;
     // One lookup into the linear comparison sampler is the hardware 2x2 PCF.
     return texture(u_shadow, vec4(uv, float(cascade), ndc.z - bias));
 }

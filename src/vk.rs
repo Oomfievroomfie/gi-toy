@@ -284,7 +284,7 @@ impl SceneUbo {
         }
         ubo.shadow_params = [
             if csm_enabled { 1.0 } else { 0.0 },
-            SHADOW_MAP_SIZE as f32,
+            SHADOW_FAR as f32 + 1.0 - 0.05,
             0.0,
             0.0,
         ];

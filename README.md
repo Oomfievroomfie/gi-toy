@@ -168,7 +168,7 @@ No ray-tracing hardware or RT extensions are used.
 
 - Optional 4-cascade `D32_SFLOAT` shadow maps, 2048 × 2048 per cascade, rendered depth-only from the static terrain mesh with orthographic light views fitted to isotropic spheres around the camera. The shadow maps are per-frame-slot double buffered.
 - Cascades are selected by radial distance from the camera, and their light-view fits depend only on camera position and sun direction — camera yaw, pitch and aspect do not affect them.
-- When enabled, final direct-sun visibility in GI mode and no-GI DDA-shadows mode samples the CSM with a hardware linear depth-comparison sampler (one lookup = hardware 2×2 PCF), plus normal offset and depth bias, instead of casting shadow rays through `traceScene` or `ddaWorld`. It does nothing in the no-GI unshadowed mode.
+- When enabled, final direct-sun visibility in GI mode and no-GI DDA-shadows mode samples the CSM with a hardware linear depth-comparison sampler (one lookup = hardware 2×2 PCF), plus normal offset and depth bias, instead of casting shadow rays through `traceScene` or `ddaWorld`. It does nothing in the no-GI unshadowed mode. Depth bias is derived from each cascade's texel world size and orthographic depth range, so extending the light-space near/far range to include distant casters does not inflate peter-panning.
 - GI probe primary rays and their real-sun-direction visibility rays use the selected trace type. CSM only replaces the final direct-sun visibility.
 
 ### 4. GI accumulation
