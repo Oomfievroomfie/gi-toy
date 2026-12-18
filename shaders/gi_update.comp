@@ -170,6 +170,17 @@ void main() {
     vec3 r1 = mix(o1.rgb, sx, alpha);
     vec3 r2 = mix(o2.rgb, sy, alpha);
     vec3 r3 = mix(o3.rgb, sz, alpha);
+    // L1 SH does not preserve nonnegativity: for radiance
+    // L(d) = r0*Y0 + SH_C1*dot(r1,r2,r3,d), a large first-order lobe can make
+    // L(d), and therefore irradiance on some normals, negative (SH ringing).
+    // Enforce L(d) >= 0 for every d: |L1| <= r0*Y0/Y1. This bounds the
+    // negative lobe while keeping the L0 energy.
+    vec3 maxL1 = r0 * (SH_C0 / SH_C1);
+    vec3 l1Len = sqrt(r1 * r1 + r2 * r2 + r3 * r3);
+    vec3 shrink = min(vec3(1.0), maxL1 / max(l1Len, vec3(1e-9)));
+    r1 *= shrink;
+    r2 *= shrink;
+    r3 *= shrink;
     vec3 d0 = abs(r0 - o0.rgb);
     vec3 d1 = abs(r1 - o1.rgb);
     vec3 d2 = abs(r2 - o2.rgb);
