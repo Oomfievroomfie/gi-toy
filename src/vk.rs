@@ -3393,6 +3393,7 @@ fn hud_lines(
     impostor_debug: bool,
     vsync: bool,
     csm: bool,
+    fps: f32,
 ) -> [String; 2] {
     let line1 = format!(
         "POS {:.2} {:.2} {:.2}  YAW {:.3}  PITCH {:.3}",
@@ -3401,7 +3402,7 @@ fn hud_lines(
     let view = if impostor_debug { "BILLBOARDS" } else { "MESH" };
     let vsync_label = if vsync { "ON" } else { "OFF" };
     let csm_label = if csm { "ON" } else { "OFF" };
-    let line2 = match mode {
+    let mut line2 = match mode {
         LightingMode::Gi => format!(
             "GI ON  TRACE {}  VIEW {}  VSYNC {}  CSM {}",
             trace_mode.label(),
@@ -3418,6 +3419,7 @@ fn hud_lines(
             view, vsync_label, csm_label
         ),
     };
+    line2.push_str(&format!("  FPS {:.0}", fps));
     [line1, line2]
 }
 
@@ -3503,6 +3505,9 @@ pub struct Renderer {
     vsync: bool,
     csm_enabled: bool,
     reflection_dda_debug: bool,
+    fps_window_start: std::time::Instant,
+    fps_window_frames: u32,
+    fps_display: f32,
     cascade_vps: [Mat4; CASCADE_COUNT],
 }
 
@@ -3552,6 +3557,9 @@ impl Renderer {
                 vsync: true,
                 csm_enabled: false,
                 reflection_dda_debug: false,
+                fps_window_start: std::time::Instant::now(),
+                fps_window_frames: 0,
+                fps_display: 0.0,
                 cascade_vps: [Mat4::IDENTITY; CASCADE_COUNT],
                 gi_front: 0,
                 gi_slice: 0,
@@ -3691,6 +3699,9 @@ impl Renderer {
                 vsync: true,
                 csm_enabled: false,
                 reflection_dda_debug: false,
+                fps_window_start: std::time::Instant::now(),
+                fps_window_frames: 0,
+                fps_display: 0.0,
                 cascade_vps: [Mat4::IDENTITY; CASCADE_COUNT],
                 gi_front: 0,
                 gi_slice: 0,
@@ -4394,6 +4405,14 @@ impl Renderer {
         yaw: f32,
         pitch: f32,
     ) {
+        self.fps_window_frames = self.fps_window_frames.saturating_add(1);
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.fps_window_start).as_secs_f32();
+        if elapsed >= 0.25 {
+            self.fps_display = self.fps_window_frames as f32 / elapsed;
+            self.fps_window_frames = 0;
+            self.fps_window_start = now;
+        }
         let lines = hud_lines(
             eye,
             yaw,
@@ -4403,6 +4422,7 @@ impl Renderer {
             self.impostor_debug,
             self.vsync,
             self.csm_enabled,
+            self.fps_display,
         );
         let verts = hud_vertices(&lines, extent);
         let count = verts.len().min(MAX_HUD_VERTICES);

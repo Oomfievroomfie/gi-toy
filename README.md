@@ -50,7 +50,7 @@ Click the window to capture the mouse for first-person noclip flight.
 
 The demo starts in the air above the forest. If the executable is launched without an attached terminal, its console window is hidden at startup; launching it from a terminal keeps the logs visible.
 
-The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / GI OFF unshadowed / GI OFF DDA shadows), trace type (DDA / I / IX), view (mesh/billboards), vsync state and CSM on/off. `F12` screenshots include the HUD; headless renders omit it.
+The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / GI OFF unshadowed / GI OFF DDA shadows), trace type (DDA / I / IX), view (mesh/billboards), vsync state, CSM on/off and a frame-rate readout refreshed four times per second. `F12` screenshots include the HUD; headless renders omit it.
 
 ### Headless mode (offscreen, no window)
 
