@@ -27,7 +27,8 @@ HEADLESS OPTIONS:
   --height H                Output height in pixels (default: 720)
   --camera X,Y,Z,YAW,PITCH  Camera eye and look angles in radians (default: elevated scenic view, yaw -0.88, pitch -0.33)
   --gi-off                  Non-GI fallback: unshadowed sun plus hemisphere ambient
-  --impostor-debug          Draw each metacube's selected impostor view as a billboard (debug view)
+  --impostor-debug          Billboards showing each metacube's selected impostor view (debug view)
+  --impostor-lit-debug      Billboards with impostor normals and current sun-shadow mode
   --dda-debug               GI trace type DDA: pure voxel tracing for GI and sun shadows
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
   --dda-shadows             No GI: DDA-shadowed sun plus hemisphere ambient
@@ -43,7 +44,7 @@ WINDOW CONTROLS:
   Ctrl                Speed boost
   G                   Cycle lighting: GI -> no GI, no shadows -> no GI, DDA shadows
   R                   Reset GI history
-  V                   Toggle the impostor billboard debug view
+  V                   Cycle view: mesh -> impostor debug -> lit impostor debug
   B                   Cycle GI trace type: DDA -> I (hybrid) -> IX (all impostor), clears GI history
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Toggle cascaded shadow maps for direct sun
@@ -67,7 +68,7 @@ struct HeadlessOptions {
     camera: Option<CameraSpec>,
     gi: bool,
     dda_shadows: bool,
-    impostor_debug: bool,
+    billboard_mode: vk::BillboardMode,
     trace_mode: vk::TraceMode,
     csm: bool,
     reflection_dda_debug: bool,
@@ -106,7 +107,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut camera = None;
     let mut gi = true;
     let mut dda_shadows = false;
-    let mut impostor_debug = false;
+    let mut billboard_mode = vk::BillboardMode::Normal;
     let mut trace_mode = vk::TraceMode::Hybrid;
     let mut csm = false;
     let mut reflection_dda_debug = false;
@@ -162,7 +163,11 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 saw_headless_only_option = true;
             }
             "--impostor-debug" => {
-                impostor_debug = true;
+                billboard_mode = vk::BillboardMode::Impostor;
+                saw_headless_only_option = true;
+            }
+            "--impostor-lit-debug" => {
+                billboard_mode = vk::BillboardMode::ImpostorLit;
                 saw_headless_only_option = true;
             }
             "--dda-shadows" => {
@@ -205,7 +210,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             camera,
             gi,
             dda_shadows,
-            impostor_debug,
+            billboard_mode,
             trace_mode,
             csm,
             reflection_dda_debug,
@@ -241,7 +246,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         vk::LightingMode::NoGiNoShadows
     };
     renderer.set_lighting_mode(mode);
-    renderer.set_impostor_debug(opts.impostor_debug);
+    renderer.set_billboard_mode(opts.billboard_mode);
     renderer.set_trace_mode(opts.trace_mode);
     renderer.set_csm_enabled(opts.csm);
     renderer.set_reflection_dda_debug(opts.reflection_dda_debug);
@@ -256,8 +261,12 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     };
 
     let mut modes = vec![mode.label()];
-    if opts.impostor_debug {
-        modes.push("impostor billboard debug view");
+    match opts.billboard_mode {
+        vk::BillboardMode::Normal => {}
+        vk::BillboardMode::Impostor => modes.push("impostor billboard debug view"),
+        vk::BillboardMode::ImpostorLit => {
+            modes.push("impostor billboard debug view + normals + shadows")
+        }
     }
     if opts.csm {
         modes.push("cascaded shadow maps");

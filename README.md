@@ -40,7 +40,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `Ctrl` | Speed boost |
 | `G` | Cycle lighting: **GI** → **no GI, no shadows** → **no GI, DDA shadows** → GI. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
 | `R` | Reset GI history |
-| `V` | Toggle the impostor **billboard debug view** |
+| `V` | Cycle view: **mesh → impostor billboard debug → lit impostor billboard debug** (rendered normals + current sun shadows) |
 | `B` | Cycle GI/sun-shadow trace type: **DDA → I (hybrid, default) → IX (all impostors)** → DDA. Clears GI history |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
 | `M` | Toggle cascaded shadow maps for final direct-sun visibility |
@@ -75,6 +75,7 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--camera X,Y,Z,YAW,PITCH` | Camera eye and look angles in radians |
 | `--gi-off` | Non-GI fallback: unshadowed direct sun plus hemisphere ambient gradient (no GI accumulation; history is cleared) |
 | `--impostor-debug` | Draw the billboard debug view |
+| `--impostor-lit-debug` | Billboard debug view using rendered impostor normals and current sun shadows |
 | `--dda-debug` | GI trace type DDA: exact voxel traversal for GI and sun-shadow rays (debug/reference) |
 | `--ix` | GI trace type IX: use impostor views for every cube, including intra-cell raytracing |
 | `--dda-shadows` | No GI: direct sun is shadowed by exact voxel DDA, with the same hemisphere ambient gradient |
@@ -86,7 +87,7 @@ Headless mode needs no display and makes image dumping reliable for automation. 
 
 ## Impostor billboard debug view
 
-Press `V` in the window or pass `--impostor-debug` in headless mode to see the impostors on their own:
+Press `V` in the window to cycle the view: mesh → impostor billboard debug → lit impostor billboard debug. In headless mode use `--impostor-debug` or `--impostor-lit-debug`.
 
 ![Impostor billboard debug view](docs/impostor_billboards.png)
 
@@ -96,7 +97,9 @@ For every non-empty 8³ metacube the CPU builds one billboard quad lying in the 
 2. discards empty depth texels,
 3. applies a single basic, non-POM parallax/displacement step using the camera angle relative to the view axis,
 4. reconstructs the displaced point and writes `gl_FragDepth` so the billboards depth-sort against each other,
-5. uses only simple impostor lighting (no world DDA, terrain mesh, GI field, or actual-world shadows).
+5. in the first debug mode uses only simple view-axis lighting (no world DDA, terrain mesh, GI field, or actual-world shadows).
+
+The third view mode samples a rendered world-normal impostor atlas (the same 26 views, uncompressed RGBA8 normals with `n*0.5+0.5` encoding) at the displaced lookup. It lights with those per-texel normals using the current direct-sun shadow method — CSM when enabled, otherwise the current GI trace mode's shadow tracer, or exact DDA in the no-GI DDA-shadows mode — and does not enable or sample GI.
 
 The remaining cracks between neighboring billboards are inherent to this coarse 26-view, 32 × 32 impostor approximation. No conservative rasterization, dilation, or world expansion is used.
 
@@ -109,7 +112,7 @@ The remaining cracks between neighboring billboards are inherent to this coarse 
 - Block types: grass, dirt, stone, sand, snow, log, leaves, bedrock. Block textures are generated procedurally into a 16×16 texture array (`src/blocks.rs`).
 - A static terrain mesh is built from exposed voxel faces (`src/mesh.rs`).
 
-### 2. Runtime impostor generation (26 views → BC1 + BC4)
+### 2. Runtime impostor generation (26 views → BC1 + BC4 + normals)
 
 For every metacube with geometry:
 
@@ -119,6 +122,7 @@ For every metacube with geometry:
 - A compute shader (`shaders/compress.comp`) encodes each 4 × 4 block into a BC1 color block and a BC4 depth block in storage buffers. Empty color texels use BC1's transparent cutout (alpha 0); mixed/empty blocks therefore use BC1's 3-color + transparent mode.
 - Empty depth texels are not encoded as depth 0. Each is filled from the nearest valid texel in the same 4 × 4 block before BC4 encoding (an all-empty block stays zero), and the shaders use the BC1 alpha cutout to decide whether a depth is real. This keeps BC4's endpoints and 3-bit levels confined to actual surface depths instead of wasting range on zeros.
 - The buffers are copied into two texture arrays (`BC1_RGBA_UNORM_BLOCK` and `BC4_UNORM_BLOCK`), one layer per metacube (19.5 MiB each for 1536 layers, 39 MiB total). Empty metacube color layers are initialized to transparent cutout blocks (c0 == c1 with all indices 3), not zero BC1 blocks, since an all-zero BC1 block decodes as opaque; empty depth layers are zero.
+- The same raster pass also writes world-space vertex normals (`n*0.5+0.5`, RGBA8) and copies each cube's layer into an uncompressed normal texture array. This atlas is sampled only by the lit billboard debug mode.
 
 The generation is one-time startup work; all of the above happens at runtime on the GPU.
 
@@ -164,7 +168,7 @@ No ray-tracing hardware or RT extensions are used.
   - The result is projected into L1 SH (with the 4π measure factor), then blended into the probe with `alpha = 1 / (count + 1)` until the probe reaches 128 samples. Probes at 128 are skipped by `gi_update.comp`.
   - After blending, the L1 coefficients are constrained to keep the reconstructed radiance nonnegative: `|L1| <= L0 * Y0 / Y1`. An unconstrained L1 projection of a bright, localized patch develops a negative lobe (SH ringing), which shows up as a black ring around the patch and grows as the GI converges.
 - After every completed sweep (16 frames at 8 slices per frame), the CPU reads the sweep's atomic-max probe change written by `gi_update.comp`. When the maximum absolute SH coefficient change is at most `0.12`, GI is marked converged and the history copy and slice-update dispatches are skipped entirely. The default I view reaches this around 6 sweeps and DDA converges after 35 sweeps, well before the 128-sample history cap. A reset, lighting-mode change, or trace-type change restarts accumulation and updates.
-- While the billboard debug view (`V` / `--impostor-debug`) is active, lighting updates are paused: no GI copy/update dispatches and no CSM shadow pass run. GI state/history is frozen and resumes when the debug view is left.
+- While either billboard debug view (`V` / `--impostor-debug` / `--impostor-lit-debug`) is active, GI updates are paused. The plain debug mode also skips the CSM shadow pass; the lit debug mode runs the CSM shadow pass when CSM is enabled so its rendered normals receive the current sun shadows. GI state/history is frozen and resumes when the debug view is left.
 - With GI on, terrain fragments add direct sun (ray-traced shadow, or CSM when `M`/`--csm` is enabled) plus the trilinearly interpolated indirect SH field. Visible only after a few frames as the ping-pong sweeps through the world; `R` clears history.
 - With GI off there are two fallback modes. Both use a hemisphere ambient gradient (cool sky ambient on upward faces blending to warm ground bounce on downward faces) and skip GI lookups. **No GI, no shadows** (`--gi-off`, or `G` once from GI) leaves direct sun unshadowed. **No GI, DDA shadows** (`--dda-shadows`, or `G` again) shadows direct sun with exact voxel DDA instead of impostors. Leaving GI clears both ping-pong history sets, so returning to GI restarts accumulation from zero; the GI history stays cleared while cycling through the two no-GI modes.
 

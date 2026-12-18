@@ -1,6 +1,6 @@
 //! Window, first-person noclip camera and input handling (winit 0.30).
 
-use crate::vk::{LightingMode, Renderer};
+use crate::vk::{BillboardMode, LightingMode, Renderer};
 use glam::Vec3;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -83,10 +83,10 @@ impl AppState {
 
     fn update_title(&mut self, fps: f32) {
         let lighting = self.renderer.lighting_mode();
-        let view = if self.renderer.impostor_debug_enabled() {
-            "IMPOSTOR BILLBOARDS"
-        } else {
-            "mesh"
+        let view = match self.renderer.billboard_mode() {
+            BillboardMode::Normal => "mesh",
+            BillboardMode::Impostor => "IMPOSTOR BILLBOARDS",
+            BillboardMode::ImpostorLit => "IMPOSTOR BILLBOARDS + NORMALS + SHADOWS",
         };
         let trace = match lighting {
             LightingMode::Gi => self.renderer.trace_mode().label(),
@@ -227,7 +227,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V impostor billboard debug view, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("ready: {nonempty} non-empty metacubes, {draws} impostor view draws in the atlas layer set");
         let now = Instant::now();
@@ -322,13 +322,17 @@ impl ApplicationHandler for App {
                                 println!("GI: history reset");
                             }
                             KeyCode::KeyV => {
-                                let enabled = state.renderer.toggle_impostor_debug();
+                                let mode = state.renderer.cycle_billboard_mode();
                                 println!(
                                     "view: {}",
-                                    if enabled {
-                                        "impostor billboard debug (selected view per metacube, no world raytrace)"
-                                    } else {
-                                        "raster mesh"
+                                    match mode {
+                                        BillboardMode::Normal => "raster mesh",
+                                        BillboardMode::Impostor => {
+                                            "impostor billboard debug (selected view per metacube, no world raytrace)"
+                                        }
+                                        BillboardMode::ImpostorLit => {
+                                            "impostor billboards + rendered normals + current shadows"
+                                        }
                                     }
                                 );
                             }

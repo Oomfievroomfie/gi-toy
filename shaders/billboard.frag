@@ -12,6 +12,9 @@
 #define VOXEL_BINDING 8
 #include "common.glsl"
 
+layout(set = 0, binding = 9) uniform sampler2DArrayShadow u_shadow;
+layout(set = 0, binding = 10) uniform sampler2DArray u_bcN;
+
 layout(location = 0) in vec3 v_pos;
 layout(location = 1) in vec2 v_local;
 layout(location = 2) flat in int v_view;
@@ -28,6 +31,28 @@ vec4 sampleView(int view, int layer, vec2 normUV) {
 float viewAlpha(int view, int layer, vec2 normUV) {
     vec2 uv = impostorUV(view, normUV.x, normUV.y);
     return textureLod(u_bc1, vec3(uv, float(layer)), 0.0).a;
+}
+
+float sampleCsm(vec3 pos, vec3 n, float ndl) {
+    float viewDepth = distance(pos, u.camera_pos.xyz);
+    int cascade = SHADOW_CASCADES - 1;
+    for (int i = 0; i < SHADOW_CASCADES; i++) {
+        if (viewDepth <= u.shadow_splits[i]) {
+            cascade = i;
+            break;
+        }
+    }
+    vec4 lightPos = u.shadow_vp[cascade] * vec4(pos + n * 0.05, 1.0);
+    vec3 ndc = lightPos.xyz / lightPos.w;
+    if (ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+        return 1.0;
+    }
+    float bias = 0.0015 + 0.0020 * (1.0 - ndl);
+    return texture(u_shadow, vec4(uv, float(cascade), ndc.z - bias));
 }
 
 void main() {
@@ -77,11 +102,49 @@ void main() {
     }
     gl_FragDepth = clamp(clip.z / clip.w, 0.0, 1.0);
 
-    // Simple impostor lighting only; no actual-world shadows, DDA, or GI.
+    // Mode 1: simple view-axis lighting. Mode 2 (shadow_params.z): per-texel
+    // world normals plus the current direct-sun shadow method. Neither mode
+    // uses GI.
     vec3 sunDir = normalize(u.sun_dir.xyz);
-    float ndl = max(dot(N, sunDir), 0.0);
-    vec3 ambient = mix(u.sky_horizon.rgb, u.sky_zenith.rgb, 0.5) * 0.65;
-    vec3 lit = color * (u.sun_color.rgb * (ndl * 0.55) + ambient);
+    bool litDebug = u.shadow_params.z > 0.5;
+    vec3 shadingN = N;
+    float visibility = 1.0;
+    if (litDebug) {
+        vec2 shiftedN = shifted / R_BOUND;
+        vec3 encodedN = textureLod(
+            u_bcN,
+            vec3(impostorUV(v_view, shiftedN.x, shiftedN.y), float(layer)),
+            0.0
+        ).rgb;
+        shadingN = normalize(encodedN * 2.0 - 1.0);
+        float ndlShape = max(dot(shadingN, sunDir), 0.0);
+        float lighting_mode = u.gi_params.y;
+        bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
+        bool dda_sun_shadows = lighting_mode > 1.5;
+        if ((gi_enabled || dda_sun_shadows) && ndlShape > 0.0) {
+            if (u.shadow_params.x > 0.5) {
+                visibility = sampleCsm(surface + sunDir * 0.6, shadingN, ndlShape);
+            } else {
+                Hit shadowHit;
+                bool blocked;
+                vec3 shadowOrigin = surface + shadingN * 0.6 + sunDir * 0.6;
+                if (gi_enabled) {
+                    blocked = traceScene(shadowOrigin, sunDir, 300.0, shadowHit);
+                } else {
+                    blocked = ddaWorld(shadowOrigin, sunDir, 300.0, shadowHit);
+                }
+                if (blocked) {
+                    visibility = 0.0;
+                }
+            }
+        }
+    }
+    float ndl = max(dot(shadingN, sunDir), 0.0);
+    vec3 skyAmbient = mix(u.sky_horizon.rgb, u.sky_zenith.rgb, 0.5) * 0.65;
+    vec3 ambient = litDebug
+        ? mix(u.sky_ground.rgb * 0.65, skyAmbient, 0.5 + 0.5 * shadingN.y)
+        : skyAmbient;
+    vec3 lit = color * (u.sun_color.rgb * (ndl * 0.55 * visibility) + ambient);
     lit *= u.gi_params.x;
     out_color = vec4(lit, 1.0);
 }

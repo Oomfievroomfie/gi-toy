@@ -52,6 +52,7 @@ const GI_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Linear HDR scene color; tonemapping and gamma happen only in the final
 /// presentation shader, after all linear-space alpha blending.
 const HDR_SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+const IMPOSTOR_NORMAL_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const CASCADE_COUNT: usize = 4;
 const SHADOW_MAP_SIZE: u32 = 2048;
 const SHADOW_FAR: f32 = 240.0;
@@ -97,6 +98,23 @@ impl TraceMode {
             TraceMode::Hybrid => 0.0,
             TraceMode::Dda => 1.0,
             TraceMode::ImpostorAll => 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BillboardMode {
+    Normal,
+    Impostor,
+    ImpostorLit,
+}
+
+impl BillboardMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            BillboardMode::Normal => "MESH",
+            BillboardMode::Impostor => "BILLBOARDS",
+            BillboardMode::ImpostorLit => "BILLBOARDS LIT",
         }
     }
 }
@@ -1543,6 +1561,9 @@ struct ImpostorResources {
     bc4_image: vk::Image,
     bc4_memory: vk::DeviceMemory,
     bc4_view: vk::ImageView,
+    normal_image: vk::Image,
+    normal_memory: vk::DeviceMemory,
+    normal_view: vk::ImageView,
     bc1_buffer: vk::Buffer,
     bc1_buffer_memory: vk::DeviceMemory,
     bc4_buffer: vk::Buffer,
@@ -1553,6 +1574,9 @@ struct ImpostorResources {
     target_depth_image: vk::Image,
     target_depth_memory: vk::DeviceMemory,
     target_depth_view: vk::ImageView,
+    target_normal_image: vk::Image,
+    target_normal_memory: vk::DeviceMemory,
+    target_normal_view: vk::ImageView,
     target_hw_depth_image: vk::Image,
     target_hw_depth_memory: vk::DeviceMemory,
     target_hw_depth_view: vk::ImageView,
@@ -1630,6 +1654,25 @@ unsafe fn create_impostor_resources(
         0,
         layer_count,
     )?;
+    // Uncompressed world-space normal atlas (encoded as n*0.5+0.5). It is
+    // used only by the lit billboard debug mode.
+    let (normal_image, normal_memory) = core.create_image(
+        vk::ImageType::TYPE_2D,
+        IMPOSTOR_NORMAL_FORMAT,
+        atlas_extent,
+        layer_count,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageTiling::OPTIMAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let normal_view = core.create_image_view(
+        normal_image,
+        vk::ImageViewType::TYPE_2D_ARRAY,
+        IMPOSTOR_NORMAL_FORMAT,
+        vk::ImageAspectFlags::COLOR,
+        0,
+        layer_count,
+    )?;
 
     let words_bytes = CUBE_COUNT as u64 * WORDS_PER_BC_LAYER as u64 * 4;
     let (bc1_buffer, bc1_buffer_memory) = core.create_buffer(
@@ -1678,6 +1721,23 @@ unsafe fn create_impostor_resources(
         target_depth_image,
         vk::ImageViewType::TYPE_2D,
         TARGET_DEPTH_FORMAT,
+        vk::ImageAspectFlags::COLOR,
+        0,
+        1,
+    )?;
+    let (target_normal_image, target_normal_memory) = core.create_image(
+        vk::ImageType::TYPE_2D,
+        IMPOSTOR_NORMAL_FORMAT,
+        atlas_extent,
+        1,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageTiling::OPTIMAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let target_normal_view = core.create_image_view(
+        target_normal_image,
+        vk::ImageViewType::TYPE_2D,
+        IMPOSTOR_NORMAL_FORMAT,
         vk::ImageAspectFlags::COLOR,
         0,
         1,
@@ -1794,8 +1854,18 @@ unsafe fn create_impostor_resources(
             format: vk::Format::R32_SFLOAT,
             offset: 20,
         },
+        vk::VertexInputAttributeDescription {
+            location: 3,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 24,
+        },
     ];
-    let target_formats = [TARGET_COLOR_FORMAT, TARGET_DEPTH_FORMAT];
+    let target_formats = [
+        TARGET_COLOR_FORMAT,
+        TARGET_DEPTH_FORMAT,
+        IMPOSTOR_NORMAL_FORMAT,
+    ];
     let impostor_pipeline = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
@@ -1868,7 +1938,7 @@ unsafe fn create_impostor_resources(
 
     core.one_time(|device, cb| {
         // Destination image layouts for the compressed atlas copies.
-        for image in [bc1_image, bc4_image] {
+        for image in [bc1_image, bc4_image, normal_image] {
             barrier_image(
                 device,
                 cb,
@@ -1898,7 +1968,7 @@ unsafe fn create_impostor_resources(
             vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
         );
 
-        for image in [target_color_image, target_depth_image] {
+        for image in [target_color_image, target_depth_image, target_normal_image] {
             barrier_image(
                 device,
                 cb,
@@ -1963,6 +2033,12 @@ unsafe fn create_impostor_resources(
                     .clear_value(clear_color),
                 vk::RenderingAttachmentInfo::default()
                     .image_view(target_depth_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(clear_color),
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(target_normal_view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .load_op(vk::AttachmentLoadOp::CLEAR)
                     .store_op(vk::AttachmentStoreOp::STORE)
@@ -2046,6 +2122,56 @@ unsafe fn create_impostor_resources(
                     vk::AccessFlags2::SHADER_READ,
                 );
             }
+            // Copy the normal target into this cube's uncompressed atlas layer.
+            barrier_image(
+                device,
+                cb,
+                target_normal_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            );
+            let normal_copy = vk::ImageCopy {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: cube_idx as u32,
+                    layer_count: 1,
+                },
+                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                extent: atlas_extent,
+            };
+            device.cmd_copy_image(
+                cb,
+                target_normal_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                normal_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[normal_copy],
+            );
+            barrier_image(
+                device,
+                cb,
+                target_normal_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
             // Hardware depth is cleared again by the next cube's render pass.
             barrier_image(
                 device,
@@ -2139,7 +2265,7 @@ unsafe fn create_impostor_resources(
                 &[region],
             );
         }
-        for image in [bc1_image, bc4_image] {
+        for image in [bc1_image, bc4_image, normal_image] {
             barrier_image(
                 device,
                 cb,
@@ -2180,6 +2306,9 @@ unsafe fn create_impostor_resources(
         bc4_image,
         bc4_memory,
         bc4_view,
+        normal_image,
+        normal_memory,
+        normal_view,
         bc1_buffer,
         bc1_buffer_memory,
         bc4_buffer,
@@ -2190,6 +2319,9 @@ unsafe fn create_impostor_resources(
         target_depth_image,
         target_depth_memory,
         target_depth_view,
+        target_normal_image,
+        target_normal_memory,
+        target_normal_view,
         target_hw_depth_image,
         target_hw_depth_memory,
         target_hw_depth_view,
@@ -2803,6 +2935,14 @@ unsafe fn create_graphics_resources(
                 shadow.sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
+            write_sampler_descriptor(
+                &core.device,
+                set,
+                10,
+                impostor.normal_view,
+                core.sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
             sets[frame][front] = set;
         }
     }
@@ -2837,6 +2977,11 @@ unsafe fn create_gfx_set_layout(device: &Device) -> Result<vk::DescriptorSetLayo
     bindings.push(binding(7, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag));
     bindings.push(binding(8, vk::DescriptorType::STORAGE_BUFFER, frag));
     bindings.push(binding(9, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag));
+    bindings.push(binding(
+        10,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        frag,
+    ));
     create_set_layout(device, &bindings)
 }
 
@@ -3404,7 +3549,7 @@ fn hud_lines(
     pitch: f32,
     mode: LightingMode,
     trace_mode: TraceMode,
-    impostor_debug: bool,
+    billboard_mode: BillboardMode,
     vsync: bool,
     csm: bool,
     fps: f32,
@@ -3413,7 +3558,7 @@ fn hud_lines(
         "POS {:.2} {:.2} {:.2}  YAW {:.3}  PITCH {:.3}",
         eye.x, eye.y, eye.z, yaw, pitch
     );
-    let view = if impostor_debug { "BILLBOARDS" } else { "MESH" };
+    let view = billboard_mode.label();
     let vsync_label = if vsync { "ON" } else { "OFF" };
     let csm_label = if csm { "ON" } else { "OFF" };
     let mut line2 = match mode {
@@ -3513,7 +3658,7 @@ pub struct Renderer {
     gi_reset_pending: bool,
     gi_converged: bool,
     pending_screenshot: Option<PathBuf>,
-    impostor_debug: bool,
+    billboard_mode: BillboardMode,
     /// GI/sun-shadow ray tracing strategy: DDA, hybrid I, or all-impostor IX.
     trace_mode: TraceMode,
     vsync: bool,
@@ -3581,7 +3726,7 @@ impl Renderer {
                 gi_reset_pending: false,
                 gi_converged: false,
                 pending_screenshot: None,
-                impostor_debug: false,
+                billboard_mode: BillboardMode::Normal,
             })
         }
     }
@@ -3723,7 +3868,7 @@ impl Renderer {
                 gi_reset_pending: false,
                 gi_converged: false,
                 pending_screenshot: None,
-                impostor_debug: false,
+                billboard_mode: BillboardMode::Normal,
             })
         }
     }
@@ -3781,17 +3926,21 @@ impl Renderer {
         self.gi_converged = false;
     }
 
-    pub fn impostor_debug_enabled(&self) -> bool {
-        self.impostor_debug
+    pub fn billboard_mode(&self) -> BillboardMode {
+        self.billboard_mode
     }
 
-    pub fn set_impostor_debug(&mut self, enabled: bool) {
-        self.impostor_debug = enabled;
+    pub fn set_billboard_mode(&mut self, mode: BillboardMode) {
+        self.billboard_mode = mode;
     }
 
-    pub fn toggle_impostor_debug(&mut self) -> bool {
-        self.impostor_debug = !self.impostor_debug;
-        self.impostor_debug
+    pub fn cycle_billboard_mode(&mut self) -> BillboardMode {
+        self.billboard_mode = match self.billboard_mode {
+            BillboardMode::Normal => BillboardMode::Impostor,
+            BillboardMode::Impostor => BillboardMode::ImpostorLit,
+            BillboardMode::ImpostorLit => BillboardMode::Normal,
+        };
+        self.billboard_mode
     }
 
     pub fn trace_mode(&self) -> TraceMode {
@@ -4200,7 +4349,7 @@ impl Renderer {
         hdr_view: vk::ImageView,
         extent: vk::Extent2D,
         gfx_set: vk::DescriptorSet,
-        impostor_debug: bool,
+        billboard_mode: BillboardMode,
         frame_slot: usize,
     ) {
         let dev = &self.core.device;
@@ -4279,7 +4428,7 @@ impl Renderer {
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.gfx.sky_pipeline);
         dev.cmd_draw(cb, 3, 1, 0, 0);
 
-        if impostor_debug {
+        if billboard_mode != BillboardMode::Normal {
             // Debug view: draw each metacube's selected cube-direction view as
             // a billboard quad (color/depth from the BC1/BC4 atlases). No DDA,
             // no terrain vertex buffer, and no actual-world GI or shadows.
@@ -4433,7 +4582,7 @@ impl Renderer {
             pitch,
             self.lighting_mode(),
             self.trace_mode,
-            self.impostor_debug,
+            self.billboard_mode,
             self.vsync,
             self.csm_enabled,
             self.fps_display,
@@ -4521,9 +4670,14 @@ impl Renderer {
             self.csm_enabled,
         );
         ubo.gi_params[3] = if self.reflection_dda_debug { 1.0 } else { 0.0 };
+        ubo.shadow_params[2] = if self.billboard_mode == BillboardMode::ImpostorLit {
+            1.0
+        } else {
+            0.0
+        };
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.cascade_vps = cascades.vps;
-        if self.impostor_debug {
+        if self.billboard_mode != BillboardMode::Normal {
             self.update_billboards(eye, frame);
         }
         self.update_hud(frame, swapchain_extent, eye, yaw, pitch);
@@ -4566,8 +4720,9 @@ impl Renderer {
         let dev = &dev_owned;
         // Billboard debug view replaces all lit shading: do not spend any
         // frames updating GI history or the shadow maps while it is active.
-        let lighting_paused = self.impostor_debug;
-        if self.csm_enabled && !lighting_paused {
+        let lighting_paused = self.billboard_mode != BillboardMode::Normal;
+        let shadow_pass_paused = self.billboard_mode == BillboardMode::Impostor;
+        if self.csm_enabled && !shadow_pass_paused {
             self.record_shadow_pass(cb, frame);
         }
         let next_front = if lighting_paused {
@@ -4607,7 +4762,7 @@ impl Renderer {
             hdr_view,
             swapchain_extent,
             gfx_set,
-            self.impostor_debug,
+            self.billboard_mode,
             frame,
         );
 
@@ -4810,9 +4965,14 @@ impl Renderer {
             self.csm_enabled,
         );
         ubo.gi_params[3] = if self.reflection_dda_debug { 1.0 } else { 0.0 };
+        ubo.shadow_params[2] = if self.billboard_mode == BillboardMode::ImpostorLit {
+            1.0
+        } else {
+            0.0
+        };
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.cascade_vps = cascades.vps;
-        if self.impostor_debug {
+        if self.billboard_mode != BillboardMode::Normal {
             self.update_billboards(eye, frame_slot);
         }
 
@@ -4833,8 +4993,9 @@ impl Renderer {
         let dev_owned = self.core.device.clone();
         let dev = &dev_owned;
 
-        let lighting_paused = self.impostor_debug;
-        if self.csm_enabled && !lighting_paused {
+        let lighting_paused = self.billboard_mode != BillboardMode::Normal;
+        let shadow_pass_paused = self.billboard_mode == BillboardMode::Impostor;
+        if self.csm_enabled && !shadow_pass_paused {
             self.record_shadow_pass(cb, frame_slot);
         }
 
@@ -4874,7 +5035,7 @@ impl Renderer {
             hdr_view,
             extent,
             gfx_set,
-            self.impostor_debug,
+            self.billboard_mode,
             frame_slot,
         );
 
@@ -5048,6 +5209,12 @@ impl Drop for Renderer {
             );
             destroy_image(
                 dev,
+                self.impostor.target_normal_image,
+                self.impostor.target_normal_memory,
+                self.impostor.target_normal_view,
+            );
+            destroy_image(
+                dev,
                 self.impostor.target_hw_depth_image,
                 self.impostor.target_hw_depth_memory,
                 self.impostor.target_hw_depth_view,
@@ -5063,6 +5230,12 @@ impl Drop for Renderer {
                 self.impostor.bc4_image,
                 self.impostor.bc4_memory,
                 self.impostor.bc4_view,
+            );
+            destroy_image(
+                dev,
+                self.impostor.normal_image,
+                self.impostor.normal_memory,
+                self.impostor.normal_view,
             );
             destroy_buffer(
                 dev,

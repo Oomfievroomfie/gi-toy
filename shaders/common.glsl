@@ -55,7 +55,7 @@ vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA s
     vec4 view_v[VIEW_COUNT];
     mat4 shadow_vp[SHADOW_CASCADES];
     vec4 shadow_splits;  // far view depth of each cascade
-    vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size
+    vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size, z = lit billboard debug
 };
 
 layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {

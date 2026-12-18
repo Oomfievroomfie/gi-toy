@@ -87,6 +87,7 @@ pub struct ImpostorVertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
     pub layer: f32,
+    pub normal: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -219,6 +220,7 @@ pub fn build_impostor_mesh(world: &World) -> (Vec<ImpostorVertex>, Vec<ImpostorR
                                         ],
                                         uv,
                                         layer: layer as f32,
+                                        normal: FACE_NORMALS[face],
                                     });
                                 }
                             }

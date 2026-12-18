@@ -12,9 +12,11 @@ layout(push_constant) uniform Push {
 layout(location = 0) in vec3 in_pos;   // local cube position, 0..8
 layout(location = 1) in vec2 in_uv;
 layout(location = 2) in float in_layer;
+layout(location = 3) in vec3 in_normal;
 
 layout(location = 0) out vec3 v_uv_layer;
 layout(location = 1) out float v_depth_raw;
+layout(location = 2) out vec3 v_normal;
 
 const float R_BOUND = 6.928203230275509;
 
@@ -30,4 +32,5 @@ void main() {
     gl_Position = vec4(ndc, 1.0 - zraw, 1.0);
     v_uv_layer = vec3(in_uv, in_layer);
     v_depth_raw = clamp(zraw, 0.0, 1.0);
+    v_normal = in_normal;
 }
