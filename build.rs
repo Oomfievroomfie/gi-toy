@@ -86,33 +86,4 @@ fn main() {
             panic!("glslc failed to compile {}", input.display());
         }
     }
-
-    // View-set-dependent shaders are compiled as separate programs so their
-    // view loops and atlas half offsets are compile-time constants.
-    let view_variants = [
-        ("gi_update.comp", "gi_update_comp_26.spv"),
-        ("world.frag", "world_frag_26.spv"),
-        ("billboard.frag", "billboard_frag_26.spv"),
-    ];
-    for (src, dst) in view_variants {
-        let input = shader_dir.join(src);
-        let output = out_dir.join(dst);
-        let status = Command::new(&glslc)
-            .arg("--target-env=vulkan1.3")
-            .arg("-O")
-            .arg("-DVIEW_SET_COUNT=26")
-            .arg("-I")
-            .arg(&shader_dir)
-            .arg(&input)
-            .arg("-o")
-            .arg(&output)
-            .status()
-            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
-        if !status.success() {
-            panic!(
-                "glslc failed to compile view-26 variant of {}",
-                input.display()
-            );
-        }
-    }
 }

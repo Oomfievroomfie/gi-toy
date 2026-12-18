@@ -28,9 +28,6 @@
 
 const int CUBE_SIZE = 8;
 const int VIEW_COUNT = 34;   // cube faces + edges + vertices, horizontal views split +/-15 deg
-#ifndef VIEW_SET_COUNT
-#define VIEW_SET_COUNT 34
-#endif
 const int VIEW_COLS = 17;    // 34 views tiled 17 x 2
 const int VIEW_RES = 32;
 const int SHADOW_CASCADES = 4;
@@ -229,10 +226,8 @@ bool ddaVoxels(ivec3 cube, float tStart, float tEnd, vec3 origin, vec3 dir, out 
 // in a 544x64 half-layer; the 34-view and classic 26-view sets sit side by side.
 // ---------------------------------------------------------------------------
 vec2 impostorUV(int view, float un, float vn) {
-    vec2 tile = vec2(float(view % VIEW_COLS), float(view / VIEW_COLS));
-#if VIEW_SET_COUNT == 26
-    tile.x += float(VIEW_COLS);
-#endif
+    float halfOffset = activeViewCount() == 26 ? float(VIEW_COLS) : 0.0;
+    vec2 tile = vec2(float(view % VIEW_COLS) + halfOffset, float(view / VIEW_COLS));
     float half_res = 0.5 * float(VIEW_RES);
     vec2 px = vec2((un + 1.0) * half_res, (1.0 - vn) * half_res);
     px = clamp(px, vec2(0.0), vec2(float(VIEW_RES) - 0.001));
