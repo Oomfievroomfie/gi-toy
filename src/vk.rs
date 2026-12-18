@@ -42,7 +42,8 @@ const GI_SLICES_PER_FRAME: i32 = 8;
 /// One complete z-slice sweep updates every GI probe once.
 const GI_FRAMES_PER_SWEEP: u32 = WZ as u32 / GI_SLICES_PER_FRAME as u32;
 /// Stop GI updates when one sweep's max SH coefficient change is below this.
-const GI_CONVERGENCE_DELTA: f32 = 0.12;
+const GI_CONVERGENCE_REL_ERROR: f32 = 0.014;
+const GI_REL_ERROR_SCALE: f32 = 2048.0;
 const _: () = assert!((WZ as u32) % (GI_SLICES_PER_FRAME as u32) == 0);
 const WORDS_PER_BC_LAYER: u32 = (ATLAS_W / 4) * (ATLAS_H / 4) * 2; // 1664 BC blocks, 2 uints each
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
@@ -2485,7 +2486,7 @@ unsafe fn create_gi_resources(
         pipeline_layout,
     )?;
 
-    let stats_size = size_of::<u32>() as u64;
+    let stats_size = (size_of::<u32>() * 3) as u64;
     let (stats_buffer, stats_memory) = core.create_buffer(
         stats_size,
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -2497,6 +2498,8 @@ unsafe fn create_gi_resources(
         "map GI convergence stats"
     ) as *mut u32;
     *stats_ptr = 0;
+    *stats_ptr.add(1) = 0;
+    *stats_ptr.add(2) = 0;
 
     let mut compute_sets = [[vk::DescriptorSet::null(); 2]; MAX_FRAMES_IN_FLIGHT];
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
@@ -4107,7 +4110,13 @@ impl Renderer {
                 vk::PipelineStageFlags2::TRANSFER,
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
-            dev.cmd_fill_buffer(cb, self.gi.stats_buffer, 0, size_of::<u32>() as u64, 0);
+            dev.cmd_fill_buffer(
+                cb,
+                self.gi.stats_buffer,
+                0,
+                (size_of::<u32>() * 3) as u64,
+                0,
+            );
             barrier_memory(
                 dev,
                 cb,
@@ -4247,10 +4256,21 @@ impl Renderer {
         }
     }
 
-    /// Reads the atomic-max probe change written by the completed sweep's
-    /// gi_update dispatches. Call only after the GPU work has been fenced.
-    fn read_gi_delta(&self) -> f32 {
-        unsafe { f32::from_bits(std::ptr::read_volatile(self.gi.stats_ptr)) }
+    /// Reads the completed sweep's probe-change statistics. Call only after
+    /// the GPU work has been fenced.
+    fn read_gi_stats(&self) -> (f32, f32) {
+        unsafe {
+            let p = self.gi.stats_ptr;
+            let max_delta = f32::from_bits(std::ptr::read_volatile(p));
+            let sum = std::ptr::read_volatile(p.add(1));
+            let count = std::ptr::read_volatile(p.add(2));
+            let mean_rel = if count > 0 {
+                sum as f32 / (count as f32 * GI_REL_ERROR_SCALE)
+            } else {
+                0.0
+            };
+            (max_delta, mean_rel)
+        }
     }
 
     unsafe fn record_shadow_pass(&self, cb: vk::CommandBuffer, frame_slot: usize) {
@@ -4878,12 +4898,13 @@ impl Renderer {
                         .wait_for_fences(&self.in_flight, true, u64::MAX),
                     "wait for GI convergence stats"
                 );
-                let delta = self.read_gi_delta();
-                if delta <= GI_CONVERGENCE_DELTA {
+                let (delta, mean_rel) = self.read_gi_stats();
+                if mean_rel <= GI_CONVERGENCE_REL_ERROR {
                     self.gi_converged = true;
                     println!(
-                        "GI converged after {} sweeps (max probe delta {:.8})",
+                        "GI converged after {} sweeps (mean relative SH change {:.5}, max delta {:.5})",
                         self.gi_frame / GI_FRAMES_PER_SWEEP,
+                        mean_rel,
                         delta
                     );
                 }
@@ -5092,12 +5113,13 @@ impl Renderer {
             let sweep_end = updated && self.gi_slice + GI_SLICES_PER_FRAME >= WZ;
             self.commit_gi_state(next_front);
             if sweep_end {
-                let delta = self.read_gi_delta();
-                if delta <= GI_CONVERGENCE_DELTA {
+                let (delta, mean_rel) = self.read_gi_stats();
+                if mean_rel <= GI_CONVERGENCE_REL_ERROR {
                     self.gi_converged = true;
                     println!(
-                        "GI converged after {} sweeps (max probe delta {:.8})",
+                        "GI converged after {} sweeps (mean relative SH change {:.5}, max delta {:.5})",
                         self.gi_frame / GI_FRAMES_PER_SWEEP,
+                        mean_rel,
                         delta
                     );
                 }
