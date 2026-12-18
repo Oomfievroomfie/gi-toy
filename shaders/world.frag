@@ -45,24 +45,37 @@ float sampleCsm(vec3 pos, vec3 n, float ndl) {
 // Shades a secondary reflection hit like an ordinary opaque surface: the
 // current lighting mode picks GI/fallback indirect light and shadow method.
 // forceDda is used only by the brute-force reflection debug reference.
-vec3 shadeReflectedHit(Hit rh, bool forceDda) {
+vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
+    bool exactTrace = forceDda || int(u.gi_params.z + 0.5) == 1;
+    // In impostor ray space the estimated hit normal is less reliable than
+    // the incoming reflection ray direction. Bias toward the medium the ray
+    // came from for the sun/GI lookups, and push reflected-hit shadow rays
+    // toward the sun past impostor self-occlusion. Pure DDA and the forced
+    // debug reference keep the normal-based reference bias.
+    vec3 biasDir = exactTrace ? rn : -normalize(rayDir);
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = u.gi_params.y;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
     bool dda_sun_shadows = lighting_mode > 1.5;
     float ndl = max(dot(rn, sunDir), 0.0);
     float visibility = 1.0;
+    float sunBias = exactTrace ? 0.0 : 1.2;
     if ((forceDda || gi_enabled || dda_sun_shadows) && ndl > 0.0) {
         if (!forceDda && u.shadow_params.x > 0.5) {
-            visibility = sampleCsm(rh.pos, rn, ndl);
+            visibility = sampleCsm(rh.pos + sunDir * sunBias, rn, ndl);
         } else {
             Hit shadowHit;
             bool blocked;
             if (forceDda || dda_sun_shadows) {
-                blocked = ddaWorld(rh.pos + rn * 0.6, sunDir, 300.0, shadowHit);
+                blocked = ddaWorld(rh.pos + biasDir * 0.6, sunDir, 300.0, shadowHit);
             } else {
-                blocked = traceScene(rh.pos + rn * 0.6, sunDir, 300.0, shadowHit);
+                blocked = traceScene(
+                    rh.pos + biasDir * 0.6 + sunDir * sunBias,
+                    sunDir,
+                    300.0,
+                    shadowHit
+                );
             }
             if (blocked) {
                 visibility = 0.0;
@@ -72,7 +85,7 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda) {
     vec3 direct = u.sun_color.rgb * (ndl * visibility);
     vec3 indirect = vec3(0.0);
     if (gi_enabled) {
-        indirect = sampleGiBounce(rh.pos + rn * 0.8, rn);
+        indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
     } else {
         vec3 sky_ambient = vec3(0.36, 0.44, 0.56);
         vec3 ground_ambient = vec3(0.18, 0.16, 0.14);
@@ -135,12 +148,13 @@ void main() {
         // The water normal comes from the surface and the reflection direction
         // is arbitrary relative to all cube-view axes. Production reflections
         // use the current GI trace mode's scene raytracer (I/IX/DDA); the
-        // debug flag forces brute-force DDA as a reference. Start inside the
-        // water block's metacube (the top face is the boundary at y=SEA+1), so
-        // hybrid I's local DDA covers this block; only foreign blocks use
-        // impostors.
+        // debug flag forces brute-force DDA as a reference. The water top is
+        // exactly on a metacube boundary, so pick the starting side from the
+        // viewer's side: upward reflection rays start in the cube above the
+        // water, downward rays (underwater view) start in the cube below.
         vec3 reflDir = reflect(-viewDir, n);
-        vec3 rayOrigin = v_pos - n * 0.05;
+        float viewSide = dot(n, viewDir) >= 0.0 ? 1.0 : -1.0;
+        vec3 rayOrigin = v_pos + n * (viewSide * 0.05);
         bool reflectionDda = u.gi_params.w > 0.5;
         Hit rh;
         vec3 reflection;
@@ -148,7 +162,7 @@ void main() {
             ? ddaWorld(rayOrigin, reflDir, 500.0, rh)
             : traceScene(rayOrigin, reflDir, 500.0, rh);
         if (hit) {
-            reflection = shadeReflectedHit(rh, reflectionDda);
+            reflection = shadeReflectedHit(rh, reflectionDda, reflDir);
         } else {
             reflection = skyRadiance(reflDir);
         }
