@@ -62,6 +62,18 @@ impl World {
         is_solid(self.get(x, y, z))
     }
 
+    /// Game-state water-volume lookup: air cells below the sea-level water
+    /// surface in columns connected to the outdoor airspace are underwater.
+    pub fn is_underwater(&self, p: [f32; 3]) -> bool {
+        let x = p[0].floor() as i32;
+        let y = p[1].floor() as i32;
+        let z = p[2].floor() as i32;
+        if !in_bounds(x, y, z) || y > SEA_LEVEL {
+            return false;
+        }
+        self.outdoor_air[index(x, SEA_LEVEL, z)] && !self.is_solid(x, y, z)
+    }
+
     pub fn top_at(&self, x: i32, z: i32) -> i32 {
         self.columns[(x + WX * z) as usize]
     }

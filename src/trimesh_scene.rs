@@ -23,12 +23,39 @@ pub struct TrimeshData {
     pub impostor_mesh: Vec<ImpostorVertex>,
     pub ranges: Vec<ImpostorRange>,
     pub gi_masks: Vec<u32>,
+    pub water_volume: WaterVolume,
     pub triangles: usize,
     pub tori: usize,
     pub houses: usize,
     pub trees: usize,
     pub rocks: usize,
     pub props: usize,
+}
+
+/// One occupied water column of the quarry pond. The surface is at `top`;
+/// the terrain bottom closes the volume so a camera inside the ground is not
+/// classified as underwater.
+#[derive(Clone, Copy)]
+pub struct WaterVolumeCell {
+    x0: f32,
+    x1: f32,
+    z0: f32,
+    z1: f32,
+    bottom: f32,
+    top: f32,
+}
+
+#[derive(Clone)]
+pub struct WaterVolume {
+    cells: Vec<WaterVolumeCell>,
+}
+
+impl WaterVolume {
+    pub fn contains(&self, p: Vec3) -> bool {
+        self.cells.iter().any(|c| {
+            p.x >= c.x0 && p.x < c.x1 && p.z >= c.z0 && p.z < c.z1 && p.y > c.bottom && p.y < c.top
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2527,6 +2554,7 @@ pub fn generate(seed: u64) -> TrimeshData {
     let water_step = 0.5f32;
     let water_nx = ((water_x1 - water_x0) / water_step).ceil() as usize;
     let water_nz = ((water_z1 - water_z0) / water_step).ceil() as usize;
+    let mut water_volume_cells = Vec::new();
     for iz in 0..water_nz {
         for ix in 0..water_nx {
             let x = water_x0 + ix as f32 * water_step;
@@ -2534,6 +2562,15 @@ pub fn generate(seed: u64) -> TrimeshData {
             if height_at(x + water_step * 0.5, z + water_step * 0.5) >= water_top {
                 continue;
             }
+            let bottom = height_at(x + water_step * 0.5, z + water_step * 0.5).min(water_top);
+            water_volume_cells.push(WaterVolumeCell {
+                x0: x,
+                x1: x + water_step,
+                z0: z,
+                z1: z + water_step,
+                bottom,
+                top: water_top,
+            });
             let x1 = x + water_step;
             let z1 = z + water_step;
             let p00 = [x, water_top, z];
@@ -2596,6 +2633,9 @@ pub fn generate(seed: u64) -> TrimeshData {
         impostor_mesh,
         ranges,
         gi_masks,
+        water_volume: WaterVolume {
+            cells: water_volume_cells,
+        },
         triangles,
         tori,
         houses: houses.len(),

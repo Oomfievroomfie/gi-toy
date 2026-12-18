@@ -165,8 +165,10 @@ struct SceneUbo {
     shadow_params: [f32; 4],
     /// 6 cube faces * 32 * 32 direction cells, four view-index bytes per u32.
     view_lut: [u32; 1536],
+    /// x = camera center is inside a water volume, y = water pass was drawn.
+    water_params: [f32; 4],
 }
-const _: () = assert!(size_of::<SceneUbo>() == 8336);
+const _: () = assert!(size_of::<SceneUbo>() == 8352);
 
 fn build_view_lut(views: &[views::ViewBasis]) -> [u32; 1536] {
     let mut lut = [0u32; 1536];
@@ -929,7 +931,146 @@ struct Swapchain {
     hdr_image: vk::Image,
     hdr_memory: vk::DeviceMemory,
     hdr_view: vk::ImageView,
+    water: WaterGbuffer,
     render_finished: Vec<vk::Semaphore>,
+}
+
+struct WaterGbuffer {
+    color_image: vk::Image,
+    color_memory: vk::DeviceMemory,
+    color_view: vk::ImageView,
+    aux_image: vk::Image,
+    aux_memory: vk::DeviceMemory,
+    aux_view: vk::ImageView,
+    depth_image: vk::Image,
+    depth_memory: vk::DeviceMemory,
+    depth_view: vk::ImageView,
+}
+
+#[derive(Clone, Copy)]
+struct WaterHandles {
+    color_image: vk::Image,
+    color_view: vk::ImageView,
+    aux_image: vk::Image,
+    aux_view: vk::ImageView,
+    depth_image: vk::Image,
+    depth_view: vk::ImageView,
+}
+
+impl WaterGbuffer {
+    fn handles(&self) -> WaterHandles {
+        WaterHandles {
+            color_image: self.color_image,
+            color_view: self.color_view,
+            aux_image: self.aux_image,
+            aux_view: self.aux_view,
+            depth_image: self.depth_image,
+            depth_view: self.depth_view,
+        }
+    }
+}
+
+unsafe fn create_water_gbuffer(
+    core: &VkCore,
+    width: u32,
+    height: u32,
+) -> Result<WaterGbuffer, String> {
+    let extent = vk::Extent3D {
+        width: width.max(1),
+        height: height.max(1),
+        depth: 1,
+    };
+    let color_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
+    let (color_image, color_memory) = core.create_image(
+        vk::ImageType::TYPE_2D,
+        HDR_SCENE_FORMAT,
+        extent,
+        1,
+        color_usage,
+        vk::ImageTiling::OPTIMAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let color_view = core.create_image_view(
+        color_image,
+        vk::ImageViewType::TYPE_2D,
+        HDR_SCENE_FORMAT,
+        vk::ImageAspectFlags::COLOR,
+        0,
+        1,
+    )?;
+    let (aux_image, aux_memory) = core.create_image(
+        vk::ImageType::TYPE_2D,
+        HDR_SCENE_FORMAT,
+        extent,
+        1,
+        color_usage,
+        vk::ImageTiling::OPTIMAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let aux_view = core.create_image_view(
+        aux_image,
+        vk::ImageViewType::TYPE_2D,
+        HDR_SCENE_FORMAT,
+        vk::ImageAspectFlags::COLOR,
+        0,
+        1,
+    )?;
+    let (depth_image, depth_memory) = core.create_image(
+        vk::ImageType::TYPE_2D,
+        vk::Format::R32_SFLOAT,
+        extent,
+        1,
+        color_usage,
+        vk::ImageTiling::OPTIMAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let depth_view = core.create_image_view(
+        depth_image,
+        vk::ImageViewType::TYPE_2D,
+        vk::Format::R32_SFLOAT,
+        vk::ImageAspectFlags::COLOR,
+        0,
+        1,
+    )?;
+    core.one_time(|device, cb| {
+        for image in [color_image, aux_image, depth_image] {
+            barrier_image(
+                device,
+                cb,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+        }
+    })?;
+    Ok(WaterGbuffer {
+        color_image,
+        color_memory,
+        color_view,
+        aux_image,
+        aux_memory,
+        aux_view,
+        depth_image,
+        depth_memory,
+        depth_view,
+    })
+}
+
+unsafe fn destroy_water_gbuffer(core: &VkCore, water: &WaterGbuffer) {
+    core.device.destroy_image_view(water.color_view, None);
+    core.device.destroy_image(water.color_image, None);
+    core.device.free_memory(water.color_memory, None);
+    core.device.destroy_image_view(water.aux_view, None);
+    core.device.destroy_image(water.aux_image, None);
+    core.device.free_memory(water.aux_memory, None);
+    core.device.destroy_image_view(water.depth_view, None);
+    core.device.destroy_image(water.depth_image, None);
+    core.device.free_memory(water.depth_memory, None);
 }
 
 fn preferred_surface_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
@@ -1144,6 +1285,7 @@ unsafe fn create_swapchain(
         );
     })?;
 
+    let water = create_water_gbuffer(core, width, height)?;
     Ok(Swapchain {
         handle,
         format: surface_format.format,
@@ -1157,6 +1299,7 @@ unsafe fn create_swapchain(
         hdr_image,
         hdr_memory,
         hdr_view,
+        water,
         render_finished,
     })
 }
@@ -1180,6 +1323,7 @@ impl Swapchain {
             core.device.destroy_image(self.hdr_image, None);
             core.device.free_memory(self.hdr_memory, None);
         }
+        destroy_water_gbuffer(core, &self.water);
         for &v in &self.views {
             core.device.destroy_image_view(v, None);
         }
@@ -1215,7 +1359,7 @@ unsafe fn create_descriptor_pool(device: &Device) -> Result<vk::DescriptorPool, 
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 48,
+            descriptor_count: 64,
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -3147,9 +3291,6 @@ struct GraphicsResources {
     shadow_pipeline: vk::Pipeline,
     /// Linear HDR scene -> tonemapped/gamma-encoded presentation target.
     tonemap_pipeline: vk::Pipeline,
-    tonemap_pipeline_layout: vk::PipelineLayout,
-    tonemap_set_layout: vk::DescriptorSetLayout,
-    tonemap_set: vk::DescriptorSet,
     /// Indexed [frame slot][GI history set to read].
     sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
 }
@@ -3163,8 +3304,6 @@ unsafe fn create_graphics_resources(
     impostor: &ImpostorResources,
     gi: &GiResources,
     shadow: &ShadowResources,
-    hdr_view: vk::ImageView,
-    depth_view: vk::ImageView,
 ) -> Result<GraphicsResources, String> {
     let gfx_layouts = [gfx_set_layout];
     let push_range = vk::PushConstantRange::default()
@@ -3180,29 +3319,8 @@ unsafe fn create_graphics_resources(
         "create graphics pipeline layout"
     );
 
-    let tonemap_bindings = [binding(
-        0,
-        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        vk::ShaderStageFlags::FRAGMENT,
-    )];
-    let tonemap_set_layout = create_set_layout(&core.device, &tonemap_bindings)?;
-    let tonemap_set_layouts = [tonemap_set_layout];
-    let tonemap_pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&tonemap_set_layouts);
-    let tonemap_pipeline_layout = vk_try!(
-        core.device.create_pipeline_layout(&tonemap_pl_info, None),
-        "create tonemap pipeline layout"
-    );
-    let tonemap_set = allocate_sets(&core.device, pool, tonemap_set_layout, 1)?[0];
-    write_sampler_descriptor(
-        &core.device,
-        tonemap_set,
-        0,
-        hdr_view,
-        core.sampler,
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-    );
-
     let color_formats = [swapchain_format];
+    let water_color_formats = [HDR_SCENE_FORMAT, HDR_SCENE_FORMAT, vk::Format::R32_SFLOAT];
     let tonemap_pipeline = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
@@ -3211,10 +3329,10 @@ unsafe fn create_graphics_resources(
             vertex_bindings: &[],
             vertex_attributes: &[],
             color_formats: &color_formats,
-            depth_format: DEPTH_FORMAT,
+            depth_format: vk::Format::UNDEFINED,
             depth_test: false,
             blend: false,
-            layout: tonemap_pipeline_layout,
+            layout: pipeline_layout,
         },
     )?;
     let sky_pipeline = create_graphics_pipeline(
@@ -3284,10 +3402,10 @@ unsafe fn create_graphics_resources(
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water.spv")),
             vertex_bindings: &world_bindings,
             vertex_attributes: &world_attributes,
-            color_formats: &color_formats,
+            color_formats: &water_color_formats,
             depth_format: DEPTH_FORMAT,
             depth_test: true,
-            blend: true,
+            blend: false,
             layout: pipeline_layout,
         },
         false,
@@ -3318,10 +3436,10 @@ unsafe fn create_graphics_resources(
                 frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ray.spv")),
                 vertex_bindings: &world_bindings,
                 vertex_attributes: &world_attributes,
-                color_formats: &color_formats,
+                color_formats: &water_color_formats,
                 depth_format: DEPTH_FORMAT,
                 depth_test: true,
-                blend: true,
+                blend: false,
                 layout: pipeline_layout,
             },
             false,
@@ -3350,10 +3468,10 @@ unsafe fn create_graphics_resources(
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ix.spv")),
             vertex_bindings: &world_bindings,
             vertex_attributes: &world_attributes,
-            color_formats: &color_formats,
+            color_formats: &water_color_formats,
             depth_format: DEPTH_FORMAT,
             depth_test: true,
-            blend: true,
+            blend: false,
             layout: pipeline_layout,
         },
         false,
@@ -3379,10 +3497,10 @@ unsafe fn create_graphics_resources(
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ix_fast.spv")),
             vertex_bindings: &world_bindings,
             vertex_attributes: &world_attributes,
-            color_formats: &color_formats,
+            color_formats: &water_color_formats,
             depth_format: DEPTH_FORMAT,
             depth_test: true,
-            blend: true,
+            blend: false,
             layout: pipeline_layout,
         },
         false,
@@ -3473,7 +3591,7 @@ unsafe fn create_graphics_resources(
             vertex_bindings: &hud_bindings,
             vertex_attributes: &hud_attributes,
             color_formats: &color_formats,
-            depth_format: DEPTH_FORMAT,
+            depth_format: vk::Format::UNDEFINED,
             depth_test: false,
             blend: false,
             layout: pipeline_layout,
@@ -3565,14 +3683,6 @@ unsafe fn create_graphics_resources(
                 core.sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
-            write_sampler_descriptor(
-                &core.device,
-                set,
-                15,
-                depth_view,
-                core.sampler,
-                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-            );
             if let Some(ray) = &scene.ray_scene {
                 write_buffer_descriptor(
                     &core.device,
@@ -3605,9 +3715,6 @@ unsafe fn create_graphics_resources(
         hud_pipeline,
         shadow_pipeline,
         tonemap_pipeline,
-        tonemap_pipeline_layout,
-        tonemap_set_layout,
-        tonemap_set,
         sets,
     })
 }
@@ -3640,6 +3747,9 @@ unsafe fn create_gfx_set_layout(
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         frag,
     ));
+    for b in [11, 12, 16, 17] {
+        bindings.push(binding(b, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag));
+    }
     if ray_query_supported {
         bindings.push(binding(
             13,
@@ -3695,6 +3805,49 @@ struct WorldData {
     impostor_mesh: Vec<ImpostorVertex>,
     ranges: Vec<ImpostorRange>,
     gi_masks: Vec<u32>,
+    water_volume: Option<trimesh_scene::WaterVolume>,
+}
+
+/// Per-frame game-state volume query for whether the camera center is inside
+/// water. Voxel worlds are an occupancy lookup; the trimesh quarry pond has
+/// real water columns (surface-to-terrain volume) instead of a single plane.
+struct CameraWater {
+    voxel_voxels: Vec<u8>,
+    voxel_outdoor_air: Vec<bool>,
+    trimesh: Option<trimesh_scene::WaterVolume>,
+}
+
+impl CameraWater {
+    fn from_world_data(data: &WorldData) -> Self {
+        Self {
+            voxel_voxels: if data.water_volume.is_some() {
+                Vec::new()
+            } else {
+                data.world.voxels.clone()
+            },
+            voxel_outdoor_air: if data.water_volume.is_some() {
+                Vec::new()
+            } else {
+                data.world.outdoor_air.clone()
+            },
+            trimesh: data.water_volume.clone(),
+        }
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        if let Some(volume) = &self.trimesh {
+            return volume.contains(p);
+        }
+        let x = p.x.floor() as i32;
+        let y = p.y.floor() as i32;
+        let z = p.z.floor() as i32;
+        if !world::in_bounds(x, y, z) || y > world::SEA_LEVEL {
+            return false;
+        }
+        let sea = world::index(x, world::SEA_LEVEL, z);
+        self.voxel_outdoor_air[sea]
+            && !gitoy::blocks::is_solid(self.voxel_voxels[world::index(x, y, z)])
+    }
 }
 
 fn generate_world_data() -> WorldData {
@@ -3721,6 +3874,7 @@ fn generate_world_data() -> WorldData {
         impostor_mesh,
         ranges,
         gi_masks: vec![u32::MAX; (WX * WY * WZ) as usize * 2],
+        water_volume: None,
     }
 }
 
@@ -3747,6 +3901,7 @@ fn generate_trimesh_data() -> WorldData {
         impostor_mesh: scene.impostor_mesh,
         ranges: scene.ranges,
         gi_masks: scene.gi_masks,
+        water_volume: Some(scene.water_volume),
     }
 }
 
@@ -3861,12 +4016,70 @@ struct RenderAssets {
     shadow: ShadowResources,
 }
 
+unsafe fn write_target_gfx_descriptors(
+    device: &Device,
+    sampler: vk::Sampler,
+    sets: &[[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
+    world_color_view: vk::ImageView,
+    world_depth_view: vk::ImageView,
+    water_color_view: vk::ImageView,
+    water_aux_view: vk::ImageView,
+    water_depth_view: vk::ImageView,
+) {
+    for frame in 0..MAX_FRAMES_IN_FLIGHT {
+        for front in 0..2 {
+            let set = sets[frame][front];
+            write_sampler_descriptor(
+                device,
+                set,
+                11,
+                world_color_view,
+                sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            write_sampler_descriptor(
+                device,
+                set,
+                12,
+                water_color_view,
+                sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            write_sampler_descriptor(
+                device,
+                set,
+                15,
+                world_depth_view,
+                sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            write_sampler_descriptor(
+                device,
+                set,
+                16,
+                water_aux_view,
+                sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            write_sampler_descriptor(
+                device,
+                set,
+                17,
+                water_depth_view,
+                sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+        }
+    }
+}
+
 unsafe fn create_render_assets(
     core: &VkCore,
     data: &WorldData,
     target_format: vk::Format,
     hdr_view: vk::ImageView,
     depth_view: vk::ImageView,
+    water: &WaterGbuffer,
 ) -> Result<RenderAssets, String> {
     let pool = create_descriptor_pool(&core.device)?;
     let gfx_set_layout = create_gfx_set_layout(&core.device, core.ray_query_supported)?;
@@ -3896,9 +4109,17 @@ unsafe fn create_render_assets(
         &impostor,
         &gi,
         &shadow,
+    )?;
+    write_target_gfx_descriptors(
+        &core.device,
+        core.sampler,
+        &gfx.sets,
         hdr_view,
         depth_view,
-    )?;
+        water.color_view,
+        water.aux_view,
+        water.depth_view,
+    );
     let gi_mib = (2.0 * 4.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
     println!(
         "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), {} slices updated per frame, view-direction rays per probe per update",
@@ -3965,6 +4186,7 @@ struct HeadlessTarget {
     hdr_image: vk::Image,
     hdr_memory: vk::DeviceMemory,
     hdr_view: vk::ImageView,
+    water: WaterGbuffer,
 }
 
 // ---- Debug impostor billboards ---------------------------------------------
@@ -4371,6 +4593,8 @@ pub struct Renderer {
     billboards: BillboardResources,
     hud: Option<HudResources>,
     shadow: ShadowResources,
+    camera_water: CameraWater,
+    camera_underwater: bool,
     views_34: [views::ViewBasis; VIEW_COUNT],
     views_26: [views::ViewBasis; VIEW_COUNT],
     impostor_view_count: usize,
@@ -4435,6 +4659,7 @@ impl Renderer {
                 swapchain.format,
                 swapchain.hdr_view,
                 swapchain.depth_view,
+                &swapchain.water,
             )?;
             let (image_available, in_flight, command_buffers) = create_frame_sync(&core)?;
             let billboards = create_billboards(&core)?;
@@ -4456,6 +4681,8 @@ impl Renderer {
                 billboards,
                 hud: Some(hud),
                 shadow: assets.shadow,
+                camera_water: CameraWater::from_world_data(&data),
+                camera_underwater: false,
                 views_34: views::view_bases(),
                 views_26: views::view_bases_26(),
                 impostor_view_count: VIEW_COUNT,
@@ -4567,7 +4794,8 @@ impl Renderer {
                 0,
                 1,
             )?;
-            let assets = create_render_assets(&core, &data, format, hdr_view, depth_view)?;
+            let water = create_water_gbuffer(&core, width, height)?;
+            let assets = create_render_assets(&core, &data, format, hdr_view, depth_view, &water)?;
             let (image_available, in_flight, command_buffers) = create_frame_sync(&core)?;
             let billboards = create_billboards(&core)?;
             core.one_time(|device, cb| {
@@ -4606,6 +4834,7 @@ impl Renderer {
                     hdr_image,
                     hdr_memory,
                     hdr_view,
+                    water,
                 }),
                 scene: assets.scene,
                 impostor: assets.impostor,
@@ -4614,6 +4843,8 @@ impl Renderer {
                 billboards,
                 hud: None,
                 shadow: assets.shadow,
+                camera_water: CameraWater::from_world_data(&data),
+                camera_underwater: false,
                 views_34: views::view_bases(),
                 views_26: views::view_bases_26(),
                 impostor_view_count: VIEW_COUNT,
@@ -5164,6 +5395,7 @@ impl Renderer {
         depth_image: vk::Image,
         hdr_image: vk::Image,
         hdr_view: vk::ImageView,
+        water: WaterHandles,
         extent: vk::Extent2D,
         gfx_set: vk::DescriptorSet,
         billboard_mode: BillboardMode,
@@ -5253,6 +5485,7 @@ impl Renderer {
             self.gfx.billboard_pipeline
         };
         let water_vertex_count = self.scene.world_vertex_count - self.scene.shadow_vertex_count;
+        let mut drew_water_gbuffer = false;
         if billboard_mode != BillboardMode::Normal {
             // Debug view: draw each metacube's selected cube-direction view as
             // a billboard quad (color/depth from the BC1/BC4 atlases). No DDA,
@@ -5288,23 +5521,9 @@ impl Renderer {
             dev.cmd_end_rendering(cb);
 
             if water_vertex_count > 0 {
-                // The water pass needs to read the opaque depth behind each
-                // water fragment. End the opaque pass, make the HDR color and
-                // depth attachment readable, then draw only the water vertices
-                // without depth writes.
-                barrier_image(
-                    dev,
-                    cb,
-                    hdr_image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                );
+                // The water-only pass renders surface shading into its own
+                // gbuffer targets, depth-tested read-only against the opaque
+                // world depth. The final post-process composites both gbuffers.
                 barrier_image(
                     dev,
                     cb,
@@ -5318,12 +5537,46 @@ impl Renderer {
                         | vk::PipelineStageFlags2::FRAGMENT_SHADER,
                     vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
                 );
-
-                let water_color_attachments = [vk::RenderingAttachmentInfo::default()
-                    .image_view(hdr_view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
-                    .store_op(vk::AttachmentStoreOp::STORE)];
+                for image in [water.color_image, water.aux_image, water.depth_image] {
+                    barrier_image(
+                        dev,
+                        cb,
+                        image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_READ,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    );
+                }
+                let water_clear = vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 0.0],
+                    },
+                };
+                let water_color_attachments = [
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(water.color_view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(water_clear),
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(water.aux_view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(water_clear),
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(water.depth_view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(water_clear),
+                ];
                 let water_depth_attachment = vk::RenderingAttachmentInfo::default()
                     .image_view(depth_view)
                     .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
@@ -5350,21 +5603,21 @@ impl Renderer {
                 dev.cmd_draw(cb, water_vertex_count, 1, self.scene.shadow_vertex_count, 0);
                 dev.cmd_end_rendering(cb);
 
-                barrier_image(
-                    dev,
-                    cb,
-                    depth_image,
-                    vk::ImageAspectFlags::DEPTH,
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                );
+                for image in [water.color_image, water.aux_image, water.depth_image] {
+                    barrier_image(
+                        dev,
+                        cb,
+                        image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_READ,
+                    );
+                }
+                drew_water_gbuffer = true;
             }
         }
 
@@ -5381,22 +5634,38 @@ impl Renderer {
             vk::AccessFlags2::SHADER_READ,
         );
 
+        let depth_layout_before_tonemap = if drew_water_gbuffer {
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
+        };
+        barrier_image(
+            dev,
+            cb,
+            depth_image,
+            vk::ImageAspectFlags::DEPTH,
+            depth_layout_before_tonemap,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::SHADER_READ,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_READ,
+        );
+
         let final_color_attachments = [vk::RenderingAttachmentInfo::default()
             .image_view(color_view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
             .clear_value(clear_color)];
-        let final_depth_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(depth_view)
-            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE);
         let final_rendering_info = vk::RenderingInfo::default()
             .render_area(render_area)
             .layer_count(1)
-            .color_attachments(&final_color_attachments)
-            .depth_attachment(&final_depth_attachment);
+            .color_attachments(&final_color_attachments);
         dev.cmd_begin_rendering(cb, &final_rendering_info);
         dev.cmd_set_viewport(cb, 0, &[viewport]);
         dev.cmd_set_scissor(cb, 0, &[scissor]);
@@ -5408,9 +5677,9 @@ impl Renderer {
         dev.cmd_bind_descriptor_sets(
             cb,
             vk::PipelineBindPoint::GRAPHICS,
-            self.gfx.tonemap_pipeline_layout,
+            self.gfx.pipeline_layout,
             0,
-            &[self.gfx.tonemap_set],
+            &[gfx_set],
             &[],
         );
         dev.cmd_draw(cb, 3, 1, 0, 0);
@@ -5432,6 +5701,21 @@ impl Renderer {
             }
         }
         dev.cmd_end_rendering(cb);
+
+        barrier_image(
+            dev,
+            cb,
+            depth_image,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_READ,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        );
     }
 
     unsafe fn recreate_swapchain(&mut self) -> Result<(), String> {
@@ -5456,26 +5740,16 @@ impl Renderer {
                 old_format, new_swapchain.format
             ));
         }
-        write_sampler_descriptor(
+        write_target_gfx_descriptors(
             &self.core.device,
-            self.gfx.tonemap_set,
-            0,
-            new_swapchain.hdr_view,
             self.core.sampler,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &self.gfx.sets,
+            new_swapchain.hdr_view,
+            new_swapchain.depth_view,
+            new_swapchain.water.color_view,
+            new_swapchain.water.aux_view,
+            new_swapchain.water.depth_view,
         );
-        for frame in 0..MAX_FRAMES_IN_FLIGHT {
-            for front in 0..2 {
-                write_sampler_descriptor(
-                    &self.core.device,
-                    self.gfx.sets[frame][front],
-                    15,
-                    new_swapchain.depth_view,
-                    self.core.sampler,
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                );
-            }
-        }
         self.swapchain = Some(new_swapchain);
         self.swapchain_dirty = false;
         Ok(())
@@ -5483,6 +5757,7 @@ impl Renderer {
 
     /// Renders one frame. `eye`, `yaw` and `pitch` are the first-person camera.
     pub fn render(&mut self, eye: Vec3, yaw: f32, pitch: f32) -> Result<(), String> {
+        self.camera_underwater = self.camera_water.contains(eye);
         if self.headless.is_some() {
             unsafe { self.render_headless(eye, yaw, pitch) }
         } else {
@@ -5611,6 +5886,14 @@ impl Renderer {
             0.0
         };
         ubo.shadow_params[3] = self.impostor_view_count as f32;
+        ubo.water_params = [
+            self.camera_underwater as u8 as f32,
+            (self.billboard_mode == BillboardMode::Normal
+                && self.scene.world_vertex_count > self.scene.shadow_vertex_count) as u8
+                as f32,
+            0.0,
+            0.0,
+        ];
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.cascade_vps = cascades.vps;
         if self.billboard_mode != BillboardMode::Normal {
@@ -5640,6 +5923,7 @@ impl Renderer {
             depth_image,
             hdr_image,
             hdr_view,
+            water_handles,
             render_finished,
         ) = {
             let sc = self.swapchain.as_ref().unwrap();
@@ -5650,6 +5934,7 @@ impl Renderer {
                 sc.depth_image,
                 sc.hdr_image,
                 sc.hdr_view,
+                sc.water.handles(),
                 sc.render_finished[image_index],
             )
         };
@@ -5706,6 +5991,7 @@ impl Renderer {
             depth_image,
             hdr_image,
             hdr_view,
+            water_handles,
             swapchain_extent,
             gfx_set,
             self.billboard_mode,
@@ -5867,6 +6153,7 @@ impl Renderer {
         let depth_image = target.depth_image;
         let hdr_image = target.hdr_image;
         let hdr_view = target.hdr_view;
+        let water_handles = target.water.handles();
         let extent = vk::Extent2D { width, height };
 
         let frame_slot = 0usize;
@@ -5910,6 +6197,14 @@ impl Renderer {
             0.0
         };
         ubo.shadow_params[3] = self.impostor_view_count as f32;
+        ubo.water_params = [
+            self.camera_underwater as u8 as f32,
+            (self.billboard_mode == BillboardMode::Normal
+                && self.scene.world_vertex_count > self.scene.shadow_vertex_count) as u8
+                as f32,
+            0.0,
+            0.0,
+        ];
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.cascade_vps = cascades.vps;
         if self.billboard_mode != BillboardMode::Normal {
@@ -5974,6 +6269,7 @@ impl Renderer {
             depth_image,
             hdr_image,
             hdr_view,
+            water_handles,
             extent,
             gfx_set,
             self.billboard_mode,
@@ -6087,6 +6383,7 @@ impl Drop for Renderer {
                     target.depth_view,
                 );
                 destroy_image(dev, target.hdr_image, target.hdr_memory, target.hdr_view);
+                destroy_water_gbuffer(&self.core, &target.water);
             }
             for sem in self.image_available {
                 dev.destroy_semaphore(sem, None);
@@ -6116,8 +6413,6 @@ impl Drop for Renderer {
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
             dev.destroy_pipeline(self.gfx.tonemap_pipeline, None);
             dev.destroy_pipeline_layout(self.gfx.pipeline_layout, None);
-            dev.destroy_pipeline_layout(self.gfx.tonemap_pipeline_layout, None);
-            dev.destroy_descriptor_set_layout(self.gfx.tonemap_set_layout, None);
             for i in 0..MAX_FRAMES_IN_FLIGHT {
                 dev.unmap_memory(self.billboards.memories[i]);
                 destroy_buffer(dev, self.billboards.buffers[i], self.billboards.memories[i]);
