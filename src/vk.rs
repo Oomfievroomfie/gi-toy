@@ -228,7 +228,7 @@ impl SceneUbo {
         let view_proj = proj * view;
         let inv_view_proj = view_proj.inverse();
 
-        let sun_dir = Vec3::new(0.45, 0.82, 0.35).normalize();
+        let sun_dir = Vec3::new(0.45, 0.32, 0.35).normalize();
 
         let mut ubo = SceneUbo::zeroed();
         ubo.view_proj = view_proj.to_cols_array_2d();
@@ -292,7 +292,7 @@ impl SceneUbo {
 
 #[allow(deprecated)]
 fn compute_csm_cascades(eye: Vec3) -> CsmCascades {
-    let sun_dir = Vec3::new(0.45, 0.82, 0.35).normalize();
+    let sun_dir = Vec3::new(0.45, 0.32, 0.35).normalize();
     let near = 0.05f32;
     let far = SHADOW_FAR;
     let lambda = 0.55f32;
