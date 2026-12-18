@@ -36,8 +36,10 @@ HEADLESS OPTIONS:
   --csm                     Replace direct-sun shadow casting with cascaded shadow maps
   --reflection-dda-debug    Water reflection debug reference: brute-force non-aligned voxel DDA
   --views26                  Use the classic 26-view impostor atlas instead of the 34-view tilted set
-  --trimesh                  Use the procedural large triangle-mesh scene (headless, IX trace)
   -h, --help                Show this help
+
+SCENE OPTION:
+  --trimesh                 Use the generated large triangle-mesh game-world scene (IX + CSM)
 
 WINDOW CONTROLS:
   click               Capture the mouse (noclip first-person flight)
@@ -81,7 +83,7 @@ struct HeadlessOptions {
 }
 
 enum RunMode {
-    Window,
+    Window { trimesh: bool },
     Headless(HeadlessOptions),
 }
 
@@ -200,7 +202,6 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             }
             "--trimesh" => {
                 trimesh = true;
-                saw_headless_only_option = true;
             }
             "--ix" => {
                 trace_mode = vk::TraceMode::ImpostorAll;
@@ -240,14 +241,14 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                     .to_string(),
             );
         }
-        Ok(RunMode::Window)
+        Ok(RunMode::Window { trimesh })
     }
 }
 
-fn run_window() {
+fn run_window(trimesh: bool) {
     let event_loop = EventLoop::new().expect("failed to create the winit event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = app::App::new();
+    let mut app = app::App::new(trimesh);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("event loop error: {e}");
         std::process::exit(1);
@@ -370,7 +371,7 @@ fn main() {
     hide_orphan_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
-        Ok(RunMode::Window) => run_window(),
+        Ok(RunMode::Window { trimesh }) => run_window(trimesh),
         Ok(RunMode::Headless(opts)) => {
             if let Err(e) = run_headless(&opts) {
                 eprintln!("headless error: {e}");

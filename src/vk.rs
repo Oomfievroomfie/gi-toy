@@ -3818,8 +3818,12 @@ pub struct Renderer {
 
 impl Renderer {
     /// Windowed constructor: renders into a swapchain and presents to `window`.
-    pub fn new(window: Arc<Window>) -> Result<Self, String> {
-        let data = generate_world_data();
+    pub fn new(window: Arc<Window>, trimesh: bool) -> Result<Self, String> {
+        let data = if trimesh {
+            generate_trimesh_data()
+        } else {
+            generate_world_data()
+        };
         let inner = window.inner_size();
         let requested_width = inner.width;
         let requested_height = inner.height;

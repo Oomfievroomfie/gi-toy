@@ -1,6 +1,6 @@
 //! Window, first-person noclip camera and input handling (winit 0.30).
 
-use crate::vk::{BillboardMode, LightingMode, Renderer};
+use crate::vk::{BillboardMode, LightingMode, Renderer, TraceMode};
 use glam::Vec3;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -191,13 +191,15 @@ impl AppState {
 pub struct App {
     state: Option<AppState>,
     print_stats: bool,
+    trimesh: bool,
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(trimesh: bool) -> Self {
         Self {
             state: None,
             print_stats: std::env::var_os("GITOY_STATS").is_some(),
+            trimesh,
         }
     }
 }
@@ -220,7 +222,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        let renderer = match Renderer::new(window.clone()) {
+        let mut renderer = match Renderer::new(window.clone(), self.trimesh) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("renderer initialization failed: {e}");
@@ -228,6 +230,10 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        if self.trimesh {
+            renderer.set_trace_mode(TraceMode::ImpostorAll);
+            renderer.set_csm_enabled(true);
+        }
         println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N toggle 26/34 impostor views, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
