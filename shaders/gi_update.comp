@@ -56,6 +56,16 @@ vec3 randomDirection(ivec3 probe, uint frame, uint ray) {
     return vec3(r * cos(phi), y, r * sin(phi));
 }
 
+vec3 probeOffset(ivec3 probe, uint frame) {
+    vec3 d = randomDirection(probe, frame, 41u);
+    uint h = uint(probe.x) * 73856093u
+           ^ uint(probe.y) * 19349663u
+           ^ uint(probe.z) * 83492791u
+           ^ (frame + 29u) * 2654435761u;
+    float u = float(hashU(h) & 0xFFFFFFu) / 16777216.0;
+    return d * (0.75 * pow(u, 1.0 / 3.0));
+}
+
 void main() {
     ivec3 c = ivec3(gl_GlobalInvocationID);
     c.z += pc.range.x;
@@ -92,6 +102,28 @@ void main() {
     bool uniformReference = traceType == 1 || traceType == 3;
     int rayCount = uniformReference ? DDA_RAY_COUNT : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
+    vec3 rayOrigin = probePos;
+    if (!uniformReference) {
+        // One random offset per probe per update, shared by every view ray.
+        // The offset is > half a cell so neighbouring probes' sample volumes
+        // overlap, spreading their occlusion tests around. Moving an
+        // orthographic view ray's origin does not change its view alignment.
+        // Reject positions where blocker masks say this probe is no longer
+        // interpolatable.
+        vec3 offset = probeOffset(c, pc.frame);
+        vec3 shifted = probePos + offset;
+        vec3 lattice = vec3(c) + offset;
+        ivec3 base = ivec3(floor(lattice));
+        vec3 frac = lattice - vec3(base);
+        int octant = (frac.x >= 0.5 ? 1 : 0)
+            | (frac.y >= 0.5 ? 2 : 0)
+            | (frac.z >= 0.5 ? 4 : 0);
+        ivec3 corner = c - base;
+        int cornerIndex = corner.x | (corner.y << 1) | (corner.z << 2);
+        if (probeMaskAllowed(base, octant, cornerIndex)) {
+            rayOrigin = shifted;
+        }
+    }
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
         float weight;
@@ -107,7 +139,7 @@ void main() {
         }
         Hit h;
         vec3 radiance;
-        if (!traceSceneHint(probePos, dir, GI_MAX_DIST, viewHint, viewHint >= 0, h)) {
+        if (!traceSceneHint(rayOrigin, dir, GI_MAX_DIST, viewHint, viewHint >= 0, h)) {
             radiance = skyRadiance(dir);
         } else {
             vec3 n = h.normal;
