@@ -89,6 +89,11 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     float lighting_mode = u.gi_params.y;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
     bool dda_sun_shadows = lighting_mode > 1.5;
+    int traceType = int(u.gi_params.z + 0.5);
+    bool impostorTrace = traceType == 0 || traceType == 2;
+    int sunViewHint = (gi_enabled && !exactTrace && u.shadow_params.x <= 0.5 && impostorTrace)
+        ? nearestView(sunDir)
+        : -1;
     float ndl = max(dot(rn, sunDir), 0.0);
     float visibility = 1.0;
     float sunBias = exactTrace ? 0.0 : 1.2;
@@ -101,10 +106,11 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
             if (forceDda || dda_sun_shadows) {
                 blocked = ddaWorld(rh.pos + biasDir * 0.6, sunDir, 300.0, shadowHit);
             } else {
-                blocked = traceScene(
+                blocked = traceSceneHint(
                     rh.pos + biasDir * 0.6 + sunDir * sunBias,
                     sunDir,
                     300.0,
+                    sunViewHint,
                     shadowHit
                 );
             }
@@ -135,6 +141,11 @@ void main() {
     float lighting_mode = u.gi_params.y;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
     bool dda_sun_shadows = lighting_mode > 1.5;
+    int traceType = int(u.gi_params.z + 0.5);
+    bool impostorTrace = traceType == 0 || traceType == 2;
+    int sunViewHint = (gi_enabled && u.shadow_params.x <= 0.5 && impostorTrace)
+        ? nearestView(sunDir)
+        : -1;
 
     // Direct sunlight. GI mode traces shadows through the impostor scene;
     // no-GI DDA-shadows mode traces them through exact voxels; no-GI
@@ -152,7 +163,13 @@ void main() {
             // impostor texels in the first neighboring cells at cube boundaries.
             bool blocked;
             if (gi_enabled) {
-                blocked = traceScene(v_pos + n * 0.6, sunDir, 300.0, shadowHit);
+                blocked = traceSceneHint(
+                    v_pos + n * 0.6,
+                    sunDir,
+                    300.0,
+                    sunViewHint,
+                    shadowHit
+                );
             } else {
                 blocked = ddaWorld(v_pos + n * 0.6, sunDir, 300.0, shadowHit);
             }
@@ -186,11 +203,12 @@ void main() {
         float viewSide = dot(n, viewDir) >= 0.0 ? 1.0 : -1.0;
         vec3 rayOrigin = v_pos + n * (viewSide * 0.05);
         bool reflectionDda = u.gi_params.w > 0.5;
+        int reflViewHint = (!reflectionDda && impostorTrace) ? nearestView(reflDir) : -1;
         Hit rh;
         vec3 reflection;
         bool hit = reflectionDda
             ? ddaWorld(rayOrigin, reflDir, 500.0, rh)
-            : traceScene(rayOrigin, reflDir, 500.0, rh);
+            : traceSceneHint(rayOrigin, reflDir, 500.0, reflViewHint, rh);
         if (hit) {
             reflection = shadeReflectedHit(rh, reflectionDda, reflDir);
         } else {

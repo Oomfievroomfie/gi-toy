@@ -223,8 +223,17 @@ impl SceneUbo {
         ubo.cube_dims = [NCX, NCY, NCZ, CUBE];
         for (i, v) in views.iter().enumerate() {
             let v = *v;
+            let mut opposite = i;
+            let mut opposite_dot = f32::NEG_INFINITY;
+            for (j, w) in views.iter().enumerate() {
+                let d = w.n.dot(-v.n);
+                if d > opposite_dot {
+                    opposite_dot = d;
+                    opposite = j;
+                }
+            }
             ubo.view_n[i] = [v.n.x, v.n.y, v.n.z, v.weight];
-            ubo.view_u[i] = [v.u.x, v.u.y, v.u.z, 0.0];
+            ubo.view_u[i] = [v.u.x, v.u.y, v.u.z, opposite as f32];
             ubo.view_v[i] = [v.v.x, v.v.y, v.v.z, 0.0];
         }
         for i in 0..CASCADE_COUNT {

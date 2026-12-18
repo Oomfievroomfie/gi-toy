@@ -91,9 +91,11 @@ void main() {
     int traceType = int(u.gi_params.z + 0.5);
     bool uniformReference = traceType == 1 || traceType == 3;
     int rayCount = uniformReference ? DDA_RAY_COUNT : activeViewCount();
+    int sunViewHint = uniformReference ? -1 : nearestView(sunDir);
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
         float weight;
+        int viewHint = -1;
         if (uniformReference) {
             dir = randomDirection(c, pc.frame, uint(r));
             weight = 12.566370614359172 / float(DDA_RAY_COUNT);
@@ -101,10 +103,11 @@ void main() {
             vec3 view_dir = u.view_n[r].xyz;
             dir = -view_dir;
             weight = u.view_n[r].w; // spherical Voronoi solid angle
+            viewHint = r;
         }
         Hit h;
         vec3 radiance;
-        if (!traceScene(probePos, dir, GI_MAX_DIST, h)) {
+        if (!traceSceneHint(probePos, dir, GI_MAX_DIST, viewHint, h)) {
             radiance = skyRadiance(dir);
         } else {
             vec3 n = h.normal;
@@ -114,7 +117,13 @@ void main() {
                 Hit shadowHit;
                 // Same 0.6-world-unit bias as the surface shader: avoids false
                 // grazing hits from neighboring impostor cells at boundaries.
-                if (traceScene(h.pos + n * 0.6, sunDir, SHADOW_MAX_DIST, shadowHit)) {
+                if (traceSceneHint(
+                    h.pos + n * 0.6,
+                    sunDir,
+                    SHADOW_MAX_DIST,
+                    sunViewHint,
+                    shadowHit
+                )) {
                     visibility = 0.0;
                 }
             }

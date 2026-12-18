@@ -76,6 +76,23 @@ int activeViewCount() {
     return int(u.shadow_params.w + 0.5);
 }
 
+// View whose outward normal most opposes a ray direction. Callers with a
+// fixed direction (sun shadow rays, a primary GI view ray, one reflection
+// ray) can compute this once instead of repeating the 34-view search in
+// every metacube the ray visits.
+int nearestView(vec3 rayDir) {
+    int best = 0;
+    float bestDot = -1e9;
+    for (int i = 0; i < activeViewCount(); i++) {
+        float d = dot(u.view_n[i].xyz, -rayDir);
+        if (d > bestDot) {
+            bestDot = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
 layout(set = 0, binding = BC1_BINDING) uniform sampler2DArray u_bc1;
 layout(set = 0, binding = BC4_BINDING) uniform sampler2DArray u_bc4;
 layout(set = 0, binding = ATLAS_BINDING) uniform sampler2DArray u_atlas;
@@ -279,7 +296,7 @@ float depthToZ(float depth) {
     return (zraw * 2.0 - 1.0) * R_BOUND;
 }
 
-bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, out Hit hit) {
+bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, int viewHint, out Hit hit) {
     // Same per-metacube occupancy quick-out as pure DDA. Empty cubes have no
     // geometry and their atlas layer stays transparent, so skip view selection
     // and all atlas lookups for them.
@@ -291,13 +308,18 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
     vec3 local = p0 - center;
 
     // Pick the cube face/edge/vertex view looking most directly into the ray.
-    int best = 0;
-    float bestDot = -1e9;
-    for (int i = 0; i < activeViewCount(); i++) {
-        float d = dot(u.view_n[i].xyz, -dir);
-        if (d > bestDot) {
-            bestDot = d;
-            best = i;
+    // For view-aligned GI rays the caller supplies the exact view index.
+    int best = viewHint;
+    float bestDot = 1.0;
+    if (best < 0) {
+        best = 0;
+        bestDot = -1e9;
+        for (int i = 0; i < activeViewCount(); i++) {
+            float d = dot(u.view_n[i].xyz, -dir);
+            if (d > bestDot) {
+                bestDot = d;
+                best = i;
+            }
         }
     }
 
@@ -350,13 +372,18 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
         // the origin along the ray. Check the opposite view's depth at the
         // point to see whether the point can nevertheless reach outside the
         // cube in the ray direction.
-        int opposite = 0;
-        float oppositeDot = -1e9;
-        for (int i = 0; i < activeViewCount(); i++) {
-            float d = dot(u.view_n[i].xyz, dir);
-            if (d > oppositeDot) {
-                oppositeDot = d;
-                opposite = i;
+        int opposite;
+        if (viewHint >= 0) {
+            opposite = int(u.view_u[viewHint].w + 0.5);
+        } else {
+            opposite = 0;
+            float oppositeDot = -1e9;
+            for (int i = 0; i < activeViewCount(); i++) {
+                float d = dot(u.view_n[i].xyz, dir);
+                if (d > oppositeDot) {
+                    oppositeDot = d;
+                    opposite = i;
+                }
             }
         }
         vec3 oppositeN = u.view_n[opposite].xyz;
@@ -643,7 +670,7 @@ bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 //   2 = IX (impostor views for every cube, including the origin cube)
 //   3 = hardware ray query over the opaque triangle mesh (DDA-like exact path)
 // ---------------------------------------------------------------------------
-bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, out Hit hit) {
     hit.pos = origin;
     hit.normal = vec3(0.0, 1.0, 0.0);
     hit.albedo = vec3(0.0);
@@ -689,7 +716,7 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     float firstEnd = min(tExit, maxDist);
     if (firstEnd > 1e-5) {
         if (traceType == 2) {
-            if (traceImpostor(c, origin, dir, 1e-4, firstEnd, true, hit)) {
+            if (traceImpostor(c, origin, dir, 1e-4, firstEnd, true, viewHint, hit)) {
                 return true;
             }
         } else {
@@ -721,7 +748,7 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
         float tLeave = min(tExit, maxDist);
         float tStart = tEnter + 1e-4;
         if (tStart < tLeave) {
-            if (traceImpostor(c, origin, dir, tStart, tLeave, false, hit)) {
+            if (traceImpostor(c, origin, dir, tStart, tLeave, false, viewHint, hit)) {
                 return true;
             }
         }
@@ -730,6 +757,10 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
         }
     }
     return false;
+}
+
+bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+    return traceSceneHint(origin, dir, maxDist, -1, hit);
 }
 
 // ---------------------------------------------------------------------------

@@ -121,6 +121,11 @@ void main() {
         float lighting_mode = u.gi_params.y;
         bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
         bool dda_sun_shadows = lighting_mode > 1.5;
+        int traceType = int(u.gi_params.z + 0.5);
+        bool impostorTrace = traceType == 0 || traceType == 2;
+        int sunViewHint = (gi_enabled && u.shadow_params.x <= 0.5 && impostorTrace)
+            ? nearestView(sunDir)
+            : -1;
         if ((gi_enabled || dda_sun_shadows) && ndlShape > 0.0) {
             if (u.shadow_params.x > 0.5) {
                 visibility = sampleCsm(surface + sunDir * 0.6, shadingN, ndlShape);
@@ -129,7 +134,13 @@ void main() {
                 bool blocked;
                 vec3 shadowOrigin = surface + shadingN * 0.6 + sunDir * 0.6;
                 if (gi_enabled) {
-                    blocked = traceScene(shadowOrigin, sunDir, 300.0, shadowHit);
+                    blocked = traceSceneHint(
+                        shadowOrigin,
+                        sunDir,
+                        300.0,
+                        sunViewHint,
+                        shadowHit
+                    );
                 } else {
                     blocked = ddaWorld(shadowOrigin, sunDir, 300.0, shadowHit);
                 }
