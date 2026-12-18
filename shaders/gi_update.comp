@@ -91,7 +91,7 @@ void main() {
     int traceType = int(u.gi_params.z + 0.5);
     bool uniformReference = traceType == 1 || traceType == 3;
     int rayCount = uniformReference ? DDA_RAY_COUNT : activeViewCount();
-    int sunViewHint = uniformReference ? -1 : nearestView(sunDir);
+    int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
         float weight;
@@ -107,7 +107,7 @@ void main() {
         }
         Hit h;
         vec3 radiance;
-        if (!traceSceneHint(probePos, dir, GI_MAX_DIST, viewHint, h)) {
+        if (!traceSceneHint(probePos, dir, GI_MAX_DIST, viewHint, viewHint >= 0, h)) {
             radiance = skyRadiance(dir);
         } else {
             vec3 n = h.normal;
@@ -122,6 +122,7 @@ void main() {
                     sunDir,
                     SHADOW_MAX_DIST,
                     sunViewHint,
+                    false,
                     shadowHit
                 )) {
                     visibility = 0.0;

@@ -124,7 +124,7 @@ void main() {
         int traceType = int(u.gi_params.z + 0.5);
         bool impostorTrace = traceType == 0 || traceType == 2;
         int sunViewHint = (gi_enabled && u.shadow_params.x <= 0.5 && impostorTrace)
-            ? nearestView(sunDir)
+            ? viewLookup(sunDir)
             : -1;
         if ((gi_enabled || dda_sun_shadows) && ndlShape > 0.0) {
             if (u.shadow_params.x > 0.5) {
@@ -139,6 +139,7 @@ void main() {
                         sunDir,
                         300.0,
                         sunViewHint,
+                        false,
                         shadowHit
                     );
                 } else {

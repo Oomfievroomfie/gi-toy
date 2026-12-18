@@ -6,6 +6,8 @@
 #define BC1_BINDING 6
 #define BC4_BINDING 7
 #define VOXEL_BINDING 8
+#define NORMAL_ATLAS_BINDING 10
+#define USE_NORMAL_ATLAS 1
 #include "common.glsl"
 
 layout(set = 0, binding = 9) uniform sampler2DArrayShadow u_shadow;
@@ -92,7 +94,7 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     int traceType = int(u.gi_params.z + 0.5);
     bool impostorTrace = traceType == 0 || traceType == 2;
     int sunViewHint = (gi_enabled && !exactTrace && u.shadow_params.x <= 0.5 && impostorTrace)
-        ? nearestView(sunDir)
+        ? viewLookup(sunDir)
         : -1;
     float ndl = max(dot(rn, sunDir), 0.0);
     float visibility = 1.0;
@@ -111,6 +113,7 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
                     sunDir,
                     300.0,
                     sunViewHint,
+                    false,
                     shadowHit
                 );
             }
@@ -144,7 +147,7 @@ void main() {
     int traceType = int(u.gi_params.z + 0.5);
     bool impostorTrace = traceType == 0 || traceType == 2;
     int sunViewHint = (gi_enabled && u.shadow_params.x <= 0.5 && impostorTrace)
-        ? nearestView(sunDir)
+        ? viewLookup(sunDir)
         : -1;
 
     // Direct sunlight. GI mode traces shadows through the impostor scene;
@@ -168,6 +171,7 @@ void main() {
                     sunDir,
                     300.0,
                     sunViewHint,
+                    false,
                     shadowHit
                 );
             } else {
@@ -203,12 +207,12 @@ void main() {
         float viewSide = dot(n, viewDir) >= 0.0 ? 1.0 : -1.0;
         vec3 rayOrigin = v_pos + n * (viewSide * 0.05);
         bool reflectionDda = u.gi_params.w > 0.5;
-        int reflViewHint = (!reflectionDda && impostorTrace) ? nearestView(reflDir) : -1;
+        int reflViewHint = (!reflectionDda && impostorTrace) ? viewLookup(reflDir) : -1;
         Hit rh;
         vec3 reflection;
         bool hit = reflectionDda
             ? ddaWorld(rayOrigin, reflDir, 500.0, rh)
-            : traceSceneHint(rayOrigin, reflDir, 500.0, reflViewHint, rh);
+            : traceSceneHint(rayOrigin, reflDir, 500.0, reflViewHint, false, rh);
         if (hit) {
             reflection = shadeReflectedHit(rh, reflectionDda, reflDir);
         } else {

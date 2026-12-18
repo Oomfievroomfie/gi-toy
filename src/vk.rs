@@ -163,8 +163,40 @@ struct SceneUbo {
     shadow_vp: [[[f32; 4]; 4]; CASCADE_COUNT],
     shadow_splits: [f32; CASCADE_COUNT],
     shadow_params: [f32; 4],
+    /// 6 cube faces * 32 * 32 direction cells, four view-index bytes per u32.
+    view_lut: [u32; 1536],
 }
-const _: () = assert!(size_of::<SceneUbo>() == 2192);
+const _: () = assert!(size_of::<SceneUbo>() == 8336);
+
+fn build_view_lut(views: &[views::ViewBasis]) -> [u32; 1536] {
+    let mut lut = [0u32; 1536];
+    for face in 0..6usize {
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let u = (x as f32 + 0.5) / 16.0 - 1.0;
+                let v = (y as f32 + 0.5) / 16.0 - 1.0;
+                let dir = match face {
+                    0 => Vec3::new(1.0, v, u),
+                    1 => Vec3::new(-1.0, v, -u),
+                    2 => Vec3::new(u, 1.0, v),
+                    3 => Vec3::new(u, -1.0, v),
+                    4 => Vec3::new(u, v, 1.0),
+                    _ => Vec3::new(-u, v, -1.0),
+                }
+                .normalize();
+                let best = views
+                    .iter()
+                    .enumerate()
+                    .max_by(|&(_, a), &(_, b)| a.n.dot(-dir).total_cmp(&b.n.dot(-dir)))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let index = (face * 32 + y) * 32 + x;
+                lut[index >> 2] |= (best as u32) << ((index & 3) * 8);
+            }
+        }
+    }
+    lut
+}
 
 impl SceneUbo {
     #[allow(deprecated)]
@@ -221,6 +253,14 @@ impl SceneUbo {
         ];
         ubo.dims = [WX, WY, WZ, 0];
         ubo.cube_dims = [NCX, NCY, NCZ, CUBE];
+        let view_lut = if views.len() == VIEW_COUNT {
+            static LUT_34: std::sync::OnceLock<[u32; 1536]> = std::sync::OnceLock::new();
+            LUT_34.get_or_init(|| build_view_lut(views))
+        } else {
+            static LUT_26: std::sync::OnceLock<[u32; 1536]> = std::sync::OnceLock::new();
+            LUT_26.get_or_init(|| build_view_lut(views))
+        };
+        ubo.view_lut.copy_from_slice(view_lut);
         for (i, v) in views.iter().enumerate() {
             let v = *v;
             let mut opposite = i;

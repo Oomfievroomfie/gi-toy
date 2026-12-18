@@ -29,6 +29,9 @@
 #ifndef RAY_VERTEX_BINDING
 #define RAY_VERTEX_BINDING 14
 #endif
+#ifndef NORMAL_ATLAS_BINDING
+#define NORMAL_ATLAS_BINDING 15
+#endif
 #ifndef SH0_BINDING
 #define SH0_BINDING 2
 #define SH1_BINDING 3
@@ -66,6 +69,7 @@ vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA s
     mat4 shadow_vp[SHADOW_CASCADES];
     vec4 shadow_splits;  // far view depth of each cascade
     vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size, z = lit billboard debug, w = active view count
+    uvec4 view_lut[384]; // 6 faces * 32x32 cells, four view-index bytes per u32
 };
 
 layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
@@ -93,6 +97,29 @@ int nearestView(vec3 rayDir) {
     return best;
 }
 
+// The same nearest-view selection for per-fragment reflection and shadow
+// directions, using the CPU-built cube-face table in the UBO. One lookup
+// replaces the active view-set dot-product loop on every water pixel.
+int viewLookup(vec3 rayDir) {
+    vec3 a = abs(rayDir);
+    int face;
+    vec2 uv;
+    if (a.x >= a.y && a.x >= a.z) {
+        face = rayDir.x >= 0.0 ? 0 : 1;
+        uv = vec2(rayDir.x >= 0.0 ? rayDir.z : -rayDir.z, rayDir.y) / a.x;
+    } else if (a.y >= a.z) {
+        face = rayDir.y >= 0.0 ? 2 : 3;
+        uv = vec2(rayDir.x, rayDir.z) / a.y;
+    } else {
+        face = rayDir.z >= 0.0 ? 4 : 5;
+        uv = vec2(rayDir.z >= 0.0 ? rayDir.x : -rayDir.x, rayDir.y) / a.z;
+    }
+    ivec2 cell = clamp(ivec2((uv * 0.5 + 0.5) * 32.0), ivec2(0), ivec2(31));
+    int index = (face * 32 + cell.y) * 32 + cell.x;
+    uint word = u.view_lut[(index >> 2) >> 2][(index >> 2) & 3];
+    return int((word >> ((index & 3) * 8)) & 0xffu);
+}
+
 layout(set = 0, binding = BC1_BINDING) uniform sampler2DArray u_bc1;
 layout(set = 0, binding = BC4_BINDING) uniform sampler2DArray u_bc4;
 layout(set = 0, binding = ATLAS_BINDING) uniform sampler2DArray u_atlas;
@@ -106,6 +133,9 @@ layout(set = 0, binding = RAY_ACCEL_BINDING) uniform accelerationStructureEXT u_
 layout(std430, set = 0, binding = RAY_VERTEX_BINDING) readonly buffer RayVertexFloats {
     float ray_vertex_floats[];
 } u_ray_vertices;
+#endif
+#ifdef USE_NORMAL_ATLAS
+layout(set = 0, binding = NORMAL_ATLAS_BINDING) uniform sampler2DArray u_bcN;
 #endif
 
 // Accumulated incident-radiance SH coefficients of the GI probe volume.
@@ -274,21 +304,41 @@ vec2 impostorUV(int view, float un, float vn) {
     return (tile * float(VIEW_RES) + px) / vec2(ATLAS_W, ATLAS_H);
 }
 
+ivec2 impostorLocal(float un, float vn) {
+    vec2 px = vec2((un + 1.0) * 0.5 * float(VIEW_RES), (1.0 - vn) * 0.5 * float(VIEW_RES));
+    px = clamp(px, vec2(0.0), vec2(float(VIEW_RES) - 0.001));
+    return ivec2(px);
+}
+
+ivec2 impostorTileOrigin(int view) {
+    int col = view % VIEW_COLS;
+    int row = view / VIEW_COLS;
+    if (activeViewCount() == 26) {
+        col += VIEW_COLS;
+    }
+    return ivec2(col, row) * VIEW_RES;
+}
+
 float impostorDepth(int view, int layer, float un, float vn) {
-    vec2 uv = impostorUV(view, un, vn);
-    return textureLod(u_bc4, vec3(uv, float(layer)), 0.0).r;
+    ivec2 local = impostorLocal(un, vn);
+    return texelFetch(u_bc4, ivec3(impostorTileOrigin(view) + local, layer), 0).r;
 }
 
 vec3 impostorColor(int view, int layer, float un, float vn) {
-    vec2 uv = impostorUV(view, un, vn);
-    return textureLod(u_bc1, vec3(uv, float(layer)), 0.0).rgb;
+    ivec2 local = impostorLocal(un, vn);
+    return texelFetch(u_bc1, ivec3(impostorTileOrigin(view) + local, layer), 0).rgb;
+}
+
+vec4 impostorRGBA(int view, int layer, float un, float vn) {
+    ivec2 local = impostorLocal(un, vn);
+    return texelFetch(u_bc1, ivec3(impostorTileOrigin(view) + local, layer), 0);
 }
 
 // BC1 alpha is the coverage cutout: 0 means the texel is empty and its BC4
 // depth was filled from a neighbor only to keep the depth block well-behaved.
 float impostorAlpha(int view, int layer, float un, float vn) {
-    vec2 uv = impostorUV(view, un, vn);
-    return textureLod(u_bc1, vec3(uv, float(layer)), 0.0).a;
+    ivec2 local = impostorLocal(un, vn);
+    return texelFetch(u_bc1, ivec3(impostorTileOrigin(view) + local, layer), 0).a;
 }
 
 float depthToZ(float depth) {
@@ -296,7 +346,7 @@ float depthToZ(float depth) {
     return (zraw * 2.0 - 1.0) * R_BOUND;
 }
 
-bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, int viewHint, out Hit hit) {
+bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, int viewHint, bool alignedHint, out Hit hit) {
     // Same per-metacube occupancy quick-out as pure DDA. Empty cubes have no
     // geometry and their atlas layer stays transparent, so skip view selection
     // and all atlas lookups for them.
@@ -310,10 +360,10 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
     // Pick the cube face/edge/vertex view looking most directly into the ray.
     // For view-aligned GI rays the caller supplies the exact view index.
     int best = viewHint;
-    float bestDot = 1.0;
+    bool viewAligned = alignedHint;
     if (best < 0) {
         best = 0;
-        bestDot = -1e9;
+        float bestDot = -1e9;
         for (int i = 0; i < activeViewCount(); i++) {
             float d = dot(u.view_n[i].xyz, -dir);
             if (d > bestDot) {
@@ -321,6 +371,7 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
                 best = i;
             }
         }
+        viewAligned = bestDot > 0.9999;
     }
 
     vec3 n = u.view_n[best].xyz;
@@ -340,7 +391,6 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
     // View-aligned ("cuboid") rays are already exact orthographic rays for
     // this view, so they need no reprojection step and an empty texel is a
     // plain miss. Non-aligned rays are handled below.
-    bool viewAligned = bestDot > 0.9999;
     if (viewAligned && impostorAlpha(best, layer, un, vn) <= 0.5) {
         return false;
     }
@@ -430,32 +480,41 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
     if (t < tStart - earlyTol || t > tEnd + lateTol) {
         return false;
     }
-    if (impostorAlpha(best, layer, un, vn) <= 0.5) {
-        return false;
-    }
     t = clamp(t, tStart, tEnd);
     un = clamp(un, -1.0, 1.0);
     vn = clamp(vn, -1.0, 1.0);
-    vec3 color = impostorColor(best, layer, un, vn);
+    ivec2 localTexel = impostorLocal(un, vn);
+    ivec2 tileOrigin = impostorTileOrigin(best);
+    vec4 finalTexel = texelFetch(u_bc1, ivec3(tileOrigin + localTexel, layer), 0);
+    if (finalTexel.a <= 0.5) {
+        return false;
+    }
+    vec3 color = finalTexel.rgb;
 
+    vec3 nrm;
+#ifdef USE_NORMAL_ATLAS
+    vec3 encodedNormal = texelFetch(
+        u_bcN,
+        ivec3(tileOrigin + localTexel, layer),
+        0
+    ).rgb;
+    nrm = normalize(encodedNormal * 2.0 - 1.0);
+#else
     // Reconstruct a shading normal from the depth gradient of the view.
-    // Cut-out neighbors fall back to zHit; their filled depth is not real.
+    ivec2 maxLocal = ivec2(VIEW_RES - 1);
+    ivec3 leftCoord = ivec3(tileOrigin + clamp(localTexel + ivec2(-1, 0), ivec2(0), maxLocal), layer);
+    ivec3 rightCoord = ivec3(tileOrigin + clamp(localTexel + ivec2(1, 0), ivec2(0), maxLocal), layer);
+    ivec3 downCoord = ivec3(tileOrigin + clamp(localTexel + ivec2(0, 1), ivec2(0), maxLocal), layer);
+    ivec3 upCoord = ivec3(tileOrigin + clamp(localTexel + ivec2(0, -1), ivec2(0), maxLocal), layer);
+    float zL = depthToZ(texelFetch(u_bc4, leftCoord, 0).r);
+    float zR = depthToZ(texelFetch(u_bc4, rightCoord, 0).r);
+    float zD = depthToZ(texelFetch(u_bc4, downCoord, 0).r);
+    float zU = depthToZ(texelFetch(u_bc4, upCoord, 0).r);
     const float du = 2.0 / 32.0;
-    float zL = impostorAlpha(best, layer, un - du, vn) > 0.5
-        ? depthToZ(impostorDepth(best, layer, un - du, vn))
-        : zHit;
-    float zR = impostorAlpha(best, layer, un + du, vn) > 0.5
-        ? depthToZ(impostorDepth(best, layer, un + du, vn))
-        : zHit;
-    float zD = impostorAlpha(best, layer, un, vn - du) > 0.5
-        ? depthToZ(impostorDepth(best, layer, un, vn - du))
-        : zHit;
-    float zU = impostorAlpha(best, layer, un, vn + du) > 0.5
-        ? depthToZ(impostorDepth(best, layer, un, vn + du))
-        : zHit;
     float dzdu = (zR - zL) / (2.0 * R_BOUND * du);
     float dzdv = (zU - zD) / (2.0 * R_BOUND * du);
-    vec3 nrm = normalize(n - dzdu * U - dzdv * V);
+    nrm = normalize(n - dzdu * U - dzdv * V);
+#endif
 
     hit.pos = origin + dir * t;
     hit.normal = nrm;
@@ -670,7 +729,7 @@ bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 //   2 = IX (impostor views for every cube, including the origin cube)
 //   3 = hardware ray query over the opaque triangle mesh (DDA-like exact path)
 // ---------------------------------------------------------------------------
-bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, out Hit hit) {
+bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, bool alignedHint, out Hit hit) {
     hit.pos = origin;
     hit.normal = vec3(0.0, 1.0, 0.0);
     hit.albedo = vec3(0.0);
@@ -716,7 +775,7 @@ bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, out Hit 
     float firstEnd = min(tExit, maxDist);
     if (firstEnd > 1e-5) {
         if (traceType == 2) {
-            if (traceImpostor(c, origin, dir, 1e-4, firstEnd, true, viewHint, hit)) {
+            if (traceImpostor(c, origin, dir, 1e-4, firstEnd, true, viewHint, alignedHint, hit)) {
                 return true;
             }
         } else {
@@ -748,7 +807,7 @@ bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, out Hit 
         float tLeave = min(tExit, maxDist);
         float tStart = tEnter + 1e-4;
         if (tStart < tLeave) {
-            if (traceImpostor(c, origin, dir, tStart, tLeave, false, viewHint, hit)) {
+            if (traceImpostor(c, origin, dir, tStart, tLeave, false, viewHint, alignedHint, hit)) {
                 return true;
             }
         }
@@ -760,7 +819,7 @@ bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, out Hit 
 }
 
 bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
-    return traceSceneHint(origin, dir, maxDist, -1, hit);
+    return traceSceneHint(origin, dir, maxDist, -1, false, hit);
 }
 
 // ---------------------------------------------------------------------------
