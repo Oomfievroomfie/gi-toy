@@ -355,6 +355,17 @@ impl ApplicationHandler for App {
                                     if enabled { "on" } else { "off" }
                                 );
                             }
+                            KeyCode::KeyT => {
+                                let enabled = state.renderer.toggle_reflection_dda_debug();
+                                println!(
+                                    "water reflections: {}",
+                                    if enabled {
+                                        "DDA debug reference"
+                                    } else {
+                                        "GI probe field"
+                                    }
+                                );
+                            }
                             KeyCode::F12 => {
                                 let stamp = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)

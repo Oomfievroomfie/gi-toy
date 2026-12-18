@@ -32,6 +32,7 @@ HEADLESS OPTIONS:
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
   --dda-shadows             No GI: DDA-shadowed sun plus hemisphere ambient
   --csm                     Replace direct-sun shadow casting with cascaded shadow maps
+  --reflection-dda-debug    Water reflection debug reference: brute-force non-aligned voxel DDA
   -h, --help                Show this help
 
 WINDOW CONTROLS:
@@ -46,6 +47,7 @@ WINDOW CONTROLS:
   B                   Cycle GI trace type: DDA -> I (hybrid) -> IX (all impostor), clears GI history
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Toggle cascaded shadow maps for direct sun
+  T                   Toggle water reflections: GI probe field <-> brute-force DDA debug
   F12                 Save a screenshot to screenshots/gitoy_<time>.png
   Esc                 Release mouse capture (never closes the application)
 ";
@@ -68,6 +70,7 @@ struct HeadlessOptions {
     impostor_debug: bool,
     trace_mode: vk::TraceMode,
     csm: bool,
+    reflection_dda_debug: bool,
 }
 
 enum RunMode {
@@ -106,6 +109,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut impostor_debug = false;
     let mut trace_mode = vk::TraceMode::Hybrid;
     let mut csm = false;
+    let mut reflection_dda_debug = false;
     let mut saw_headless_only_option = false;
 
     let mut i = 0usize;
@@ -173,6 +177,10 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 csm = true;
                 saw_headless_only_option = true;
             }
+            "--reflection-dda-debug" => {
+                reflection_dda_debug = true;
+                saw_headless_only_option = true;
+            }
             "--ix" => {
                 trace_mode = vk::TraceMode::ImpostorAll;
                 saw_headless_only_option = true;
@@ -200,6 +208,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             impostor_debug,
             trace_mode,
             csm,
+            reflection_dda_debug,
         }))
     } else {
         if saw_headless_only_option {
@@ -235,6 +244,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     renderer.set_impostor_debug(opts.impostor_debug);
     renderer.set_trace_mode(opts.trace_mode);
     renderer.set_csm_enabled(opts.csm);
+    renderer.set_reflection_dda_debug(opts.reflection_dda_debug);
 
     let (eye, yaw, pitch) = match opts.camera {
         Some(c) => (c.eye, c.yaw, c.pitch),
@@ -251,6 +261,9 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     }
     if opts.csm {
         modes.push("cascaded shadow maps");
+    }
+    if opts.reflection_dda_debug {
+        modes.push("water reflection DDA debug reference");
     }
     if opts.trace_mode != vk::TraceMode::Hybrid {
         modes.push(match opts.trace_mode {

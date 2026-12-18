@@ -101,18 +101,50 @@ void main() {
 
     vec3 col;
     if (isWater) {
-        // The water normal comes from the surface; the reflection direction is
-        // arbitrary relative to all cube-view axes, so it is reconstructed
-        // directly from the same L1 GI radiance probes rather than SSR, a
-        // mirror camera, or a separate ray trace.
+        // The water normal comes from the surface and the reflection direction
+        // is arbitrary relative to all cube-view axes.
         vec3 reflDir = reflect(-viewDir, n);
-        vec3 reflection = gi_enabled
-            ? sampleGiRadiance(v_pos + n * 0.75, reflDir)
-            : skyRadiance(reflDir);
-        float ndv = clamp(dot(n, viewDir), 0.0, 1.0);
-        float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-        vec3 body = vec3(0.018, 0.060, 0.075) * (direct + indirect);
-        col = mix(body, reflection, fresnel);
+        if (u.gi_params.w > 0.5) {
+            // Debug reference: exact, non-aligned voxel DDA for the mirror ray.
+            // The hit is shaded like an ordinary opaque surface with exact DDA
+            // sun visibility plus the current GI field.
+            Hit rh;
+            vec3 reflection;
+            if (ddaWorld(v_pos + n * 0.05, reflDir, 500.0, rh)) {
+                vec3 rn = normalize(rh.normal);
+                float rndl = max(dot(rn, sunDir), 0.0);
+                float rvis = 1.0;
+                if (rndl > 0.0) {
+                    Hit rshadow;
+                    if (ddaWorld(rh.pos + rn * 0.6, sunDir, 300.0, rshadow)) {
+                        rvis = 0.0;
+                    }
+                }
+                vec3 rdirect = u.sun_color.rgb * (rndl * rvis);
+                vec3 rindirect = vec3(0.0);
+                if (gi_enabled) {
+                    rindirect = sampleGiBounce(rh.pos + rn * 0.8, rn);
+                } else {
+                    vec3 sky_ambient = vec3(0.36, 0.44, 0.56);
+                    vec3 ground_ambient = vec3(0.18, 0.16, 0.14);
+                    rindirect = mix(ground_ambient, sky_ambient, 0.5 + 0.5 * rn.y);
+                }
+                reflection = rh.albedo * (rdirect + rindirect);
+            } else {
+                reflection = skyRadiance(reflDir);
+            }
+            col = reflection;
+        } else {
+            // Cheap GI approximation: reconstruct arbitrary-direction radiance
+            // from the L1 SH probe field. No SSR, second camera, or extra RT.
+            vec3 reflection = gi_enabled
+                ? sampleGiRadiance(v_pos + n * 0.75, reflDir)
+                : skyRadiance(reflDir);
+            float ndv = clamp(dot(n, viewDir), 0.0, 1.0);
+            float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+            vec3 body = vec3(0.018, 0.060, 0.075) * (direct + indirect);
+            col = mix(body, reflection, fresnel);
+        }
     } else {
         col = albedo * (direct + indirect);
     }

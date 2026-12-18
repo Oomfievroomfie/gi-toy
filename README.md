@@ -4,9 +4,11 @@ A small Minecraft-style voxel world in Rust using **Vulkan 1.3**, **winit**, and
 
 The world is 128 × 48 × 128 voxels generated with 3D Perlin noise (terrain heights, mountains, caves, trees). It is divided into 1536 **GI metacubes** of 8 × 8 × 8 voxels. Each metacube has 26 impostor views (the 26 cube-face, edge and vertex directions) rasterized at 32 × 32, stored as BC1 color + BC4 depth texture arrays, and ray traced in compute shaders for GI. No hardware ray tracing is used.
 
-Lowland columns below sea level are covered by a flat, opaque water surface at `SEA_LEVEL + 1`. Water is not part of the voxel grid or GI tracing. Its Fresnel reflection direction is evaluated directly against the same arbitrary-direction L1 GI radiance probe field (`sampleGiRadiance`), not with SSR, a second mirrored camera, or an extra ray trace.
+Lowland columns below sea level are covered by a flat, opaque water surface at `SEA_LEVEL + 1`. Water is not part of the voxel grid or GI tracing. Its Fresnel reflection direction is evaluated directly against the same arbitrary-direction L1 GI radiance probe field (`sampleGiRadiance`), not with SSR, a second mirrored camera, or an extra ray trace. Press `T` (or `--reflection-dda-debug`) to replace that with a brute-force non-aligned voxel-DDA reflection debug reference.
 
 ![Water reflecting the tree-lined shore via the GI probe field](docs/water.png)
+
+![Brute-force DDA reflection debug reference for the same water view](docs/water_reflection_dda.png)
 
 ![World rendered with the normal mesh and accumulated GI](docs/world.png)
 
@@ -40,6 +42,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `B` | Cycle GI/sun-shadow trace type: **DDA → I (hybrid, default) → IX (all impostors)** → DDA. Clears GI history |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
 | `M` | Toggle cascaded shadow maps for final direct-sun visibility |
+| `T` | Toggle water reflection: GI probe-field approximation ↔ brute-force non-aligned DDA debug reference |
 | `F12` | Save a screenshot to `screenshots/gitoy_<time>.png` |
 | `Esc` | Release mouse capture only; it never closes the window |
 
@@ -74,6 +77,7 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--ix` | GI trace type IX: use impostor views for every cube, including intra-cell raytracing |
 | `--dda-shadows` | No GI: direct sun is shadowed by exact voxel DDA, with the same hemisphere ambient gradient |
 | `--csm` | Replace direct-sun shadow visibility with 4-cascade shadow maps |
+| `--reflection-dda-debug` | Water reflection debug reference: trace the arbitrary reflection direction with exact voxel DDA |
 | `-h`, `--help` | Show usage |
 
 Headless mode needs no display and makes image dumping reliable for automation. After 16 frames every GI z-slice has been visited once; give it a few hundred frames for the temporal average to settle.

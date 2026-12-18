@@ -3392,6 +3392,7 @@ pub struct Renderer {
     trace_mode: TraceMode,
     vsync: bool,
     csm_enabled: bool,
+    reflection_dda_debug: bool,
     cascade_vps: [Mat4; CASCADE_COUNT],
 }
 
@@ -3440,6 +3441,7 @@ impl Renderer {
                 trace_mode: TraceMode::Hybrid,
                 vsync: true,
                 csm_enabled: false,
+                reflection_dda_debug: false,
                 cascade_vps: [Mat4::IDENTITY; CASCADE_COUNT],
                 gi_front: 0,
                 gi_slice: 0,
@@ -3558,6 +3560,7 @@ impl Renderer {
                 trace_mode: TraceMode::Hybrid,
                 vsync: true,
                 csm_enabled: false,
+                reflection_dda_debug: false,
                 cascade_vps: [Mat4::IDENTITY; CASCADE_COUNT],
                 gi_front: 0,
                 gi_slice: 0,
@@ -3693,6 +3696,17 @@ impl Renderer {
 
     pub fn set_csm_enabled(&mut self, enabled: bool) {
         self.csm_enabled = enabled;
+    }
+
+    /// Debug reference: trace water reflection rays with exact non-aligned
+    /// voxel DDA instead of sampling the L1 GI radiance field.
+    pub fn set_reflection_dda_debug(&mut self, enabled: bool) {
+        self.reflection_dda_debug = enabled;
+    }
+
+    pub fn toggle_reflection_dda_debug(&mut self) -> bool {
+        self.reflection_dda_debug = !self.reflection_dda_debug;
+        self.reflection_dda_debug
     }
 
     pub fn impostor_stats(&self) -> (usize, usize) {
@@ -4250,7 +4264,7 @@ impl Renderer {
         // Update this frame slot's UBO now that its previous GPU work has finished.
         let aspect = swapchain_extent.width as f32 / swapchain_extent.height.max(1) as f32;
         let cascades = compute_csm_cascades(eye);
-        let ubo = SceneUbo::new(
+        let mut ubo = SceneUbo::new(
             eye,
             yaw,
             pitch,
@@ -4262,6 +4276,7 @@ impl Renderer {
             &cascades,
             self.csm_enabled,
         );
+        ubo.gi_params[3] = if self.reflection_dda_debug { 1.0 } else { 0.0 };
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.cascade_vps = cascades.vps;
         if self.impostor_debug {
@@ -4532,7 +4547,7 @@ impl Renderer {
 
         let aspect = width as f32 / height.max(1) as f32;
         let cascades = compute_csm_cascades(eye);
-        let ubo = SceneUbo::new(
+        let mut ubo = SceneUbo::new(
             eye,
             yaw,
             pitch,
@@ -4544,6 +4559,7 @@ impl Renderer {
             &cascades,
             self.csm_enabled,
         );
+        ubo.gi_params[3] = if self.reflection_dda_debug { 1.0 } else { 0.0 };
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.cascade_vps = cascades.vps;
         if self.impostor_debug {
