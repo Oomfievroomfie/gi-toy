@@ -3114,6 +3114,10 @@ struct GraphicsResources {
     pipeline_layout: vk::PipelineLayout,
     sky_pipeline: vk::Pipeline,
     world_pipeline: vk::Pipeline,
+    world_opaque_ix: vk::Pipeline,
+    world_water_ix: vk::Pipeline,
+    world_opaque_ix_fast: vk::Pipeline,
+    world_water_ix_fast: vk::Pipeline,
     world_pipeline_ray: Option<vk::Pipeline>,
     /// Rasterized impostor billboards (debug view).
     billboard_pipeline: vk::Pipeline,
@@ -3271,6 +3275,62 @@ unsafe fn create_graphics_resources(
     } else {
         None
     };
+    let world_opaque_ix = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque_ix.spv")),
+            vertex_bindings: &world_bindings,
+            vertex_attributes: &world_attributes,
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: true,
+            layout: pipeline_layout,
+        },
+    )?;
+    let world_water_ix = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ix.spv")),
+            vertex_bindings: &world_bindings,
+            vertex_attributes: &world_attributes,
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: true,
+            layout: pipeline_layout,
+        },
+    )?;
+    let world_opaque_ix_fast = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque_ix_fast.spv")),
+            vertex_bindings: &world_bindings,
+            vertex_attributes: &world_attributes,
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: true,
+            layout: pipeline_layout,
+        },
+    )?;
+    let world_water_ix_fast = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ix_fast.spv")),
+            vertex_bindings: &world_bindings,
+            vertex_attributes: &world_attributes,
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: true,
+            layout: pipeline_layout,
+        },
+    )?;
 
     let billboard_bindings = [vk::VertexInputBindingDescription {
         binding: 0,
@@ -3469,6 +3529,10 @@ unsafe fn create_graphics_resources(
         pipeline_layout,
         sky_pipeline,
         world_pipeline,
+        world_opaque_ix,
+        world_water_ix,
+        world_opaque_ix_fast,
+        world_water_ix_fast,
         world_pipeline_ray,
         billboard_pipeline,
         billboard_pipeline_ray,
@@ -5116,9 +5180,33 @@ impl Renderer {
                 dev.cmd_draw(cb, count, 1, 0, 0);
             }
         } else {
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, world_pipeline);
             dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
-            dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
+            if self.trace_mode == TraceMode::ImpostorAll {
+                let fast = self.gi_enabled && self.csm_enabled && !self.reflection_dda_debug;
+                let opaque_pipeline = if fast {
+                    self.gfx.world_opaque_ix_fast
+                } else {
+                    self.gfx.world_opaque_ix
+                };
+                let water_pipeline = if fast {
+                    self.gfx.world_water_ix_fast
+                } else {
+                    self.gfx.world_water_ix
+                };
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline);
+                dev.cmd_draw(cb, self.scene.shadow_vertex_count, 1, 0, 0);
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, water_pipeline);
+                dev.cmd_draw(
+                    cb,
+                    self.scene.world_vertex_count - self.scene.shadow_vertex_count,
+                    1,
+                    self.scene.shadow_vertex_count,
+                    0,
+                );
+            } else {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, world_pipeline);
+                dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
+            }
         }
 
         dev.cmd_end_rendering(cb);
@@ -5828,6 +5916,10 @@ impl Drop for Renderer {
 
             dev.destroy_pipeline(self.gfx.sky_pipeline, None);
             dev.destroy_pipeline(self.gfx.world_pipeline, None);
+            dev.destroy_pipeline(self.gfx.world_opaque_ix, None);
+            dev.destroy_pipeline(self.gfx.world_water_ix, None);
+            dev.destroy_pipeline(self.gfx.world_opaque_ix_fast, None);
+            dev.destroy_pipeline(self.gfx.world_water_ix_fast, None);
             dev.destroy_pipeline(self.gfx.billboard_pipeline, None);
             if let Some(pipeline) = self.gfx.world_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);

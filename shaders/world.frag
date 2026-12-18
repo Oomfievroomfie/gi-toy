@@ -10,6 +10,17 @@
 #define USE_NORMAL_ATLAS 1
 #include "common.glsl"
 
+#ifdef FIXED_CSM
+#define USE_CSM (FIXED_CSM > 0)
+#else
+#define USE_CSM (u.shadow_params.x > 0.5)
+#endif
+#ifdef FIXED_LIGHTING_MODE
+#define LIGHTING_MODE float(FIXED_LIGHTING_MODE)
+#else
+#define LIGHTING_MODE u.gi_params.y
+#endif
+
 layout(set = 0, binding = 9) uniform sampler2DArrayShadow u_shadow;
 
 layout(location = 0) in vec3 v_pos;
@@ -88,19 +99,19 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     // debug reference keep the normal-based reference bias.
     vec3 biasDir = exactTrace ? rn : -normalize(rayDir);
     vec3 sunDir = normalize(u.sun_dir.xyz);
-    float lighting_mode = u.gi_params.y;
+    float lighting_mode = LIGHTING_MODE;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
     bool dda_sun_shadows = lighting_mode > 1.5;
     int traceType = int(u.gi_params.z + 0.5);
     bool impostorTrace = traceType == 0 || traceType == 2;
-    int sunViewHint = (gi_enabled && !exactTrace && u.shadow_params.x <= 0.5 && impostorTrace)
+    int sunViewHint = (gi_enabled && !exactTrace && !USE_CSM && impostorTrace)
         ? viewLookup(sunDir)
         : -1;
     float ndl = max(dot(rn, sunDir), 0.0);
     float visibility = 1.0;
     float sunBias = exactTrace ? 0.0 : 1.2;
     if ((forceDda || gi_enabled || dda_sun_shadows) && ndl > 0.0) {
-        if (!forceDda && u.shadow_params.x > 0.5) {
+        if (!forceDda && USE_CSM) {
             visibility = sampleCsm(rh.pos + sunDir * sunBias, rn, ndl);
         } else {
             Hit shadowHit;
@@ -134,19 +145,30 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
 
 void main() {
     bool isWater = v_layer > 9.5; // blocks::WATER_LAYER
+#ifdef WATER_ONLY
+    if (!isWater) discard;
+    const bool shadeWater = true;
+#elif defined(OPAQUE_ONLY)
+    if (isWater) discard;
+    const bool shadeWater = false;
+#else
+    bool shadeWater = isWater;
+#endif
     vec3 albedo = vec3(1.0);
+#ifndef WATER_ONLY
     if (!isWater) {
         albedo = texture(u_atlas, vec3(v_uv, v_layer)).rgb;
     }
+#endif
     vec3 n = normalize(v_normal);
     vec3 viewDir = normalize(u.camera_pos.xyz - v_pos);
     vec3 sunDir = normalize(u.sun_dir.xyz);
-    float lighting_mode = u.gi_params.y;
+    float lighting_mode = LIGHTING_MODE;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
     bool dda_sun_shadows = lighting_mode > 1.5;
     int traceType = int(u.gi_params.z + 0.5);
     bool impostorTrace = traceType == 0 || traceType == 2;
-    int sunViewHint = (gi_enabled && u.shadow_params.x <= 0.5 && impostorTrace)
+    int sunViewHint = (gi_enabled && !USE_CSM && impostorTrace)
         ? viewLookup(sunDir)
         : -1;
 
@@ -158,7 +180,7 @@ void main() {
     float ndl = max(dot(n, sunDir), 0.0);
     float visibility = 1.0;
     if ((gi_enabled || dda_sun_shadows) && ndl > 0.0) {
-        if (u.shadow_params.x > 0.5) {
+        if (USE_CSM) {
             visibility = sampleCsm(v_pos, n, ndl);
         } else {
             Hit shadowHit;
@@ -194,7 +216,7 @@ void main() {
 
     vec3 col;
     float outAlpha = 1.0;
-    if (isWater) {
+    if (shadeWater) {
         // The water normal comes from the surface and the reflection direction
         // is arbitrary relative to all cube-view axes. Production reflections
         // use the current GI trace mode's scene raytracer (I/IX/DDA); the
@@ -206,7 +228,11 @@ void main() {
         float ndv = abs(dot(n, viewDir));
         float viewSide = dot(n, viewDir) >= 0.0 ? 1.0 : -1.0;
         vec3 rayOrigin = v_pos + n * (viewSide * 0.05);
+#ifdef FIXED_REFLECTION_DDA
+        const bool reflectionDda = FIXED_REFLECTION_DDA > 0;
+#else
         bool reflectionDda = u.gi_params.w > 0.5;
+#endif
         int reflViewHint = (!reflectionDda && impostorTrace) ? viewLookup(reflDir) : -1;
         Hit rh;
         vec3 reflection;

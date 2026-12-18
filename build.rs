@@ -87,6 +87,65 @@ fn main() {
         }
     }
 
+    // IX world variants split opaque and water fragments. Besides removing
+    // the unused half of the shader, fixing the trace type folds the
+    // reflection path's trace-mode branches.
+    for (dst, extra) in [
+        ("world_frag_opaque_ix.spv", "OPAQUE_ONLY"),
+        ("world_frag_water_ix.spv", "WATER_ONLY"),
+    ] {
+        let input = shader_dir.join("world.frag");
+        let output = out_dir.join(dst);
+        let status = Command::new(&glslc)
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg(format!("-D{extra}"))
+            .arg("-DFIXED_TRACE_TYPE=2")
+            .arg("-I")
+            .arg(&shader_dir)
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+        if !status.success() {
+            panic!("glslc failed to compile IX world variant {dst}");
+        }
+    }
+
+    // Common GI-on + CSM-on IX frame: constant-fold lighting and shadow-mode
+    // branches too. The generic IX variants remain the fallback when either
+    // runtime toggle (or the reflection-DDA debug toggle) is changed.
+    for (dst, extra, reflection_dda) in [
+        ("world_frag_opaque_ix_fast.spv", "OPAQUE_ONLY", false),
+        ("world_frag_water_ix_fast.spv", "WATER_ONLY", true),
+    ] {
+        let input = shader_dir.join("world.frag");
+        let output = out_dir.join(dst);
+        let mut command = Command::new(&glslc);
+        command
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg(format!("-D{extra}"))
+            .arg("-DFIXED_TRACE_TYPE=2")
+            .arg("-DFIXED_LIGHTING_MODE=1")
+            .arg("-DFIXED_CSM=1");
+        if reflection_dda {
+            command.arg("-DFIXED_REFLECTION_DDA=0");
+        }
+        let status = command
+            .arg("-I")
+            .arg(&shader_dir)
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+        if !status.success() {
+            panic!("glslc failed to compile fast IX world variant {dst}");
+        }
+    }
+
     // Optional hardware-ray-query variants. A device without VK_KHR_ray_query
     // never creates or binds these pipelines.
     for (src, dst) in [
