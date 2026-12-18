@@ -21,6 +21,7 @@ use gitoy::blocks::WATER_LAYER;
 use gitoy::mesh::{
     build_impostor_mesh, build_world_mesh, ImpostorRange, ImpostorVertex, WorldVertex,
 };
+use gitoy::trimesh_scene;
 use gitoy::views::{
     self, ATLAS_H, ATLAS_W, BOUND_RADIUS, CLASSIC_VIEW_COUNT, VIEW_COLS, VIEW_COUNT, VIEW_RES,
 };
@@ -3146,6 +3147,30 @@ fn generate_world_data() -> WorldData {
     }
 }
 
+fn generate_trimesh_data() -> WorldData {
+    let t0 = std::time::Instant::now();
+    let scene = trimesh_scene::generate(SEED);
+    let nonempty = scene.ranges.iter().filter(|r| r.count > 0).count();
+    println!(
+        "trimesh scene: {} triangles ({} houses, {} trees, {} rocks, {} abstract tori), {} impostor vertices, {} non-empty metacubes, generated in {:.2?}",
+        scene.triangles,
+        scene.houses,
+        scene.trees,
+        scene.rocks,
+        scene.tori,
+        scene.impostor_mesh.len(),
+        nonempty,
+        t0.elapsed()
+    );
+    WorldData {
+        world: scene.world,
+        atlas: gitoy::blocks::generate_atlas(),
+        world_mesh: scene.world_mesh,
+        impostor_mesh: scene.impostor_mesh,
+        ranges: scene.ranges,
+    }
+}
+
 // ---- Cascaded shadow map resources -----------------------------------------
 
 struct ShadowFrameResources {
@@ -3857,8 +3882,12 @@ impl Renderer {
     /// Headless constructor: no window and no surface. Frames are rendered into
     /// an offscreen R8G8B8A8_UNORM image and can be dumped with
     /// [`Renderer::request_screenshot`].
-    pub fn new_headless(width: u32, height: u32) -> Result<Self, String> {
-        let data = generate_world_data();
+    pub fn new_headless(width: u32, height: u32, trimesh: bool) -> Result<Self, String> {
+        let data = if trimesh {
+            generate_trimesh_data()
+        } else {
+            generate_world_data()
+        };
         let width = width.max(1);
         let height = height.max(1);
         let format = vk::Format::R8G8B8A8_UNORM;

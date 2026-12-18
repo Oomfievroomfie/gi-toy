@@ -36,6 +36,7 @@ HEADLESS OPTIONS:
   --csm                     Replace direct-sun shadow casting with cascaded shadow maps
   --reflection-dda-debug    Water reflection debug reference: brute-force non-aligned voxel DDA
   --views26                  Use the classic 26-view impostor atlas instead of the 34-view tilted set
+  --trimesh                  Use the procedural large triangle-mesh scene (headless, IX trace)
   -h, --help                Show this help
 
 WINDOW CONTROLS:
@@ -76,6 +77,7 @@ struct HeadlessOptions {
     csm: bool,
     reflection_dda_debug: bool,
     views26: bool,
+    trimesh: bool,
 }
 
 enum RunMode {
@@ -116,6 +118,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut csm = false;
     let mut reflection_dda_debug = false;
     let mut views26 = false;
+    let mut trimesh = false;
     let mut saw_headless_only_option = false;
 
     let mut i = 0usize;
@@ -195,6 +198,10 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 views26 = true;
                 saw_headless_only_option = true;
             }
+            "--trimesh" => {
+                trimesh = true;
+                saw_headless_only_option = true;
+            }
             "--ix" => {
                 trace_mode = vk::TraceMode::ImpostorAll;
                 saw_headless_only_option = true;
@@ -224,6 +231,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             csm,
             reflection_dda_debug,
             views26,
+            trimesh,
         }))
     } else {
         if saw_headless_only_option {
@@ -247,7 +255,7 @@ fn run_window() {
 }
 
 fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
-    let mut renderer = vk::Renderer::new_headless(opts.width, opts.height)?;
+    let mut renderer = vk::Renderer::new_headless(opts.width, opts.height, opts.trimesh)?;
     let mode = if opts.dda_shadows {
         vk::LightingMode::NoGiDdaShadows
     } else if opts.gi {
@@ -258,7 +266,11 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     renderer.set_lighting_mode(mode);
     renderer.set_billboard_mode(opts.billboard_mode);
     renderer.set_trace_mode(opts.trace_mode);
-    renderer.set_csm_enabled(opts.csm);
+    if opts.trimesh {
+        renderer.set_trace_mode(vk::TraceMode::ImpostorAll);
+    }
+    let csm_enabled = opts.csm || opts.trimesh;
+    renderer.set_csm_enabled(csm_enabled);
     renderer.set_reflection_dda_debug(opts.reflection_dda_debug);
     renderer.set_impostor_view_count(if opts.views26 {
         CLASSIC_VIEW_COUNT
@@ -283,7 +295,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
             modes.push("impostor billboard debug view + normals + shadows")
         }
     }
-    if opts.csm {
+    if csm_enabled {
         modes.push("cascaded shadow maps");
     }
     if opts.reflection_dda_debug {
@@ -294,6 +306,9 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     } else {
         "tilted 34 impostor views"
     });
+    if opts.trimesh {
+        modes.push("procedural trimesh scene (IX all-impostor tracing)");
+    }
     if opts.trace_mode != vk::TraceMode::Hybrid {
         modes.push(match opts.trace_mode {
             vk::TraceMode::Dda => "trace DDA",

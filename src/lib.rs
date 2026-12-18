@@ -5,5 +5,6 @@
 pub mod blocks;
 pub mod mesh;
 pub mod noise;
+pub mod trimesh_scene;
 pub mod views;
 pub mod world;

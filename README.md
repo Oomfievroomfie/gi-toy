@@ -78,6 +78,7 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--impostor-debug` | Draw the billboard debug view |
 | `--impostor-lit-debug` | Billboard debug view using rendered impostor normals and current sun shadows |
 | `--views26` | Use the classic 26-view impostor set (default is the tilted 34-view set) |
+| `--trimesh` | Headless harder test: use a generated 842,020-triangle game-world scene instead of the voxel world (forces IX and CSM) |
 | `--dda-debug` | GI trace type DDA: exact voxel traversal for GI and sun-shadow rays (debug/reference) |
 | `--ix` | GI trace type IX: use impostor views for every cube, including intra-cell raytracing |
 | `--dda-shadows` | No GI: direct sun is shadowed by exact voxel DDA, with the same hemisphere ambient gradient |
@@ -86,6 +87,14 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `-h`, `--help` | Show usage |
 
 Headless mode needs no display and makes image dumping reliable for automation. After 16 frames every GI z-slice has been visited once; give it a few hundred frames for the temporal average to settle.
+
+### Trimesh test scene
+
+`--headless --trimesh` swaps the voxel world for a generated triangle-mesh game-world scene: a 640 x 640-cell heightfield, 8 timber-and-stone houses, 388 low-poly trees, 121 boulders, 4 watchtowers, a winding dirt road, a fenced paddock, and 16 abstract floating rings. That is 842,020 source triangles total. The visible world mesh is rendered directly from those triangles; no voxel faces are used. Triangles are clipped against every 8^3 metacube they overlap to build the per-cube impostor vertex ranges (2.64M clipped impostor vertices across 537 non-empty metacubes). The only voxel-grid role left is a coarse probe-occupancy mask and the per-cube non-empty quick-out flag.
+
+The trimesh test forces IX (all-impostor tracing) because the hybrid I mode's origin-cube DDA needs the voxel world, and it enables CSM for final direct-sun visibility because the fine geometric detail makes raw impostor shadow rays self-intersect. GI bounce light still comes from tracing the runtime-rasterized trimesh impostors.
+
+![Procedural trimesh game-world scene with GI from runtime-rasterized impostors](docs/trimesh.png)
 
 ## Impostor billboard debug view
 
