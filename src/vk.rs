@@ -1,11 +1,12 @@
 //! Raw Vulkan 1.3 renderer.
 //!
 //! Pipeline overview:
-//! 1. At start-up the 34 impostor views of every 8^3 GI metacube
-//!    are rasterized with a normal graphics pipeline into a 544x64 RGBA8 target
-//!    plus an R32F depth target. A compute shader immediately encodes both as
-//!    BC1 and BC4 blocks into staging storage buffers.
-//! 2. Those buffers are copied into two texture arrays (BC1 color, BC4 depth).
+//! 1. At start-up the 34-view and classic 26-view impostor sets of every 8^3
+//!    GI metacube are rasterized into a 1088x64 RGBA8 target, an R32F depth
+//!    target and an RGBA8 normal target. A compute shader immediately encodes
+//!    them as BC1 color, BC4 depth and BC1 normal blocks in staging buffers.
+//! 2. Those buffers are copied into three texture arrays (BC1 color, BC4 depth,
+//!    BC1 normals).
 //! 3. GI compute shaders trace rays through those impostors (DDA inside the
 //!    origin cube) and accumulate L1 spherical-harmonic incident radiance in
 //!    a 128x48x128 probe field using ping-pong history blending.
@@ -20,7 +21,9 @@ use gitoy::blocks::WATER_LAYER;
 use gitoy::mesh::{
     build_impostor_mesh, build_world_mesh, ImpostorRange, ImpostorVertex, WorldVertex,
 };
-use gitoy::views::{self, ATLAS_H, ATLAS_W, BOUND_RADIUS, VIEW_COLS, VIEW_COUNT, VIEW_RES};
+use gitoy::views::{
+    self, ATLAS_H, ATLAS_W, BOUND_RADIUS, CLASSIC_VIEW_COUNT, VIEW_COLS, VIEW_COUNT, VIEW_RES,
+};
 use gitoy::world::{self, World, CUBE, CUBE_COUNT, NCX, NCY, NCZ, WX, WY, WZ};
 use glam::{Mat4, Vec3};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -166,7 +169,7 @@ impl SceneUbo {
         yaw: f32,
         pitch: f32,
         aspect: f32,
-        views: &[views::ViewBasis; VIEW_COUNT],
+        views: &[views::ViewBasis],
         gi_enabled: bool,
         trace_mode: TraceMode,
         non_gi_dda_shadows: bool,
@@ -214,8 +217,8 @@ impl SceneUbo {
         ];
         ubo.dims = [WX, WY, WZ, 0];
         ubo.cube_dims = [NCX, NCY, NCZ, CUBE];
-        for i in 0..VIEW_COUNT {
-            let v = views[i];
+        for (i, v) in views.iter().enumerate() {
+            let v = *v;
             ubo.view_n[i] = [v.n.x, v.n.y, v.n.z, v.weight];
             ubo.view_u[i] = [v.u.x, v.u.y, v.u.z, 0.0];
             ubo.view_v[i] = [v.v.x, v.v.y, v.v.z, 0.0];
@@ -1614,7 +1617,8 @@ unsafe fn create_impostor_resources(
         ));
     }
 
-    let views = views::view_bases();
+    let views34 = views::view_bases();
+    let views26 = views::view_bases_26();
     let layer_count = CUBE_COUNT as u32;
     let atlas_extent = vk::Extent3D {
         width: ATLAS_W,
@@ -2059,7 +2063,7 @@ unsafe fn create_impostor_resources(
                 continue;
             }
             nonempty_cubes += 1;
-            total_view_draws += VIEW_COUNT;
+            total_view_draws += VIEW_COUNT + CLASSIC_VIEW_COUNT;
 
             let color_attachments = [
                 vk::RenderingAttachmentInfo::default()
@@ -2105,42 +2109,47 @@ unsafe fn create_impostor_resources(
             );
             device.cmd_bind_vertex_buffers(cb, 0, &vertex_buffers, &vertex_offsets);
 
-            for (view_idx, basis) in views.iter().enumerate() {
-                let col = (view_idx % VIEW_COLS) as u32;
-                let row = (view_idx / VIEW_COLS) as u32;
-                let viewport = vk::Viewport {
-                    x: (col * VIEW_RES) as f32,
-                    y: (row * VIEW_RES) as f32,
-                    width: VIEW_RES as f32,
-                    height: VIEW_RES as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                };
-                let scissor = vk::Rect2D {
-                    offset: vk::Offset2D {
-                        x: (col * VIEW_RES) as i32,
-                        y: (row * VIEW_RES) as i32,
-                    },
-                    extent: vk::Extent2D {
-                        width: VIEW_RES,
-                        height: VIEW_RES,
-                    },
-                };
-                device.cmd_set_viewport(cb, 0, &[viewport]);
-                device.cmd_set_scissor(cb, 0, &[scissor]);
-                let push = ViewPush {
-                    u: [basis.u.x, basis.u.y, basis.u.z, 0.0],
-                    v: [basis.v.x, basis.v.y, basis.v.z, 0.0],
-                    n: [basis.n.x, basis.n.y, basis.n.z, 0.0],
-                };
-                device.cmd_push_constants(
-                    cb,
-                    impostor_pipeline_layout,
-                    vk::ShaderStageFlags::VERTEX,
-                    0,
-                    bytemuck::bytes_of(&push),
-                );
-                device.cmd_draw(cb, range.count, 1, range.start, 0);
+            for (mode, view_set, view_count) in [
+                (0usize, &views34, VIEW_COUNT),
+                (1usize, &views26, CLASSIC_VIEW_COUNT),
+            ] {
+                for (view_idx, basis) in view_set.iter().take(view_count).enumerate() {
+                    let col = (view_idx % VIEW_COLS) as u32 + (mode * VIEW_COLS) as u32;
+                    let row = (view_idx / VIEW_COLS) as u32;
+                    let viewport = vk::Viewport {
+                        x: (col * VIEW_RES) as f32,
+                        y: (row * VIEW_RES) as f32,
+                        width: VIEW_RES as f32,
+                        height: VIEW_RES as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    };
+                    let scissor = vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: (col * VIEW_RES) as i32,
+                            y: (row * VIEW_RES) as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: VIEW_RES,
+                            height: VIEW_RES,
+                        },
+                    };
+                    device.cmd_set_viewport(cb, 0, &[viewport]);
+                    device.cmd_set_scissor(cb, 0, &[scissor]);
+                    let push = ViewPush {
+                        u: [basis.u.x, basis.u.y, basis.u.z, 0.0],
+                        v: [basis.v.x, basis.v.y, basis.v.z, 0.0],
+                        n: [basis.n.x, basis.n.y, basis.n.z, 0.0],
+                    };
+                    device.cmd_push_constants(
+                        cb,
+                        impostor_pipeline_layout,
+                        vk::ShaderStageFlags::VERTEX,
+                        0,
+                        bytemuck::bytes_of(&push),
+                    );
+                    device.cmd_draw(cb, range.count, 1, range.start, 0);
+                }
             }
             device.cmd_end_rendering(cb);
 
@@ -2287,9 +2296,10 @@ unsafe fn create_impostor_resources(
         .collect();
 
     println!(
-        "impostors: {} cubes x {} views (32x32) rasterized, encoded to BC1+BC4 ({:.1} MiB per format)",
+        "impostors: {} cubes x ({} + {} views) (32x32) rasterized, encoded to BC1 color/normal + BC4 depth ({:.1} MiB per format)",
         nonempty_cubes,
         VIEW_COUNT,
+        CLASSIC_VIEW_COUNT,
         (CUBE_COUNT as f64 * (ATLAS_W * ATLAS_H) as f64 / 2.0) / (1024.0 * 1024.0)
     );
 
@@ -3551,6 +3561,7 @@ fn hud_lines(
     vsync: bool,
     csm: bool,
     fps: f32,
+    view_count: usize,
 ) -> [String; 2] {
     let line1 = format!(
         "POS {:.2} {:.2} {:.2}  YAW {:.3}  PITCH {:.3}",
@@ -3577,6 +3588,7 @@ fn hud_lines(
         ),
     };
     line2.push_str(&format!("  FPS {:.0}", fps));
+    line2.push_str(&format!("  IMP {}", view_count));
     [line1, line2]
 }
 
@@ -3637,7 +3649,9 @@ pub struct Renderer {
     billboards: BillboardResources,
     hud: Option<HudResources>,
     shadow: ShadowResources,
-    views: [views::ViewBasis; VIEW_COUNT],
+    views_34: [views::ViewBasis; VIEW_COUNT],
+    views_26: [views::ViewBasis; VIEW_COUNT],
+    impostor_view_count: usize,
 
     frame: usize,
     image_available: [vk::Semaphore; MAX_FRAMES_IN_FLIGHT],
@@ -3700,7 +3714,9 @@ impl Renderer {
                 billboards,
                 hud: Some(hud),
                 shadow: assets.shadow,
-                views: views::view_bases(),
+                views_34: views::view_bases(),
+                views_26: views::view_bases_26(),
+                impostor_view_count: VIEW_COUNT,
                 frame: 0,
                 image_available,
                 in_flight,
@@ -3842,7 +3858,9 @@ impl Renderer {
                 billboards,
                 hud: None,
                 shadow: assets.shadow,
-                views: views::view_bases(),
+                views_34: views::view_bases(),
+                views_26: views::view_bases_26(),
+                impostor_view_count: VIEW_COUNT,
                 frame: 0,
                 image_available,
                 in_flight,
@@ -3922,6 +3940,45 @@ impl Renderer {
         self.gi_slice = 0;
         self.gi_frame = 0;
         self.gi_converged = false;
+    }
+
+    pub fn impostor_view_count(&self) -> usize {
+        self.impostor_view_count
+    }
+
+    fn active_views(&self) -> &[views::ViewBasis] {
+        if self.impostor_view_count == CLASSIC_VIEW_COUNT {
+            &self.views_26[..CLASSIC_VIEW_COUNT]
+        } else {
+            &self.views_34[..]
+        }
+    }
+
+    /// Switch between the classic 26-view set and the 34-view tilted set.
+    /// Both atlases are resident; GI is reset because ray directions change.
+    pub fn set_impostor_view_count(&mut self, count: usize) {
+        let count = if count == CLASSIC_VIEW_COUNT {
+            CLASSIC_VIEW_COUNT
+        } else {
+            VIEW_COUNT
+        };
+        if self.impostor_view_count != count {
+            self.impostor_view_count = count;
+            self.gi_reset_pending = true;
+            self.gi_slice = 0;
+            self.gi_frame = 0;
+            self.gi_converged = false;
+        }
+    }
+
+    pub fn cycle_impostor_view_count(&mut self) -> usize {
+        let next = if self.impostor_view_count == CLASSIC_VIEW_COUNT {
+            VIEW_COUNT
+        } else {
+            CLASSIC_VIEW_COUNT
+        };
+        self.set_impostor_view_count(next);
+        next
     }
 
     pub fn billboard_mode(&self) -> BillboardMode {
@@ -4200,6 +4257,7 @@ impl Renderer {
     /// toward the camera. No actual terrain geometry is referenced here.
     unsafe fn update_billboards(&mut self, eye: Vec3, frame_slot: usize) {
         let ptr = self.billboards.ptrs[frame_slot];
+        let active_views = self.active_views();
         let mut n = 0usize;
         for &layer in &self.impostor.nonempty_layers {
             let l = layer as i32;
@@ -4217,7 +4275,7 @@ impl Renderer {
             if to_cam.length_squared() > 1e-8 {
                 let d = to_cam.normalize();
                 let mut best_dot = f32::NEG_INFINITY;
-                for (i, view) in self.views.iter().enumerate() {
+                for (i, view) in active_views.iter().enumerate() {
                     let dot = view.n.dot(d);
                     if dot > best_dot {
                         best_dot = dot;
@@ -4225,7 +4283,7 @@ impl Renderer {
                     }
                 }
             }
-            let basis = self.views[best];
+            let basis = active_views[best];
             let corners = [
                 (-1.0f32, -1.0f32),
                 (1.0, -1.0),
@@ -4601,6 +4659,7 @@ impl Renderer {
             self.vsync,
             self.csm_enabled,
             self.fps_display,
+            self.impostor_view_count,
         );
         let verts = hud_vertices(&lines, extent);
         let count = verts.len().min(MAX_HUD_VERTICES);
@@ -4677,7 +4736,7 @@ impl Renderer {
             yaw,
             pitch,
             aspect,
-            &self.views,
+            self.active_views(),
             self.gi_enabled,
             self.trace_mode,
             self.non_gi_dda_shadows,
@@ -4690,6 +4749,7 @@ impl Renderer {
         } else {
             0.0
         };
+        ubo.shadow_params[3] = self.impostor_view_count as f32;
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.cascade_vps = cascades.vps;
         if self.billboard_mode != BillboardMode::Normal {
@@ -4973,7 +5033,7 @@ impl Renderer {
             yaw,
             pitch,
             aspect,
-            &self.views,
+            self.active_views(),
             self.gi_enabled,
             self.trace_mode,
             self.non_gi_dda_shadows,
@@ -4986,6 +5046,7 @@ impl Renderer {
         } else {
             0.0
         };
+        ubo.shadow_params[3] = self.impostor_view_count as f32;
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.cascade_vps = cascades.vps;
         if self.billboard_mode != BillboardMode::Normal {

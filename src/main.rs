@@ -34,6 +34,7 @@ HEADLESS OPTIONS:
   --dda-shadows             No GI: DDA-shadowed sun plus hemisphere ambient
   --csm                     Replace direct-sun shadow casting with cascaded shadow maps
   --reflection-dda-debug    Water reflection debug reference: brute-force non-aligned voxel DDA
+  --views26                  Use the classic 26-view impostor atlas instead of the 34-view tilted set
   -h, --help                Show this help
 
 WINDOW CONTROLS:
@@ -45,6 +46,7 @@ WINDOW CONTROLS:
   G                   Cycle lighting: GI -> no GI, no shadows -> no GI, DDA shadows
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug
+  N                   Toggle classic 26 <-> tilted 34 impostor view sets (resets GI)
   B                   Cycle GI trace type: DDA -> I (hybrid) -> IX (all impostor), clears GI history
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Toggle cascaded shadow maps for direct sun
@@ -72,6 +74,7 @@ struct HeadlessOptions {
     trace_mode: vk::TraceMode,
     csm: bool,
     reflection_dda_debug: bool,
+    views26: bool,
 }
 
 enum RunMode {
@@ -111,6 +114,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut trace_mode = vk::TraceMode::Hybrid;
     let mut csm = false;
     let mut reflection_dda_debug = false;
+    let mut views26 = false;
     let mut saw_headless_only_option = false;
 
     let mut i = 0usize;
@@ -186,6 +190,10 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 reflection_dda_debug = true;
                 saw_headless_only_option = true;
             }
+            "--views26" => {
+                views26 = true;
+                saw_headless_only_option = true;
+            }
             "--ix" => {
                 trace_mode = vk::TraceMode::ImpostorAll;
                 saw_headless_only_option = true;
@@ -214,6 +222,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             trace_mode,
             csm,
             reflection_dda_debug,
+            views26,
         }))
     } else {
         if saw_headless_only_option {
@@ -250,6 +259,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     renderer.set_trace_mode(opts.trace_mode);
     renderer.set_csm_enabled(opts.csm);
     renderer.set_reflection_dda_debug(opts.reflection_dda_debug);
+    renderer.set_impostor_view_count(if opts.views26 { 26 } else { 34 });
 
     let (eye, yaw, pitch) = match opts.camera {
         Some(c) => (c.eye, c.yaw, c.pitch),
@@ -274,6 +284,11 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     if opts.reflection_dda_debug {
         modes.push("water reflection DDA debug reference");
     }
+    modes.push(if opts.views26 {
+        "classic 26 impostor views"
+    } else {
+        "tilted 34 impostor views"
+    });
     if opts.trace_mode != vk::TraceMode::Hybrid {
         modes.push(match opts.trace_mode {
             vk::TraceMode::Dda => "trace DDA",

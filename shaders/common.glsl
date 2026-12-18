@@ -31,7 +31,7 @@ const int VIEW_COUNT = 34;   // cube faces + edges + vertices, horizontal views 
 const int VIEW_COLS = 17;    // 34 views tiled 17 x 2
 const int VIEW_RES = 32;
 const int SHADOW_CASCADES = 4;
-const float ATLAS_W = 544.0;
+const float ATLAS_W = 1088.0;
 const float ATLAS_H = 64.0;
 const float R_BOUND = 6.928203230275509; // half diagonal of an 8^3 cube
 const float SH_C0 = 0.28209479177387814;
@@ -55,12 +55,16 @@ vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA s
     vec4 view_v[VIEW_COUNT];
     mat4 shadow_vp[SHADOW_CASCADES];
     vec4 shadow_splits;  // far view depth of each cascade
-    vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size, z = lit billboard debug
+    vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size, z = lit billboard debug, w = active view count
 };
 
 layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
     Scene u;
 };
+
+int activeViewCount() {
+    return int(u.shadow_params.w + 0.5);
+}
 
 layout(set = 0, binding = BC1_BINDING) uniform sampler2DArray u_bc1;
 layout(set = 0, binding = BC4_BINDING) uniform sampler2DArray u_bc4;
@@ -217,11 +221,12 @@ bool ddaVoxels(ivec3 cube, float tStart, float tEnd, vec3 origin, vec3 dir, out 
 // ---------------------------------------------------------------------------
 // Impostor sampling: choose one of the 34 views from the ray's absolute direction,
 // project the ray/entry point into that view and read one texel of the BC1
-// color and BC4 depth atlases. View tiles are 32x32, tiled 13 columns by 2
-// rows inside each cube's 544x64 atlas layer.
+// color and BC4 depth atlases. Each view set is tiled 17 columns by 2 rows
+// in a 544x64 half-layer; the 34-view and classic 26-view sets sit side by side.
 // ---------------------------------------------------------------------------
 vec2 impostorUV(int view, float un, float vn) {
-    vec2 tile = vec2(float(view % VIEW_COLS), float(view / VIEW_COLS));
+    float halfOffset = activeViewCount() == 26 ? float(VIEW_COLS) : 0.0;
+    vec2 tile = vec2(float(view % VIEW_COLS) + halfOffset, float(view / VIEW_COLS));
     float half_res = 0.5 * float(VIEW_RES);
     vec2 px = vec2((un + 1.0) * half_res, (1.0 - vn) * half_res);
     px = clamp(px, vec2(0.0), vec2(float(VIEW_RES) - 0.001));
@@ -258,7 +263,7 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
     // Pick the cube face/edge/vertex view looking most directly into the ray.
     int best = 0;
     float bestDot = -1e9;
-    for (int i = 0; i < VIEW_COUNT; i++) {
+    for (int i = 0; i < activeViewCount(); i++) {
         float d = dot(u.view_n[i].xyz, -dir);
         if (d > bestDot) {
             bestDot = d;
@@ -317,7 +322,7 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
         // cube in the ray direction.
         int opposite = 0;
         float oppositeDot = -1e9;
-        for (int i = 0; i < VIEW_COUNT; i++) {
+        for (int i = 0; i < activeViewCount(); i++) {
             float d = dot(u.view_n[i].xyz, dir);
             if (d > oppositeDot) {
                 oppositeDot = d;

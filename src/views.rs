@@ -13,11 +13,14 @@ use glam::Vec3;
 use std::f32::consts::TAU;
 
 pub const VIEW_COUNT: usize = 34;
-/// The views are tiled 17 by 2 in each cube's atlas layer (544 x 64 pixels).
+/// Number of views in the original cube-direction set (also stored at runtime).
+pub const CLASSIC_VIEW_COUNT: usize = 26;
+/// Each view set is tiled 17 by 2 in a 544 x 64 half-layer. The classic and
+/// 34-view sets live side by side in one 1088 x 64 layer per cube.
 pub const VIEW_COLS: usize = 17;
 pub const VIEW_ROWS: usize = 2;
 pub const VIEW_RES: u32 = 32;
-pub const ATLAS_W: u32 = VIEW_COLS as u32 * VIEW_RES;
+pub const ATLAS_W: u32 = VIEW_COLS as u32 * VIEW_RES * 2;
 pub const ATLAS_H: u32 = VIEW_ROWS as u32 * VIEW_RES;
 /// Half the diagonal of an 8x8x8 cube. Every point of the cube projects into
 /// [-R, R] along any unit direction.
@@ -58,6 +61,30 @@ pub fn view_bases() -> [ViewBasis; VIEW_COUNT] {
         }
     }
     debug_assert_eq!(dirs.len(), VIEW_COUNT);
+    build_views(dirs)
+}
+
+/// Returns the original 26 cube-face/edge/vertex view bases packed into the
+/// first 26 slots of the shared view array.
+pub fn view_bases_26() -> [ViewBasis; VIEW_COUNT] {
+    let mut dirs = Vec::with_capacity(CLASSIC_VIEW_COUNT);
+    for x in -1..=1 {
+        for y in -1..=1 {
+            for z in -1..=1 {
+                if x == 0 && y == 0 && z == 0 {
+                    continue;
+                }
+                dirs.push(Vec3::new(x as f32, y as f32, z as f32).normalize());
+            }
+        }
+    }
+    debug_assert_eq!(dirs.len(), CLASSIC_VIEW_COUNT);
+    build_views(dirs)
+}
+
+fn build_views(dirs: Vec<Vec3>) -> [ViewBasis; VIEW_COUNT] {
+    let count = dirs.len();
+    debug_assert!(count <= VIEW_COUNT);
 
     let mut views: [ViewBasis; VIEW_COUNT] = [ViewBasis {
         n: Vec3::X,
@@ -80,14 +107,19 @@ pub fn view_bases() -> [ViewBasis; VIEW_COUNT] {
             weight: 0.0,
         };
     }
-    let weights = view_weights(&views);
-    for (view, weight) in views.iter_mut().zip(weights) {
+    let placeholder = views[0];
+    for view in views.iter_mut().skip(count) {
+        *view = placeholder;
+        view.weight = 0.0;
+    }
+    let weights = view_weights(&views, count);
+    for (view, weight) in views.iter_mut().take(count).zip(weights) {
         view.weight = weight;
     }
     views
 }
 
-fn view_weights(views: &[ViewBasis; VIEW_COUNT]) -> [f32; VIEW_COUNT] {
+fn view_weights(views: &[ViewBasis; VIEW_COUNT], count: usize) -> [f32; VIEW_COUNT] {
     // Approximate the spherical Voronoi solid angle of each view direction by
     // deterministic uniform-sphere sampling, then normalize the total to 4π.
     const SAMPLES: usize = 65536;
@@ -100,7 +132,7 @@ fn view_weights(views: &[ViewBasis; VIEW_COUNT]) -> [f32; VIEW_COUNT] {
         let d = Vec3::new(r * phi.cos(), y, r * phi.sin());
         let mut best = 0usize;
         let mut best_dot = f32::NEG_INFINITY;
-        for (j, view) in views.iter().enumerate() {
+        for (j, view) in views.iter().take(count).enumerate() {
             let dot = view.n.dot(d);
             if dot > best_dot {
                 best_dot = dot;

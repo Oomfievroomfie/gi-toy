@@ -104,11 +104,12 @@ impl AppState {
             "off"
         };
         self.window.set_title(&format!(
-            "gitoy | {:.0} fps | {} | {} | trace {} | vsync {} | csm {} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  B: cycle trace  U: vsync  M: csm  F12: screenshot  Esc: release mouse",
+            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | csm {} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 26/34 views  B: cycle trace  U: vsync  M: csm  F12: screenshot  Esc: release mouse",
             fps,
             lighting.label(),
             view,
             trace,
+            self.renderer.impostor_view_count(),
             vsync,
             csm
         ));
@@ -227,7 +228,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N toggle 26/34 impostor views, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("ready: {nonempty} non-empty metacubes, {draws} impostor view draws in the atlas layer set");
         let now = Instant::now();
@@ -369,6 +370,10 @@ impl ApplicationHandler for App {
                                         "GI probe field"
                                     }
                                 );
+                            }
+                            KeyCode::KeyN => {
+                                let count = state.renderer.cycle_impostor_view_count();
+                                println!("impostor views: {} (GI accumulation reset)", count);
                             }
                             KeyCode::F12 => {
                                 let stamp = SystemTime::now()

@@ -94,7 +94,7 @@ void main() {
     // the conventional reference and instead uses uniform random directions
     // with Monte Carlo 4*pi/N weights; DDA does not need view-aligned rays.
     bool ddaReference = int(u.gi_params.z + 0.5) == 1;
-    int rayCount = ddaReference ? DDA_RAY_COUNT : VIEW_COUNT;
+    int rayCount = ddaReference ? DDA_RAY_COUNT : activeViewCount();
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
         float weight;
