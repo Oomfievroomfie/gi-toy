@@ -126,7 +126,7 @@ The generation is one-time startup work; all of the above happens at runtime on 
 
 `shaders/common.glsl` implements the shared raytracer used by GI and sun shadows. `B` cycles three trace types (and switching clears GI history so the field is rebuilt):
 
-- **DDA**: exact voxel DDA through the whole world for GI and sun-shadow rays; ground-truth/debug reference (`--dda-debug` headless). As a conventional DDA GI reference it shoots 16 uniformly random probe-ray directions per update, not the view-aligned cube directions used by I/IX.
+- **DDA**: exact voxel DDA through the whole world for GI, sun-shadow and water-reflection rays; ground-truth/debug reference (`--dda-debug` headless). Empty 8³ metacubes carry an occupancy quick-out flag so pure DDA skips them wholesale. As a conventional DDA GI reference it shoots 16 uniformly random probe-ray directions per update, not the view-aligned cube directions used by I/IX.
 - **I** (default): hybrid — exact DDA inside the ray's origin metacube, impostor views for every following cube.
 - **IX**: impostor views for every cube, including the origin cube. There is no intra-cell DDA in this mode, so near-surface hits and self-shadowing get the full impostor error (`--ix` headless). For a same-cell ray whose source-side view is blocked by a surface behind the origin, the tracer also checks the opposite impostor's depth at the point: if solid lies between that point and the outside along the ray, the ray is treated as immediately blocked; if the point can still access the outside, the ray continues normally. This uses only the impostor atlases (no voxel fill counts or DDA).
 

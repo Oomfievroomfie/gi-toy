@@ -94,6 +94,18 @@ int voxelAt(ivec3 c) {
     return int((word >> ((idx & 3) * 8)) & 255u);
 }
 
+// Occupancy flags are appended to the voxel word SSBO after the voxel array:
+// one u32 (0/1) per 8x8x8 metacube. Pure DDA uses this to skip empty chunks.
+int chunkNonEmpty(ivec3 c) {
+    ivec3 cd = u.cube_dims.xyz;
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, cd))) {
+        return 0;
+    }
+    uint base = uint(u.dims.x * u.dims.y * u.dims.z) >> 2;
+    uint index = uint(c.x + cd.x * (c.y + cd.y * c.z));
+    return int(u_voxels.voxel_words[base + index] & 1u);
+}
+
 // Texture array layer for a block and face index (+X,-X,+Y,-Y,+Z,-Z).
 int blockLayer(int block, int face) {
     if (block == 1) { // grass
@@ -423,6 +435,48 @@ bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     float tCur = 0.0;
     int lastAxis = -1;
     for (int i = 0; i < 512; i++) {
+        ivec3 chunk = v / CUBE_SIZE;
+        if (chunkNonEmpty(chunk) == 0) {
+            // Quick-out for an empty 8x8x8 metacube: jump to its exit instead
+            // of visiting every empty voxel along the way.
+            int skipAxis = 0;
+            float tSkip = 1e30;
+            for (int a = 0; a < 3; a++) {
+                float boundary;
+                if (stepv[a] > 0) {
+                    boundary = float((chunk[a] + 1) * CUBE_SIZE);
+                } else if (stepv[a] < 0) {
+                    boundary = float(chunk[a] * CUBE_SIZE);
+                } else {
+                    continue;
+                }
+                float tb = (boundary - origin[a]) / dir[a];
+                if (tb < tSkip) {
+                    tSkip = tb;
+                    skipAxis = a;
+                }
+            }
+            if (tSkip > maxDist) {
+                break;
+            }
+            v = ivec3(floor(origin + dir * (tSkip + 1e-4)));
+            if (any(lessThan(v, ivec3(0))) || any(greaterThanEqual(v, dims))) {
+                return false;
+            }
+            tCur = tSkip;
+            for (int a = 0; a < 3; a++) {
+                if (abs(dir[a]) > 1e-7) {
+                    float boundary = float(v[a] + (stepv[a] > 0 ? 1 : 0));
+                    tMax[a] = (boundary - origin[a]) / dir[a];
+                    tDelta[a] = 1.0 / abs(dir[a]);
+                } else {
+                    tMax[a] = 1e30;
+                    tDelta[a] = 1e30;
+                }
+            }
+            lastAxis = skipAxis;
+            continue;
+        }
         int block = voxelAt(v);
         if (block != 0) {
             vec3 n;

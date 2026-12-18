@@ -1489,6 +1489,20 @@ unsafe fn create_scene_resources(
     for chunk in world.voxels.chunks_exact(4) {
         voxel_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
+    // One u32 occupancy flag per 8^3 metacube, appended after the voxel words
+    // for the pure-DDA empty-chunk quick-out.
+    let mut chunk_flags = vec![0u32; CUBE_COUNT];
+    for z in 0..WZ {
+        for y in 0..WY {
+            for x in 0..WX {
+                if world.voxels[(x + WX * (y + WY * z)) as usize] != 0 {
+                    let ci = (x / CUBE) + NCX * ((y / CUBE) + NCY * (z / CUBE));
+                    chunk_flags[ci as usize] = 1;
+                }
+            }
+        }
+    }
+    voxel_words.extend_from_slice(&chunk_flags);
     let (voxel_buffer, voxel_memory) = core.upload_buffer(
         bytemuck::cast_slice(&voxel_words),
         vk::BufferUsageFlags::STORAGE_BUFFER,
