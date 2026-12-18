@@ -162,7 +162,6 @@ void main() {
         }
     }
     vec3 direct = u.sun_color.rgb * (ndl * visibility);
-    vec3 unshadowed_direct = u.sun_color.rgb * ndl;
 
     // Indirect light. With GI on this is the trilinearly interpolated probe
     // field. Non-GI mode uses a typical hemisphere ambient gradient instead:
@@ -220,9 +219,10 @@ void main() {
             * pow(1.0 - clamp(dot(viewDir, halfDir), 0.0, 1.0), 5.0);
         float sunGlint = specFresnel * D * geo * visibility;
         vec3 sunSpec = u.sun_color.rgb * sunGlint;
-        // Clean water has no diffuse surface shadow. Its tinted body is
-        // driven by unshadowed transmitted sun plus indirect light.
-        vec3 body = vec3(0.018, 0.060, 0.075) * (unshadowed_direct + indirect);
+        // The diffuse body is lit by the GI field (or the non-GI ambient
+        // fallback), so GI occlusion affects the diffuse part; direct cast
+        // shadow still does not apply to the surface plane.
+        vec3 body = vec3(0.018, 0.060, 0.075) * indirect;
         // A small absorption-term opacity keeps the water tinted while
         // the rest of the Fresnel energy is transmitted from the already
         // rendered underwater terrain through alpha blending.
