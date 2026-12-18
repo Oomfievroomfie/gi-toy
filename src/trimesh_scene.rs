@@ -32,6 +32,7 @@ pub struct TrimeshData {
 struct ClipVertex {
     p: Vec3,
     uv: [f32; 2],
+    n: Vec3,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -55,8 +56,7 @@ fn terrain_height(terrain: &Perlin, detail: &Perlin, mountain: &Perlin, x: f32, 
     let d = ((x - 64.0).powi(2) + (z - 70.0).powi(2)).sqrt();
     let town = 1.0 - smoothstep(18.0, 34.0, d);
     let mut h = raw * (1.0 - town) + 20.5 * town;
-    // A deep quarry pond inside the clearing, with its water plane at y=16
-    // (a metacube boundary, matching the voxel scene's water convention).
+    // A quarry pond inside the clearing, with its water surface near the rim.
     let pond_d = ((x - 57.0).powi(2) + (z - 73.0).powi(2)).sqrt();
     let pond = 1.0 - smoothstep(2.8, 6.5, pond_d);
     h = h * (1.0 - pond) + 10.8 * pond;
@@ -89,6 +89,7 @@ fn clip_plane(poly: &mut Vec<ClipVertex>, axis: usize, plane: f32, keep_above: b
                     prev.uv[0] + (cur.uv[0] - prev.uv[0]) * t,
                     prev.uv[1] + (cur.uv[1] - prev.uv[1]) * t,
                 ],
+                n: prev.n.lerp(cur.n, t),
             });
         }
         if cur_in {
@@ -102,22 +103,21 @@ fn clip_plane(poly: &mut Vec<ClipVertex>, axis: usize, plane: f32, keep_above: b
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_triangle(
+fn push_triangle_with_normals(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
     p: [Vec3; 3],
     uv: [[f32; 2]; 3],
+    normals: [Vec3; 3],
     layer: u32,
 ) {
-    let normal = (p[1] - p[0]).cross(p[2] - p[0]);
-    if normal.length_squared() < 1e-16 {
+    if (p[1] - p[0]).cross(p[2] - p[0]).length_squared() < 1e-16 {
         return;
     }
-    let normal = normal.normalize();
     for i in 0..3 {
         world_mesh.push(WorldVertex {
             pos: p[i].to_array(),
-            normal: normal.to_array(),
+            normal: normals[i].to_array(),
             uv: uv[i],
             layer: layer as f32,
         });
@@ -141,14 +141,17 @@ fn push_triangle(
                     ClipVertex {
                         p: p[0] - origin,
                         uv: uv[0],
+                        n: normals[0],
                     },
                     ClipVertex {
                         p: p[1] - origin,
                         uv: uv[1],
+                        n: normals[1],
                     },
                     ClipVertex {
                         p: p[2] - origin,
                         uv: uv[2],
+                        n: normals[2],
                     },
                 ];
                 clip_plane(&mut poly, 0, 0.0, true);
@@ -168,7 +171,7 @@ fn push_triangle(
                             pos: v.p.to_array(),
                             uv: v.uv,
                             layer: layer as f32,
-                            normal: normal.to_array(),
+                            normal: v.n.to_array(),
                         });
                     }
                 }
@@ -177,14 +180,37 @@ fn push_triangle(
     }
 }
 
+fn push_triangle(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    p: [Vec3; 3],
+    uv: [[f32; 2]; 3],
+    layer: u32,
+) {
+    let normal = (p[1] - p[0]).cross(p[2] - p[0]);
+    if normal.length_squared() < 1e-16 {
+        return;
+    }
+    let normal = normal.normalize();
+    push_triangle_with_normals(
+        world_mesh,
+        cube_verts,
+        p,
+        uv,
+        [normal, normal, normal],
+        layer,
+    );
+}
+
 fn push_terrain_triangle(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
     p: [Vec3; 3],
+    normal: [Vec3; 3],
 ) {
     let h = (p[0].y + p[1].y + p[2].y) / 3.0;
-    let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
-    let layer = if n.y < 0.70 {
+    let flat = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+    let layer = if flat.y < 0.70 {
         block_layer(blocks::STONE, 0).unwrap()
     } else if h > 33.0 {
         block_layer(blocks::SNOW, 2).unwrap()
@@ -198,7 +224,7 @@ fn push_terrain_triangle(
         [p[1].x * 0.35, p[1].z * 0.35],
         [p[2].x * 0.35, p[2].z * 0.35],
     ];
-    push_triangle(world_mesh, cube_verts, p, uv, layer);
+    push_triangle_with_normals(world_mesh, cube_verts, p, uv, normal, layer);
 }
 
 fn push_torus(
@@ -221,6 +247,11 @@ fn push_torus(
                 (radius + tube * v.cos()) * u.sin(),
             )
     };
+    let normal_of = |i: usize, j: usize| {
+        let u = i as f32 * std::f32::consts::TAU / SEG_U as f32;
+        let v = j as f32 * std::f32::consts::TAU / SEG_V as f32;
+        Vec3::new(u.cos(), 0.0, u.sin()) * v.cos() + Vec3::Y * v.sin()
+    };
     let uv_of = |i: usize, j: usize| [i as f32 / SEG_U as f32 * 3.0, j as f32 / SEG_V as f32];
     for i in 0..SEG_U {
         for j in 0..SEG_V {
@@ -232,24 +263,26 @@ fn push_torus(
             let u10 = uv_of(i + 1, j);
             let u01 = uv_of(i, j + 1);
             let u11 = uv_of(i + 1, j + 1);
-            for (mut p, mut uv) in [
-                ([p00, p01, p10], [u00, u01, u10]),
-                ([p10, p01, p11], [u10, u01, u11]),
-            ] {
-                let mut n = (p[1] - p[0]).cross(p[2] - p[0]);
-                if n.length_squared() < 1e-16 {
-                    continue;
-                }
-                let c = (p[0] + p[1] + p[2]) / 3.0;
-                let dir = Vec3::new(c.x - center.x, 0.0, c.z - center.z).normalize();
-                let tube_center = center + dir * radius;
-                if n.dot(c - tube_center) < 0.0 {
-                    p.swap(1, 2);
-                    uv.swap(1, 2);
-                    n = -n;
-                }
-                push_triangle(world_mesh, cube_verts, p, uv, layer);
-            }
+            let n00 = normal_of(i, j);
+            let n10 = normal_of(i + 1, j);
+            let n01 = normal_of(i, j + 1);
+            let n11 = normal_of(i + 1, j + 1);
+            push_triangle_with_normals(
+                world_mesh,
+                cube_verts,
+                [p00, p01, p10],
+                [u00, u01, u10],
+                [n00, n01, n10],
+                layer,
+            );
+            push_triangle_with_normals(
+                world_mesh,
+                cube_verts,
+                [p10, p01, p11],
+                [u10, u01, u11],
+                [n10, n01, n11],
+                layer,
+            );
         }
     }
 }
@@ -297,6 +330,32 @@ fn push_quad_hinted(
         [uv[0], uv[2], uv[3]],
         layer,
         hint,
+    );
+}
+
+fn push_quad_normals(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    p: [Vec3; 4],
+    uv: [[f32; 2]; 4],
+    normals: [Vec3; 4],
+    layer: u32,
+) {
+    push_triangle_with_normals(
+        world_mesh,
+        cube_verts,
+        [p[0], p[1], p[2]],
+        [uv[0], uv[1], uv[2]],
+        [normals[0], normals[1], normals[2]],
+        layer,
+    );
+    push_triangle_with_normals(
+        world_mesh,
+        cube_verts,
+        [p[0], p[2], p[3]],
+        [uv[0], uv[2], uv[3]],
+        [normals[0], normals[2], normals[3]],
+        layer,
     );
 }
 
@@ -478,11 +537,16 @@ fn push_octahedron(
         [5, 4, 3],
         [5, 1, 4],
     ];
+    let inv = Vec3::new(
+        1.0 / (radii.x * radii.x),
+        1.0 / (radii.y * radii.y),
+        1.0 / (radii.z * radii.z),
+    );
     for face in faces {
         let p = face.map(|i| center + rot_y(local[i], yaw));
         let uv = p.map(|v| [v.x * 0.35, v.z * 0.35]);
-        let centroid = (p[0] + p[1] + p[2]) / 3.0;
-        push_triangle_hinted(world_mesh, cube_verts, p, uv, layer, centroid - center);
+        let n = face.map(|i| rot_y((local[i] * inv).normalize(), yaw));
+        push_triangle_with_normals(world_mesh, cube_verts, p, uv, n, layer);
     }
 }
 
@@ -499,7 +563,6 @@ fn push_cylinder(
     for i in 0..sides {
         let a0 = i as f32 * std::f32::consts::TAU / sides as f32;
         let a1 = (i + 1) as f32 * std::f32::consts::TAU / sides as f32;
-        let mid = (a0 + a1) * 0.5;
         let p0 = Vec3::new(
             center_xz.x + radius * a0.cos(),
             y0,
@@ -513,13 +576,15 @@ fn push_cylinder(
         let q0 = Vec3::new(p0.x, y1, p0.z);
         let q1 = Vec3::new(p1.x, y1, p1.z);
         let uv = |p: Vec3| [p.x * 0.35 + p.z * 0.35, p.y * 0.35];
-        push_quad_hinted(
+        let n0 = Vec3::new(a0.cos(), 0.0, a0.sin());
+        let n1 = Vec3::new(a1.cos(), 0.0, a1.sin());
+        push_quad_normals(
             world_mesh,
             cube_verts,
             [p0, p1, q1, q0],
             [uv(p0), uv(p1), uv(q1), uv(q0)],
+            [n0, n1, n1, n0],
             layer,
-            Vec3::new(mid.cos(), 0.0, mid.sin()),
         );
     }
 }
@@ -537,7 +602,6 @@ fn push_cone(
     for i in 0..sides {
         let a0 = i as f32 * std::f32::consts::TAU / sides as f32;
         let a1 = (i + 1) as f32 * std::f32::consts::TAU / sides as f32;
-        let mid = (a0 + a1) * 0.5;
         let p0 = Vec3::new(
             center_xz.x + radius * a0.cos(),
             y0,
@@ -550,13 +614,16 @@ fn push_cone(
         );
         let apex = Vec3::new(center_xz.x, y1, center_xz.z);
         let uv = |p: Vec3| [p.x * 0.3 + p.z * 0.3, p.y * 0.3];
-        push_triangle_hinted(
+        let h = y1 - y0;
+        let n0 = Vec3::new(a0.cos() * h, radius, a0.sin() * h).normalize();
+        let n1 = Vec3::new(a1.cos() * h, radius, a1.sin() * h).normalize();
+        push_triangle_with_normals(
             world_mesh,
             cube_verts,
             [p0, p1, apex],
             [uv(p0), uv(p1), uv(apex)],
+            [n0, n1, Vec3::Y],
             layer,
-            Vec3::new(mid.cos(), 1.0, mid.sin()),
         );
     }
 }
@@ -853,6 +920,20 @@ pub fn generate(seed: u64) -> TrimeshData {
             heights[iz * side + ix] = height_at(ix as f32 * step, iz as f32 * step);
         }
     }
+    let mut terrain_normals = vec![Vec3::Y; side * side];
+    for iz in 0..side {
+        for ix in 0..side {
+            let il = ix.saturating_sub(1);
+            let ir = (ix + 1).min(side - 1);
+            let jb = iz.saturating_sub(1);
+            let jt = (iz + 1).min(side - 1);
+            let dx =
+                (heights[iz * side + ir] - heights[iz * side + il]) / ((ir - il) as f32 * step);
+            let dz =
+                (heights[jt * side + ix] - heights[jb * side + ix]) / ((jt - jb) as f32 * step);
+            terrain_normals[iz * side + ix] = Vec3::new(-dx, 1.0, -dz).normalize();
+        }
+    }
     for iz in 0..CELLS {
         for ix in 0..CELLS {
             let x0 = ix as f32 * step;
@@ -867,8 +948,22 @@ pub fn generate(seed: u64) -> TrimeshData {
             let p10 = Vec3::new(x1, h10, z0);
             let p01 = Vec3::new(x0, h01, z1);
             let p11 = Vec3::new(x1, h11, z1);
-            push_terrain_triangle(&mut world_mesh, &mut cube_verts, [p00, p01, p10]);
-            push_terrain_triangle(&mut world_mesh, &mut cube_verts, [p10, p01, p11]);
+            let n00 = terrain_normals[iz * side + ix];
+            let n10 = terrain_normals[iz * side + ix + 1];
+            let n01 = terrain_normals[(iz + 1) * side + ix];
+            let n11 = terrain_normals[(iz + 1) * side + ix + 1];
+            push_terrain_triangle(
+                &mut world_mesh,
+                &mut cube_verts,
+                [p00, p01, p10],
+                [n00, n01, n10],
+            );
+            push_terrain_triangle(
+                &mut world_mesh,
+                &mut cube_verts,
+                [p10, p01, p11],
+                [n10, n01, n11],
+            );
         }
     }
 
@@ -1244,10 +1339,10 @@ pub fn generate(seed: u64) -> TrimeshData {
         tori += 1;
     }
 
-    // Quarry-pond water surface at y=16 (a metacube boundary, same as the
-    // voxel scene). Water is appended last so the CSM shadow pass can exclude
-    // it by stopping before the first WATER_LAYER vertex.
-    let water_top = 16.0f32;
+    // Quarry-pond water surface just below the clearing's y=20.5 rim. Water
+    // is appended last so the CSM shadow pass can exclude it by stopping
+    // before the first WATER_LAYER vertex.
+    let water_top = 20.0f32;
     let water_layer = blocks::WATER_LAYER as f32;
     let water_x0 = 49.5f32;
     let water_z0 = 65.5f32;
