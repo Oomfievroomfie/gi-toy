@@ -3406,6 +3406,7 @@ pub struct Renderer {
     vsync: bool,
     csm_enabled: bool,
     reflection_dda_debug: bool,
+    start_time: std::time::Instant,
     cascade_vps: [Mat4; CASCADE_COUNT],
 }
 
@@ -3455,6 +3456,7 @@ impl Renderer {
                 vsync: true,
                 csm_enabled: false,
                 reflection_dda_debug: false,
+                start_time: std::time::Instant::now(),
                 cascade_vps: [Mat4::IDENTITY; CASCADE_COUNT],
                 gi_front: 0,
                 gi_slice: 0,
@@ -3574,6 +3576,7 @@ impl Renderer {
                 vsync: true,
                 csm_enabled: false,
                 reflection_dda_debug: false,
+                start_time: std::time::Instant::now(),
                 cascade_vps: [Mat4::IDENTITY; CASCADE_COUNT],
                 gi_front: 0,
                 gi_slice: 0,
@@ -4290,6 +4293,7 @@ impl Renderer {
             self.csm_enabled,
         );
         ubo.gi_params[3] = if self.reflection_dda_debug { 1.0 } else { 0.0 };
+        ubo.shadow_params[2] = self.start_time.elapsed().as_secs_f32();
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.cascade_vps = cascades.vps;
         if self.impostor_debug {
@@ -4573,6 +4577,7 @@ impl Renderer {
             self.csm_enabled,
         );
         ubo.gi_params[3] = if self.reflection_dda_debug { 1.0 } else { 0.0 };
+        ubo.shadow_params[2] = self.start_time.elapsed().as_secs_f32();
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.cascade_vps = cascades.vps;
         if self.impostor_debug {

@@ -90,10 +90,15 @@ void main() {
     vec3 n = normalize(v_normal);
     vec3 viewDir = normalize(u.camera_pos.xyz - v_pos);
     if (isWater) {
-        // Small static ripples give the mirror reflection a varied normal.
-        float rx = v_pos.x * 1.31 + v_pos.z * 0.77;
-        float rz = v_pos.z * 1.17 - v_pos.x * 0.63;
-        n = normalize(vec3(sin(rx) * 0.045, 1.0, sin(rz) * 0.045));
+        // Tight, animated capillary ripples (shadow_params.z carries seconds).
+        float time = u.shadow_params.z;
+        float rx = v_pos.x * 5.3 + v_pos.z * 2.1 + time * 1.7;
+        float rz = v_pos.z * 4.7 - v_pos.x * 1.9 + time * 2.3;
+        float rx2 = v_pos.x * 11.3 - v_pos.z * 4.1 - time * 2.9;
+        float rz2 = v_pos.z * 10.7 + v_pos.x * 3.7 + time * 3.1;
+        float nx = (sin(rx) + 0.5 * sin(rx2)) * 0.045;
+        float nz = (sin(rz) + 0.5 * sin(rz2)) * 0.045;
+        n = normalize(vec3(nx, 1.0, nz));
         if (dot(n, viewDir) < 0.0) {
             n = -n;
         }
