@@ -22,6 +22,7 @@
 #endif
 
 layout(set = 0, binding = 9) uniform sampler2DArrayShadow u_shadow;
+layout(set = 0, binding = 15) uniform sampler2D u_scene_depth;
 
 layout(location = 0) in vec3 v_pos;
 layout(location = 1) in vec3 v_normal;
@@ -275,6 +276,40 @@ void main() {
         col = (reflection * fresnel
             + body * (1.0 - fresnel) * bodyOpacity
             + sunSpec) / max(outAlpha, 1e-4);
+
+        // Exponential water fog. The water pass runs after all opaque geometry,
+        // and does not write depth, so u_scene_depth still holds the opaque
+        // surface behind the water. Reconstruct that surface's distance along
+        // the view ray instead of assuming a global water height.
+        float surfaceDist = distance(u.camera_pos.xyz, v_pos);
+        float waterDist = surfaceDist;
+        if (viewSide > 0.0) {
+            float sceneDepth = texelFetch(u_scene_depth, ivec2(gl_FragCoord.xy), 0).r;
+            vec2 uv = gl_FragCoord.xy / vec2(textureSize(u_scene_depth, 0));
+            vec4 behind = u.inv_view_proj * vec4(uv * 2.0 - 1.0, sceneDepth, 1.0);
+            behind /= max(behind.w, 1e-6);
+            waterDist = max(distance(behind.xyz, u.camera_pos.xyz) - surfaceDist, 0.0);
+        }
+        const float WATER_FOG_DENSITY = 0.11;
+        float transmit = exp(-WATER_FOG_DENSITY * waterDist);
+        // GI-lit blue-green in-scatter, with the sun glint's direct light
+        // contributing when the fog itself is in direct sun.
+        vec3 fogLight = indirect + direct * 0.4;
+        vec3 fogColor = vec3(0.055, 0.20, 0.30) * fogLight;
+        vec3 premul = col * outAlpha;
+        if (viewSide > 0.0) {
+            // Fog is below the surface: it only affects the transmitted
+            // underwater background, not the reflected surface.
+            float transmitted = 1.0 - outAlpha;
+            premul += fogColor * transmitted * (1.0 - transmit);
+            outAlpha = 1.0 - transmitted * transmit;
+            col = premul / max(outAlpha, 1e-4);
+        } else {
+            // Fog is between the camera and the underside of the surface.
+            premul = fogColor * (1.0 - transmit) + premul * transmit;
+            outAlpha = 1.0 - transmit * (1.0 - outAlpha);
+            col = premul / max(outAlpha, 1e-4);
+        }
     } else {
         col = albedo * (direct + indirect);
     }

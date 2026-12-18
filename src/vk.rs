@@ -1083,7 +1083,7 @@ unsafe fn create_swapchain(
             depth: 1,
         },
         1,
-        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
         vk::ImageTiling::OPTIMAL,
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
     )?;
@@ -1215,7 +1215,7 @@ unsafe fn create_descriptor_pool(device: &Device) -> Result<vk::DescriptorPool, 
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 40,
+            descriptor_count: 48,
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -1385,6 +1385,14 @@ unsafe fn create_graphics_pipeline(
     device: &Device,
     desc: &GraphicsPipelineDesc,
 ) -> Result<vk::Pipeline, String> {
+    create_graphics_pipeline_depth_write(device, desc, desc.depth_test)
+}
+
+unsafe fn create_graphics_pipeline_depth_write(
+    device: &Device,
+    desc: &GraphicsPipelineDesc,
+    depth_write: bool,
+) -> Result<vk::Pipeline, String> {
     let vert_module = create_shader_module(device, desc.vert)?;
     let frag_module = match create_shader_module(device, desc.frag) {
         Ok(m) => m,
@@ -1425,7 +1433,7 @@ unsafe fn create_graphics_pipeline(
         .sample_shading_enable(false);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(desc.depth_test)
-        .depth_write_enable(desc.depth_test)
+        .depth_write_enable(depth_write)
         .depth_compare_op(vk::CompareOp::LESS)
         .depth_bounds_test_enable(false)
         .stencil_test_enable(false)
@@ -2117,7 +2125,7 @@ unsafe fn create_impostor_resources(
         DEPTH_FORMAT,
         atlas_extent,
         1,
-        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
         vk::ImageTiling::OPTIMAL,
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
     )?;
@@ -3123,11 +3131,13 @@ struct GraphicsResources {
     pipeline_layout: vk::PipelineLayout,
     sky_pipeline: vk::Pipeline,
     world_pipeline: vk::Pipeline,
+    world_water: vk::Pipeline,
     world_opaque_ix: vk::Pipeline,
     world_water_ix: vk::Pipeline,
     world_opaque_ix_fast: vk::Pipeline,
     world_water_ix_fast: vk::Pipeline,
     world_pipeline_ray: Option<vk::Pipeline>,
+    world_water_ray: Option<vk::Pipeline>,
     /// Rasterized impostor billboards (debug view).
     billboard_pipeline: vk::Pipeline,
     billboard_pipeline_ray: Option<vk::Pipeline>,
@@ -3154,6 +3164,7 @@ unsafe fn create_graphics_resources(
     gi: &GiResources,
     shadow: &ShadowResources,
     hdr_view: vk::ImageView,
+    depth_view: vk::ImageView,
 ) -> Result<GraphicsResources, String> {
     let gfx_layouts = [gfx_set_layout];
     let push_range = vk::PushConstantRange::default()
@@ -3256,7 +3267,7 @@ unsafe fn create_graphics_resources(
         &core.device,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
-            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque.spv")),
             vertex_bindings: &world_bindings,
             vertex_attributes: &world_attributes,
             color_formats: &color_formats,
@@ -3266,12 +3277,27 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
+    let world_water = create_graphics_pipeline_depth_write(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water.spv")),
+            vertex_bindings: &world_bindings,
+            vertex_attributes: &world_attributes,
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: true,
+            layout: pipeline_layout,
+        },
+        false,
+    )?;
     let world_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
-                frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_ray.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque_ray.spv")),
                 vertex_bindings: &world_bindings,
                 vertex_attributes: &world_attributes,
                 color_formats: &color_formats,
@@ -3280,6 +3306,25 @@ unsafe fn create_graphics_resources(
                 blend: true,
                 layout: pipeline_layout,
             },
+        )?)
+    } else {
+        None
+    };
+    let world_water_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline_depth_write(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ray.spv")),
+                vertex_bindings: &world_bindings,
+                vertex_attributes: &world_attributes,
+                color_formats: &color_formats,
+                depth_format: DEPTH_FORMAT,
+                depth_test: true,
+                blend: true,
+                layout: pipeline_layout,
+            },
+            false,
         )?)
     } else {
         None
@@ -3298,7 +3343,7 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
-    let world_water_ix = create_graphics_pipeline(
+    let world_water_ix = create_graphics_pipeline_depth_write(
         &core.device,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
@@ -3311,6 +3356,7 @@ unsafe fn create_graphics_resources(
             blend: true,
             layout: pipeline_layout,
         },
+        false,
     )?;
     let world_opaque_ix_fast = create_graphics_pipeline(
         &core.device,
@@ -3326,7 +3372,7 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
-    let world_water_ix_fast = create_graphics_pipeline(
+    let world_water_ix_fast = create_graphics_pipeline_depth_write(
         &core.device,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
@@ -3339,6 +3385,7 @@ unsafe fn create_graphics_resources(
             blend: true,
             layout: pipeline_layout,
         },
+        false,
     )?;
 
     let billboard_bindings = [vk::VertexInputBindingDescription {
@@ -3518,6 +3565,14 @@ unsafe fn create_graphics_resources(
                 core.sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
+            write_sampler_descriptor(
+                &core.device,
+                set,
+                15,
+                depth_view,
+                core.sampler,
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            );
             if let Some(ray) = &scene.ray_scene {
                 write_buffer_descriptor(
                     &core.device,
@@ -3538,11 +3593,13 @@ unsafe fn create_graphics_resources(
         pipeline_layout,
         sky_pipeline,
         world_pipeline,
+        world_water,
         world_opaque_ix,
         world_water_ix,
         world_opaque_ix_fast,
         world_water_ix_fast,
         world_pipeline_ray,
+        world_water_ray,
         billboard_pipeline,
         billboard_pipeline_ray,
         hud_pipeline,
@@ -3575,6 +3632,11 @@ unsafe fn create_gfx_set_layout(
     bindings.push(binding(9, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag));
     bindings.push(binding(
         10,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        frag,
+    ));
+    bindings.push(binding(
+        15,
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         frag,
     ));
@@ -3804,6 +3866,7 @@ unsafe fn create_render_assets(
     data: &WorldData,
     target_format: vk::Format,
     hdr_view: vk::ImageView,
+    depth_view: vk::ImageView,
 ) -> Result<RenderAssets, String> {
     let pool = create_descriptor_pool(&core.device)?;
     let gfx_set_layout = create_gfx_set_layout(&core.device, core.ray_query_supported)?;
@@ -3834,6 +3897,7 @@ unsafe fn create_render_assets(
         &gi,
         &shadow,
         hdr_view,
+        depth_view,
     )?;
     let gi_mib = (2.0 * 4.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
     println!(
@@ -4365,7 +4429,13 @@ impl Renderer {
             );
             let swapchain =
                 create_swapchain(&core, requested_width.max(1), requested_height.max(1), true)?;
-            let assets = create_render_assets(&core, &data, swapchain.format, swapchain.hdr_view)?;
+            let assets = create_render_assets(
+                &core,
+                &data,
+                swapchain.format,
+                swapchain.hdr_view,
+                swapchain.depth_view,
+            )?;
             let (image_available, in_flight, command_buffers) = create_frame_sync(&core)?;
             let billboards = create_billboards(&core)?;
             let hud = create_hud(&core)?;
@@ -4468,7 +4538,7 @@ impl Renderer {
                 DEPTH_FORMAT,
                 extent,
                 1,
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
                 vk::ImageTiling::OPTIMAL,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )?;
@@ -4497,7 +4567,7 @@ impl Renderer {
                 0,
                 1,
             )?;
-            let assets = create_render_assets(&core, &data, format, hdr_view)?;
+            let assets = create_render_assets(&core, &data, format, hdr_view, depth_view)?;
             let (image_available, in_flight, command_buffers) = create_frame_sync(&core)?;
             let billboards = create_billboards(&core)?;
             core.one_time(|device, cb| {
@@ -5091,6 +5161,7 @@ impl Renderer {
         cb: vk::CommandBuffer,
         color_view: vk::ImageView,
         depth_view: vk::ImageView,
+        depth_image: vk::Image,
         hdr_image: vk::Image,
         hdr_view: vk::ImageView,
         extent: vk::Extent2D,
@@ -5124,7 +5195,7 @@ impl Renderer {
             .image_view(depth_view)
             .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
             .clear_value(clear_depth);
         let rendering_info = vk::RenderingInfo::default()
             .render_area(render_area)
@@ -5181,13 +5252,7 @@ impl Renderer {
         } else {
             self.gfx.billboard_pipeline
         };
-        let world_pipeline = if self.trace_mode == TraceMode::Raycast {
-            self.gfx
-                .world_pipeline_ray
-                .unwrap_or(self.gfx.world_pipeline)
-        } else {
-            self.gfx.world_pipeline
-        };
+        let water_vertex_count = self.scene.world_vertex_count - self.scene.shadow_vertex_count;
         if billboard_mode != BillboardMode::Normal {
             // Debug view: draw each metacube's selected cube-direction view as
             // a billboard quad (color/depth from the BC1/BC4 atlases). No DDA,
@@ -5198,37 +5263,110 @@ impl Renderer {
                 dev.cmd_bind_vertex_buffers(cb, 0, &[self.billboards.buffers[frame_slot]], &[0]);
                 dev.cmd_draw(cb, count, 1, 0, 0);
             }
+            dev.cmd_end_rendering(cb);
         } else {
-            dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
-            if self.trace_mode == TraceMode::ImpostorAll {
+            let (opaque_pipeline, water_pipeline) = if self.trace_mode == TraceMode::ImpostorAll {
                 let fast = self.gi_enabled && self.csm_enabled && !self.reflection_dda_debug;
-                let opaque_pipeline = if fast {
-                    self.gfx.world_opaque_ix_fast
+                if fast {
+                    (self.gfx.world_opaque_ix_fast, self.gfx.world_water_ix_fast)
                 } else {
-                    self.gfx.world_opaque_ix
-                };
-                let water_pipeline = if fast {
-                    self.gfx.world_water_ix_fast
-                } else {
-                    self.gfx.world_water_ix
-                };
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline);
-                dev.cmd_draw(cb, self.scene.shadow_vertex_count, 1, 0, 0);
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, water_pipeline);
-                dev.cmd_draw(
-                    cb,
-                    self.scene.world_vertex_count - self.scene.shadow_vertex_count,
-                    1,
-                    self.scene.shadow_vertex_count,
-                    0,
-                );
+                    (self.gfx.world_opaque_ix, self.gfx.world_water_ix)
+                }
+            } else if self.trace_mode == TraceMode::Raycast {
+                (
+                    self.gfx
+                        .world_pipeline_ray
+                        .unwrap_or(self.gfx.world_pipeline),
+                    self.gfx.world_water_ray.unwrap_or(self.gfx.world_water),
+                )
             } else {
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, world_pipeline);
-                dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
+                (self.gfx.world_pipeline, self.gfx.world_water)
+            };
+            dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline);
+            dev.cmd_draw(cb, self.scene.shadow_vertex_count, 1, 0, 0);
+            dev.cmd_end_rendering(cb);
+
+            if water_vertex_count > 0 {
+                // The water pass needs to read the opaque depth behind each
+                // water fragment. End the opaque pass, make the HDR color and
+                // depth attachment readable, then draw only the water vertices
+                // without depth writes.
+                barrier_image(
+                    dev,
+                    cb,
+                    hdr_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+                barrier_image(
+                    dev,
+                    cb,
+                    depth_image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
+                );
+
+                let water_color_attachments = [vk::RenderingAttachmentInfo::default()
+                    .image_view(hdr_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let water_depth_attachment = vk::RenderingAttachmentInfo::default()
+                    .image_view(depth_view)
+                    .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::DONT_CARE);
+                let water_rendering_info = vk::RenderingInfo::default()
+                    .render_area(render_area)
+                    .layer_count(1)
+                    .color_attachments(&water_color_attachments)
+                    .depth_attachment(&water_depth_attachment);
+                dev.cmd_begin_rendering(cb, &water_rendering_info);
+                dev.cmd_set_viewport(cb, 0, &[viewport]);
+                dev.cmd_set_scissor(cb, 0, &[scissor]);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gfx.pipeline_layout,
+                    0,
+                    &[gfx_set],
+                    &[],
+                );
+                dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, water_pipeline);
+                dev.cmd_draw(cb, water_vertex_count, 1, self.scene.shadow_vertex_count, 0);
+                dev.cmd_end_rendering(cb);
+
+                barrier_image(
+                    dev,
+                    cb,
+                    depth_image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
             }
         }
-
-        dev.cmd_end_rendering(cb);
 
         barrier_image(
             dev,
@@ -5326,6 +5464,18 @@ impl Renderer {
             self.core.sampler,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
+        for frame in 0..MAX_FRAMES_IN_FLIGHT {
+            for front in 0..2 {
+                write_sampler_descriptor(
+                    &self.core.device,
+                    self.gfx.sets[frame][front],
+                    15,
+                    new_swapchain.depth_view,
+                    self.core.sampler,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                );
+            }
+        }
         self.swapchain = Some(new_swapchain);
         self.swapchain_dirty = false;
         Ok(())
@@ -5483,12 +5633,21 @@ impl Renderer {
             (None, None)
         };
 
-        let (color_image, color_view, depth_view, hdr_image, hdr_view, render_finished) = {
+        let (
+            color_image,
+            color_view,
+            depth_view,
+            depth_image,
+            hdr_image,
+            hdr_view,
+            render_finished,
+        ) = {
             let sc = self.swapchain.as_ref().unwrap();
             (
                 sc.images[image_index],
                 sc.views[image_index],
                 sc.depth_view,
+                sc.depth_image,
                 sc.hdr_image,
                 sc.hdr_view,
                 sc.render_finished[image_index],
@@ -5544,6 +5703,7 @@ impl Renderer {
             cb,
             color_view,
             depth_view,
+            depth_image,
             hdr_image,
             hdr_view,
             swapchain_extent,
@@ -5704,6 +5864,7 @@ impl Renderer {
         let color_image = target.color_image;
         let color_view = target.color_view;
         let depth_view = target.depth_view;
+        let depth_image = target.depth_image;
         let hdr_image = target.hdr_image;
         let hdr_view = target.hdr_view;
         let extent = vk::Extent2D { width, height };
@@ -5810,6 +5971,7 @@ impl Renderer {
             cb,
             color_view,
             depth_view,
+            depth_image,
             hdr_image,
             hdr_view,
             extent,
@@ -5935,12 +6097,16 @@ impl Drop for Renderer {
 
             dev.destroy_pipeline(self.gfx.sky_pipeline, None);
             dev.destroy_pipeline(self.gfx.world_pipeline, None);
+            dev.destroy_pipeline(self.gfx.world_water, None);
             dev.destroy_pipeline(self.gfx.world_opaque_ix, None);
             dev.destroy_pipeline(self.gfx.world_water_ix, None);
             dev.destroy_pipeline(self.gfx.world_opaque_ix_fast, None);
             dev.destroy_pipeline(self.gfx.world_water_ix_fast, None);
             dev.destroy_pipeline(self.gfx.billboard_pipeline, None);
             if let Some(pipeline) = self.gfx.world_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline) = self.gfx.world_water_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.billboard_pipeline_ray {

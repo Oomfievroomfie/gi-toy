@@ -87,6 +87,31 @@ fn main() {
         }
     }
 
+    // Generic opaque/water variants share one non-specialized trace-mode
+    // pipeline layout. Splitting the two draws lets the water pass read the
+    // opaque scene depth without writing over it.
+    for (dst, extra) in [
+        ("world_frag_opaque.spv", "OPAQUE_ONLY"),
+        ("world_frag_water.spv", "WATER_ONLY"),
+    ] {
+        let input = shader_dir.join("world.frag");
+        let output = out_dir.join(dst);
+        let status = Command::new(&glslc)
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg(format!("-D{extra}"))
+            .arg("-I")
+            .arg(&shader_dir)
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+        if !status.success() {
+            panic!("glslc failed to compile generic world variant {dst}");
+        }
+    }
+
     // IX world variants split opaque and water fragments. Besides removing
     // the unused half of the shader, fixing the trace type folds the
     // reflection path's trace-mode branches.
@@ -171,6 +196,28 @@ fn main() {
                 "glslc failed to compile ray-query variant of {}",
                 input.display()
             );
+        }
+    }
+    for (dst, extra) in [
+        ("world_frag_opaque_ray.spv", "OPAQUE_ONLY"),
+        ("world_frag_water_ray.spv", "WATER_ONLY"),
+    ] {
+        let input = shader_dir.join("world.frag");
+        let output = out_dir.join(dst);
+        let status = Command::new(&glslc)
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg("-DRAY_QUERY=1")
+            .arg(format!("-D{extra}"))
+            .arg("-I")
+            .arg(&shader_dir)
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+        if !status.success() {
+            panic!("glslc failed to compile ray-query world variant {dst}");
         }
     }
 }
