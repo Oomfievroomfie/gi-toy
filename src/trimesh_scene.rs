@@ -2,8 +2,9 @@
 //! without voxel geometry.
 //!
 //! The visible world is a dense heightfield with a settlement of hollow
-//! houses, watchtowers, trees, rocks, fences, a gatehouse wall, a pavilion,
-//! a road and a quarry pond, plus a few abstract tori.
+//! houses, watchtowers, trees, rocks, fences, a gatehouse wall, an over-ground
+//! tunnel, a painted market canopy, a blue cistern, colored banners and a
+//! quarry pond, plus a few abstract tori.
 //! Every source triangle is clipped against the 8x8x8 metacube bounds it
 //! overlaps; those clipped pieces become the impostor source geometry,
 //! ordered by cube. A coarse voxel occupancy grid is built only to tell GI
@@ -26,6 +27,7 @@ pub struct TrimeshData {
     pub houses: usize,
     pub trees: usize,
     pub rocks: usize,
+    pub props: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -461,6 +463,634 @@ fn push_gable_roof(
         [uv(l1), uv(r1), uv(b1)],
         gable_layer,
         rot_y(Vec3::new(0.0, 0.0, 1.0), yaw),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_striped_gable_roof(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    center_xz: Vec3,
+    base_y: f32,
+    half_w: f32,
+    half_d: f32,
+    ridge_h: f32,
+    yaw: f32,
+    stripes: usize,
+    roof_a: u32,
+    roof_b: u32,
+    gable_layer: u32,
+) {
+    let t = |x: f32, y: f32, z: f32| {
+        center_xz + Vec3::new(0.0, base_y, 0.0) + rot_y(Vec3::new(x, y, z), yaw)
+    };
+    let uv = |p: Vec3| [p.x * 0.3, p.z * 0.3];
+    let left_hint = rot_y(Vec3::new(-ridge_h, half_w, 0.0), yaw);
+    let right_hint = rot_y(Vec3::new(ridge_h, half_w, 0.0), yaw);
+    let left_y = |x: f32| ridge_h * (x + half_w) / half_w;
+    let right_y = |x: f32| ridge_h * (1.0 - x / half_w);
+    for s in 0..stripes {
+        let xa = -half_w + 2.0 * half_w * s as f32 / stripes as f32;
+        let xb = -half_w + 2.0 * half_w * (s + 1) as f32 / stripes as f32;
+        let layer = if s % 2 == 0 { roof_a } else { roof_b };
+        let left_p = [
+            t(xa, left_y(xa), -half_d),
+            t(xa, left_y(xa), half_d),
+            t(xb, left_y(xb), half_d),
+            t(xb, left_y(xb), -half_d),
+        ];
+        push_quad_hinted(
+            world_mesh,
+            cube_verts,
+            left_p,
+            left_p.map(uv),
+            layer,
+            left_hint,
+        );
+        let right_p = [
+            t(xa, right_y(xa), -half_d),
+            t(xb, right_y(xb), -half_d),
+            t(xb, right_y(xb), half_d),
+            t(xa, right_y(xa), half_d),
+        ];
+        push_quad_hinted(
+            world_mesh,
+            cube_verts,
+            right_p,
+            right_p.map(uv),
+            layer,
+            right_hint,
+        );
+    }
+    let l0 = t(-half_w, 0.0, -half_d);
+    let l1 = t(-half_w, 0.0, half_d);
+    let r0 = t(half_w, 0.0, -half_d);
+    let r1 = t(half_w, 0.0, half_d);
+    let b0 = t(0.0, ridge_h, -half_d);
+    let b1 = t(0.0, ridge_h, half_d);
+    push_triangle_hinted(
+        world_mesh,
+        cube_verts,
+        [l0, b0, r0],
+        [uv(l0), uv(b0), uv(r0)],
+        gable_layer,
+        rot_y(Vec3::new(0.0, 0.0, -1.0), yaw),
+    );
+    push_triangle_hinted(
+        world_mesh,
+        cube_verts,
+        [l1, r1, b1],
+        [uv(l1), uv(r1), uv(b1)],
+        gable_layer,
+        rot_y(Vec3::new(0.0, 0.0, 1.0), yaw),
+    );
+}
+
+/// A free-standing barrel-vaulted tunnel sitting on the terrain: a hollow
+/// masonry shell with open portals, smooth inner/outer arch normals, and a
+/// low plinth along each foot.
+#[allow(clippy::too_many_arguments)]
+fn push_over_ground_tunnel(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    center_xz: Vec3,
+    base_y: f32,
+    yaw: f32,
+    half_len: f32,
+    inner_radius: f32,
+    spring_height: f32,
+    thickness: f32,
+    segments: usize,
+    layer: u32,
+) {
+    let origin = Vec3::new(center_xz.x, base_y, center_xz.z);
+    let local = |x: f32, y: f32, z: f32| origin + rot_y(Vec3::new(x, y, z), yaw);
+    let local_normal = |x: f32, y: f32, z: f32| rot_y(Vec3::new(x, y, z), yaw);
+    let outer_radius = inner_radius + thickness;
+    let z0 = -half_len;
+    let z1 = half_len;
+
+    for i in 0..segments {
+        let a0 = std::f32::consts::PI * i as f32 / segments as f32;
+        let a1 = std::f32::consts::PI * (i + 1) as f32 / segments as f32;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let inner_n0 = local_normal(-c0, -s0, 0.0);
+        let inner_n1 = local_normal(-c1, -s1, 0.0);
+        let outer_n0 = local_normal(c0, s0, 0.0);
+        let outer_n1 = local_normal(c1, s1, 0.0);
+
+        let inner_p = [
+            local(inner_radius * c0, spring_height + inner_radius * s0, z0),
+            local(inner_radius * c0, spring_height + inner_radius * s0, z1),
+            local(inner_radius * c1, spring_height + inner_radius * s1, z1),
+            local(inner_radius * c1, spring_height + inner_radius * s1, z0),
+        ];
+        let inner_uv = [
+            [z0 * 0.35, (spring_height + inner_radius * a0) * 0.35],
+            [z1 * 0.35, (spring_height + inner_radius * a0) * 0.35],
+            [z1 * 0.35, (spring_height + inner_radius * a1) * 0.35],
+            [z0 * 0.35, (spring_height + inner_radius * a1) * 0.35],
+        ];
+        push_quad_normals(
+            world_mesh,
+            cube_verts,
+            inner_p,
+            inner_uv,
+            [inner_n0, inner_n0, inner_n1, inner_n1],
+            layer,
+        );
+
+        let outer_p = [
+            local(outer_radius * c0, spring_height + outer_radius * s0, z0),
+            local(outer_radius * c0, spring_height + outer_radius * s0, z1),
+            local(outer_radius * c1, spring_height + outer_radius * s1, z1),
+            local(outer_radius * c1, spring_height + outer_radius * s1, z0),
+        ];
+        let outer_uv = [
+            [z0 * 0.35, (spring_height + outer_radius * a0) * 0.35],
+            [z1 * 0.35, (spring_height + outer_radius * a0) * 0.35],
+            [z1 * 0.35, (spring_height + outer_radius * a1) * 0.35],
+            [z0 * 0.35, (spring_height + outer_radius * a1) * 0.35],
+        ];
+        push_quad_normals(
+            world_mesh,
+            cube_verts,
+            outer_p,
+            outer_uv,
+            [outer_n0, outer_n0, outer_n1, outer_n1],
+            layer,
+        );
+
+        // The arch thickness shows as a flat ring on each portal.
+        for (z, z_sign) in [(z0, -1.0f32), (z1, 1.0f32)] {
+            let cap_p = [
+                local(inner_radius * c0, spring_height + inner_radius * s0, z),
+                local(inner_radius * c1, spring_height + inner_radius * s1, z),
+                local(outer_radius * c1, spring_height + outer_radius * s1, z),
+                local(outer_radius * c0, spring_height + outer_radius * s0, z),
+            ];
+            let cap_uv = [
+                [
+                    inner_radius * c0 * 0.35,
+                    (spring_height + inner_radius * s0) * 0.35,
+                ],
+                [
+                    inner_radius * c1 * 0.35,
+                    (spring_height + inner_radius * s1) * 0.35,
+                ],
+                [
+                    outer_radius * c1 * 0.35,
+                    (spring_height + outer_radius * s1) * 0.35,
+                ],
+                [
+                    outer_radius * c0 * 0.35,
+                    (spring_height + outer_radius * s0) * 0.35,
+                ],
+            ];
+            push_quad_hinted(
+                world_mesh,
+                cube_verts,
+                cap_p,
+                cap_uv,
+                layer,
+                local_normal(0.0, 0.0, z_sign),
+            );
+        }
+    }
+
+    for side in [-1.0f32, 1.0] {
+        let inner_x = inner_radius * side;
+        let outer_x = outer_radius * side;
+        let inner_n = local_normal(-side, 0.0, 0.0);
+        let outer_n = local_normal(side, 0.0, 0.0);
+        let inner_p = [
+            local(inner_x, 0.0, z0),
+            local(inner_x, 0.0, z1),
+            local(inner_x, spring_height, z1),
+            local(inner_x, spring_height, z0),
+        ];
+        let outer_p = [
+            local(outer_x, 0.0, z0),
+            local(outer_x, 0.0, z1),
+            local(outer_x, spring_height, z1),
+            local(outer_x, spring_height, z0),
+        ];
+        let wall_uv = [
+            [z0 * 0.35, 0.0],
+            [z1 * 0.35, 0.0],
+            [z1 * 0.35, spring_height * 0.35],
+            [z0 * 0.35, spring_height * 0.35],
+        ];
+        push_quad_normals(
+            world_mesh,
+            cube_verts,
+            inner_p,
+            wall_uv,
+            [inner_n; 4],
+            layer,
+        );
+        push_quad_normals(
+            world_mesh,
+            cube_verts,
+            outer_p,
+            wall_uv,
+            [outer_n; 4],
+            layer,
+        );
+
+        for (z, z_sign) in [(z0, -1.0f32), (z1, 1.0f32)] {
+            let cap_p = [
+                local(inner_x, 0.0, z),
+                local(inner_x, spring_height, z),
+                local(outer_x, spring_height, z),
+                local(outer_x, 0.0, z),
+            ];
+            let cap_uv = [
+                [inner_x * 0.35, 0.0],
+                [inner_x * 0.35, spring_height * 0.35],
+                [outer_x * 0.35, spring_height * 0.35],
+                [outer_x * 0.35, 0.0],
+            ];
+            push_quad_hinted(
+                world_mesh,
+                cube_verts,
+                cap_p,
+                cap_uv,
+                layer,
+                local_normal(0.0, 0.0, z_sign),
+            );
+        }
+
+        // Low stone foot along each side, projecting slightly past the portals.
+        let foot_center = local(side * (outer_radius + 0.16), 0.20, 0.0);
+        push_box(
+            world_mesh,
+            cube_verts,
+            foot_center,
+            Vec3::new(0.22, 0.28, half_len + 0.30),
+            yaw,
+            layer,
+            layer,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_well(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    x: f32,
+    z: f32,
+    ground: f32,
+    stone_layer: u32,
+    log_layer: u32,
+    bedrock_layer: u32,
+) {
+    let center = Vec3::new(x, 0.0, z);
+    // The dark central shaft is visible below the raised stone curb.
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        0.58,
+        ground - 0.08,
+        ground + 0.38,
+        10,
+        bedrock_layer,
+    );
+    for k in 0..10 {
+        let a = std::f32::consts::TAU * k as f32 / 10.0;
+        let cx = x + 0.82 * a.cos();
+        let cz = z + 0.82 * a.sin();
+        push_box(
+            world_mesh,
+            cube_verts,
+            Vec3::new(cx, ground + 0.54, cz),
+            Vec3::new(0.23, 0.54, 0.32),
+            a,
+            stone_layer,
+            stone_layer,
+        );
+    }
+    for side in [-1.0f32, 1.0] {
+        push_box(
+            world_mesh,
+            cube_verts,
+            Vec3::new(x + side * 0.98, ground + 1.55, z),
+            Vec3::new(0.09, 1.0, 0.09),
+            0.0,
+            log_layer,
+            log_layer,
+        );
+    }
+    push_box(
+        world_mesh,
+        cube_verts,
+        Vec3::new(x, ground + 2.28, z),
+        Vec3::new(1.05, 0.08, 0.10),
+        0.0,
+        log_layer,
+        log_layer,
+    );
+    push_gable_roof(
+        world_mesh,
+        cube_verts,
+        Vec3::new(x, 0.0, z),
+        ground + 2.35,
+        1.25,
+        0.88,
+        0.55,
+        0.0,
+        log_layer,
+        log_layer,
+    );
+}
+
+fn push_barrel(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    x: f32,
+    z: f32,
+    ground: f32,
+    log_layer: u32,
+    hoop_layer: u32,
+) {
+    let center = Vec3::new(x, 0.0, z);
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        0.34,
+        ground - 0.04,
+        ground + 0.78,
+        10,
+        log_layer,
+    );
+    for y in [ground + 0.12, ground + 0.58] {
+        push_cylinder(
+            world_mesh,
+            cube_verts,
+            center,
+            0.36,
+            y,
+            y + 0.08,
+            10,
+            hoop_layer,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sled(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    x: f32,
+    z: f32,
+    ground: f32,
+    yaw: f32,
+    log_layer: u32,
+    dirt_layer: u32,
+    snow_layer: u32,
+) {
+    let origin = Vec3::new(x, ground, z);
+    let local = |lx: f32, ly: f32, lz: f32| origin + rot_y(Vec3::new(lx, ly, lz), yaw);
+    for side in [-1.0f32, 1.0] {
+        push_box(
+            world_mesh,
+            cube_verts,
+            local(side * 0.53, 0.12, 0.0),
+            Vec3::new(0.085, 0.10, 1.30),
+            yaw,
+            log_layer,
+            log_layer,
+        );
+        push_box(
+            world_mesh,
+            cube_verts,
+            local(side * 0.60, 0.77, 0.0),
+            Vec3::new(0.055, 0.15, 0.98),
+            yaw,
+            log_layer,
+            log_layer,
+        );
+        push_box(
+            world_mesh,
+            cube_verts,
+            local(side * 0.42, 0.75, 1.42),
+            Vec3::new(0.055, 0.07, 0.48),
+            yaw,
+            log_layer,
+            log_layer,
+        );
+    }
+    push_box(
+        world_mesh,
+        cube_verts,
+        local(0.0, 0.52, 0.0),
+        Vec3::new(0.62, 0.12, 1.02),
+        yaw,
+        log_layer,
+        dirt_layer,
+    );
+    for side in [-1.0f32, 1.0] {
+        push_box(
+            world_mesh,
+            cube_verts,
+            local(0.0, 0.77, side * 0.97),
+            Vec3::new(0.59, 0.15, 0.055),
+            yaw,
+            log_layer,
+            log_layer,
+        );
+    }
+    // A small mixed load of crates/sacks on the sled.
+    push_box(
+        world_mesh,
+        cube_verts,
+        local(-0.27, 0.86, -0.30),
+        Vec3::new(0.25, 0.22, 0.25),
+        yaw,
+        dirt_layer,
+        dirt_layer,
+    );
+    push_box(
+        world_mesh,
+        cube_verts,
+        local(0.25, 0.86, 0.26),
+        Vec3::new(0.23, 0.22, 0.27),
+        yaw,
+        snow_layer,
+        snow_layer,
+    );
+    push_box(
+        world_mesh,
+        cube_verts,
+        local(0.02, 1.25, 0.0),
+        Vec3::new(0.19, 0.17, 0.19),
+        yaw + 0.3,
+        dirt_layer,
+        dirt_layer,
+    );
+}
+
+fn push_amphora(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    x: f32,
+    z: f32,
+    ground: f32,
+    body_layer: u32,
+    band_layer: u32,
+) {
+    let center = Vec3::new(x, 0.0, z);
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        0.38,
+        ground - 0.02,
+        ground + 0.82,
+        12,
+        body_layer,
+    );
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        0.55,
+        ground + 0.36,
+        ground + 1.06,
+        12,
+        body_layer,
+    );
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        0.55,
+        ground + 0.93,
+        ground + 0.99,
+        12,
+        band_layer,
+    );
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        0.30,
+        ground + 1.05,
+        ground + 1.38,
+        12,
+        body_layer,
+    );
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        0.40,
+        ground + 1.38,
+        ground + 1.46,
+        12,
+        band_layer,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_painted_cistern(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    x: f32,
+    z: f32,
+    ground: f32,
+    stone_layer: u32,
+    azure_layer: u32,
+    terracotta_layer: u32,
+    ochre_layer: u32,
+    snow_layer: u32,
+) {
+    let center = Vec3::new(x, 0.0, z);
+    for k in 0..4 {
+        let a = std::f32::consts::FRAC_PI_2 * k as f32;
+        let cx = x + 1.05 * a.cos();
+        let cz = z + 1.05 * a.sin();
+        push_box(
+            world_mesh,
+            cube_verts,
+            Vec3::new(cx, ground + 1.0, cz),
+            Vec3::new(0.25, 1.08, 0.25),
+            a,
+            stone_layer,
+            stone_layer,
+        );
+    }
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        1.62,
+        ground + 1.78,
+        ground + 1.92,
+        16,
+        terracotta_layer,
+    );
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        1.5,
+        ground + 1.9,
+        ground + 4.2,
+        16,
+        azure_layer,
+    );
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        1.56,
+        ground + 2.2,
+        ground + 2.33,
+        16,
+        ochre_layer,
+    );
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        1.56,
+        ground + 3.55,
+        ground + 3.68,
+        16,
+        ochre_layer,
+    );
+    push_cone(
+        world_mesh,
+        cube_verts,
+        center,
+        1.85,
+        ground + 4.2,
+        ground + 5.05,
+        16,
+        terracotta_layer,
+    );
+    push_cylinder(
+        world_mesh,
+        cube_verts,
+        center,
+        0.11,
+        ground + 5.0,
+        ground + 5.55,
+        6,
+        ochre_layer,
+    );
+    push_octahedron(
+        world_mesh,
+        cube_verts,
+        Vec3::new(x, ground + 5.72, z),
+        Vec3::new(0.22, 0.28, 0.22),
+        0.0,
+        snow_layer,
     );
 }
 
@@ -975,6 +1605,12 @@ pub fn generate(seed: u64) -> TrimeshData {
     let snow_layer = block_layer(blocks::SNOW, 2).unwrap();
     let leaves_layer = block_layer(blocks::LEAVES, 0).unwrap();
     let dirt_layer = block_layer(blocks::DIRT, 0).unwrap();
+    let bedrock_layer = block_layer(blocks::BEDROCK, 0).unwrap();
+    let vermilion_layer = block_layer(blocks::VERMILION, 0).unwrap();
+    let ochre_layer = block_layer(blocks::OCHRE, 0).unwrap();
+    let azure_layer = block_layer(blocks::AZURE, 0).unwrap();
+    let cream_layer = block_layer(blocks::CREAM, 0).unwrap();
+    let terracotta_layer = block_layer(blocks::TERRACOTTA, 0).unwrap();
 
     let houses: [(f32, f32); 8] = [
         (48.0, 62.0),
@@ -1136,8 +1772,8 @@ pub fn generate(seed: u64) -> TrimeshData {
         2.05,
         1.1,
         0.0,
-        leaves_layer,
-        log_layer,
+        terracotta_layer,
+        ochre_layer,
     );
     push_box(
         &mut world_mesh,
@@ -1218,6 +1854,240 @@ pub fn generate(seed: u64) -> TrimeshData {
         1.45,
         dirt_layer,
     );
+
+    // An over-ground barrel-vault tunnel carries the road just north of the
+    // gatehouse. It is a hollow masonry shell sitting on the terrain rather
+    // than a cut into it; its axis follows the road tangent so the road runs
+    // through the open portals.
+    let tunnel_z = 66.7f32;
+    let tunnel_x = 64.0 + 4.0 * (tunnel_z * 0.09).sin();
+    let tunnel_yaw = (4.0 * 0.09 * (tunnel_z * 0.09).cos()).atan2(1.0);
+    push_over_ground_tunnel(
+        &mut world_mesh,
+        &mut cube_verts,
+        Vec3::new(tunnel_x, 0.0, tunnel_z),
+        height_at(tunnel_x, tunnel_z) - 0.05,
+        tunnel_yaw,
+        3.8,
+        1.55,
+        1.35,
+        0.34,
+        14,
+        stone_layer,
+    );
+
+    // Non-green village props: a stone-and-timber well, a loaded wooden sled,
+    // snow-capped stone waymarkers at the tunnel approach, and crates/barrels
+    // clustered by the market and the tunnel's east portal.
+    let mut props = 0usize;
+    let well_x = 69.0f32;
+    let well_z = 76.5f32;
+    push_well(
+        &mut world_mesh,
+        &mut cube_verts,
+        well_x,
+        well_z,
+        height_at(well_x, well_z),
+        stone_layer,
+        log_layer,
+        bedrock_layer,
+    );
+    props += 1;
+
+    let sled_x = 67.4f32;
+    let sled_z = 60.6f32;
+    push_sled(
+        &mut world_mesh,
+        &mut cube_verts,
+        sled_x,
+        sled_z,
+        height_at(sled_x, sled_z),
+        0.35,
+        log_layer,
+        dirt_layer,
+        snow_layer,
+    );
+    props += 1;
+
+    for &(marker_x, marker_z) in &[(59.2f32, 61.6f32), (63.9, 61.6)] {
+        let g = height_at(marker_x, marker_z);
+        push_box(
+            &mut world_mesh,
+            &mut cube_verts,
+            Vec3::new(marker_x, g + 0.65, marker_z),
+            Vec3::new(0.22, 0.68, 0.22),
+            0.15,
+            stone_layer,
+            stone_layer,
+        );
+        push_cone(
+            &mut world_mesh,
+            &mut cube_verts,
+            Vec3::new(marker_x, 0.0, marker_z),
+            0.31,
+            g + 1.33,
+            g + 1.82,
+            4,
+            snow_layer,
+        );
+        props += 1;
+    }
+
+    for &(cx, cz, half, yaw, lift, layer) in &[
+        (77.25f32, 64.55f32, 0.42f32, 0.18f32, 0.0f32, log_layer),
+        (78.15, 64.85, 0.32, -0.20, 0.0, log_layer),
+        (77.30, 64.60, 0.28, 0.40, 0.84, snow_layer),
+        (65.45, 63.85, 0.34, 0.30, 0.0, log_layer),
+        (66.05, 64.25, 0.26, -0.25, 0.0, log_layer),
+    ] {
+        let g = height_at(cx, cz);
+        push_box(
+            &mut world_mesh,
+            &mut cube_verts,
+            Vec3::new(cx, g + lift + half, cz),
+            Vec3::new(half, half, half),
+            yaw,
+            layer,
+            layer,
+        );
+        props += 1;
+    }
+
+    for &(bx, bz) in &[
+        (65.25f32, 65.25f32),
+        (65.65, 65.85),
+        (79.35, 66.95),
+        (79.95, 67.45),
+    ] {
+        push_barrel(
+            &mut world_mesh,
+            &mut cube_verts,
+            bx,
+            bz,
+            height_at(bx, bz),
+            log_layer,
+            stone_layer,
+        );
+        props += 1;
+    }
+
+    // Large colored, non-green landmarks: a red/cream striped market canopy
+    // with terracotta amphorae, a tall azure-painted cistern, and painted
+    // banners along the curtain wall. The pavilion roof was recolored to
+    // terracotta above as well, so the clearing has broad warm/cool albedo
+    // surfaces for GI to bounce instead of mostly green foliage.
+    let tent_x = 69.2f32;
+    let tent_z = 71.9f32;
+    let tent_yaw = 0.12f32;
+    let tent_g = height_at(tent_x, tent_z);
+    let tent_origin = Vec3::new(tent_x, 0.0, tent_z);
+    for sx in [-1.0f32, 1.0] {
+        for sz in [-1.0f32, 1.0] {
+            let pxz = tent_origin + rot_y(Vec3::new(sx * 2.75, 0.0, sz * 1.8), tent_yaw);
+            push_box(
+                &mut world_mesh,
+                &mut cube_verts,
+                Vec3::new(pxz.x, tent_g + 1.35, pxz.z),
+                Vec3::new(0.10, 1.45, 0.10),
+                tent_yaw,
+                log_layer,
+                log_layer,
+            );
+        }
+    }
+    push_striped_gable_roof(
+        &mut world_mesh,
+        &mut cube_verts,
+        tent_origin,
+        tent_g + 2.65,
+        2.95,
+        2.0,
+        1.25,
+        tent_yaw,
+        8,
+        vermilion_layer,
+        cream_layer,
+        ochre_layer,
+    );
+    push_box(
+        &mut world_mesh,
+        &mut cube_verts,
+        Vec3::new(tent_x, tent_g + 0.55, tent_z),
+        Vec3::new(1.2, 0.45, 0.5),
+        tent_yaw,
+        log_layer,
+        log_layer,
+    );
+    for &(lx, lz, body_layer, band_layer) in &[
+        (-2.25f32, 1.15f32, terracotta_layer, ochre_layer),
+        (2.15, 1.1, terracotta_layer, cream_layer),
+    ] {
+        let pos = tent_origin + rot_y(Vec3::new(lx, 0.0, lz), tent_yaw);
+        push_amphora(
+            &mut world_mesh,
+            &mut cube_verts,
+            pos.x,
+            pos.z,
+            height_at(pos.x, pos.z),
+            body_layer,
+            band_layer,
+        );
+        props += 1;
+    }
+    props += 1; // striped canopy
+
+    let cistern_x = 81.5f32;
+    let cistern_z = 64.8f32;
+    push_painted_cistern(
+        &mut world_mesh,
+        &mut cube_verts,
+        cistern_x,
+        cistern_z,
+        height_at(cistern_x, cistern_z),
+        stone_layer,
+        azure_layer,
+        terracotta_layer,
+        ochre_layer,
+        snow_layer,
+    );
+    props += 1;
+
+    for &(bx, main_layer, band_layer) in &[
+        (44.0f32, vermilion_layer, ochre_layer),
+        (51.0, azure_layer, cream_layer),
+        (69.0, azure_layer, ochre_layer),
+        (77.0, vermilion_layer, cream_layer),
+    ] {
+        let g = height_at(bx, 55.0);
+        push_box(
+            &mut world_mesh,
+            &mut cube_verts,
+            Vec3::new(bx, g + 3.75, 54.44),
+            Vec3::new(0.58, 1.15, 0.035),
+            0.0,
+            main_layer,
+            main_layer,
+        );
+        push_box(
+            &mut world_mesh,
+            &mut cube_verts,
+            Vec3::new(bx, g + 4.35, 54.39),
+            Vec3::new(0.62, 0.18, 0.035),
+            0.0,
+            band_layer,
+            band_layer,
+        );
+        push_box(
+            &mut world_mesh,
+            &mut cube_verts,
+            Vec3::new(bx, g + 3.35, 54.39),
+            Vec3::new(0.20, 0.20, 0.035),
+            0.0,
+            band_layer,
+            band_layer,
+        );
+        props += 1;
+    }
 
     // A fenced paddock east of the village.
     let fence: [(f32, f32); 4] = [(84.0, 56.0), (97.0, 56.0), (97.0, 69.0), (84.0, 69.0)];
@@ -1422,5 +2292,6 @@ pub fn generate(seed: u64) -> TrimeshData {
         houses: houses.len(),
         trees,
         rocks,
+        props,
     }
 }

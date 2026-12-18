@@ -11,6 +11,11 @@ pub const SNOW: u8 = 5;
 pub const LOG: u8 = 6;
 pub const LEAVES: u8 = 7;
 pub const BEDROCK: u8 = 8;
+pub const VERMILION: u8 = 9;
+pub const OCHRE: u8 = 10;
+pub const AZURE: u8 = 11;
+pub const CREAM: u8 = 12;
+pub const TERRACOTTA: u8 = 13;
 
 pub const FACE_PX: usize = 0;
 pub const FACE_NX: usize = 1;
@@ -30,7 +35,12 @@ pub const L_LOG_SIDE: u32 = 6;
 pub const L_LOG_TOP: u32 = 7;
 pub const L_LEAVES: u32 = 8;
 pub const L_BEDROCK: u32 = 9;
-pub const LAYER_COUNT: u32 = 10;
+pub const L_VERMILION: u32 = 11;
+pub const L_OCHRE: u32 = 12;
+pub const L_AZURE: u32 = 13;
+pub const L_CREAM: u32 = 14;
+pub const L_TERRACOTTA: u32 = 15;
+pub const LAYER_COUNT: u32 = 16;
 /// Synthetic vertex-layer id for the reflective water surface. It is not a
 /// texture-atlas layer; world.frag branches on it before sampling the atlas.
 pub const WATER_LAYER: u32 = 10;
@@ -59,6 +69,11 @@ pub fn block_layer(block: u8, face: usize) -> Option<u32> {
         },
         LEAVES => L_LEAVES,
         BEDROCK => L_BEDROCK,
+        VERMILION => L_VERMILION,
+        OCHRE => L_OCHRE,
+        AZURE => L_AZURE,
+        CREAM => L_CREAM,
+        TERRACOTTA => L_TERRACOTTA,
         _ => return None,
     };
     Some(layer)
@@ -212,6 +227,61 @@ fn pixel(layer: u32, x: usize, y: usize) -> [u8; 4] {
             let v = 0.05 + coarse * 0.10 + (r > 0.8) as i32 as f32 * 0.10;
             [v, v, v * 1.05]
         }
+        L_VERMILION => {
+            let weave = 0.88 + 0.12 * (((x / 2 + y / 2) & 1) as f32);
+            scale3(
+                mix3(
+                    [0.55, 0.065, 0.035],
+                    [0.80, 0.17, 0.075],
+                    coarse * 0.7 + r * 0.3,
+                ),
+                weave,
+            )
+        }
+        L_OCHRE => {
+            let weave = 0.90 + 0.10 * (((x / 2 + y / 2) & 1) as f32);
+            scale3(
+                mix3(
+                    [0.70, 0.43, 0.045],
+                    [0.92, 0.66, 0.12],
+                    coarse * 0.65 + r * 0.35,
+                ),
+                weave,
+            )
+        }
+        L_AZURE => {
+            let weave = 0.90 + 0.10 * (((x / 2 + y / 2) & 1) as f32);
+            scale3(
+                mix3(
+                    [0.045, 0.23, 0.46],
+                    [0.12, 0.43, 0.70],
+                    coarse * 0.65 + r * 0.35,
+                ),
+                weave,
+            )
+        }
+        L_CREAM => {
+            let weave = 0.93 + 0.07 * (((x / 2 + y / 2) & 1) as f32);
+            scale3(
+                mix3(
+                    [0.68, 0.62, 0.48],
+                    [0.88, 0.83, 0.68],
+                    coarse * 0.6 + r * 0.4,
+                ),
+                weave,
+            )
+        }
+        L_TERRACOTTA => {
+            let row = if (y / 4) & 1 == 0 { 0.94 } else { 1.05 };
+            scale3(
+                mix3(
+                    [0.47, 0.17, 0.06],
+                    [0.73, 0.33, 0.125],
+                    coarse * 0.6 + r * 0.4,
+                ),
+                row * (0.93 + fine * 0.12),
+            )
+        }
         _ => [1.0, 0.0, 1.0],
     };
 
@@ -252,6 +322,8 @@ mod tests {
         assert_eq!(block_layer(GRASS, FACE_PX), Some(L_GRASS_SIDE));
         assert_eq!(block_layer(GRASS, FACE_NY), Some(L_DIRT));
         assert_eq!(block_layer(LOG, FACE_PY), Some(L_LOG_TOP));
+        assert_eq!(block_layer(VERMILION, FACE_PX), Some(L_VERMILION));
+        assert_eq!(block_layer(TERRACOTTA, FACE_PY), Some(L_TERRACOTTA));
         assert_eq!(block_layer(AIR, FACE_PY), None);
     }
 

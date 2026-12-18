@@ -3656,11 +3656,12 @@ fn generate_trimesh_data() -> WorldData {
     let scene = trimesh_scene::generate(SEED);
     let nonempty = scene.ranges.iter().filter(|r| r.count > 0).count();
     println!(
-        "trimesh scene: {} triangles ({} houses, {} trees, {} rocks, {} abstract tori), {} impostor vertices, {} non-empty metacubes, generated in {:.2?}",
+        "trimesh scene: {} triangles ({} houses, {} trees, {} rocks, {} props, {} abstract tori), {} impostor vertices, {} non-empty metacubes, generated in {:.2?}",
         scene.triangles,
         scene.houses,
         scene.trees,
         scene.rocks,
+        scene.props,
         scene.tori,
         scene.impostor_mesh.len(),
         nonempty,

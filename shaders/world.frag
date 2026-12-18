@@ -144,7 +144,7 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
 }
 
 void main() {
-    bool isWater = v_layer > 9.5; // blocks::WATER_LAYER
+    bool isWater = int(v_layer + 0.5) == 10; // blocks::WATER_LAYER
 #ifdef WATER_ONLY
     if (!isWater) discard;
     const bool shadeWater = true;
