@@ -448,6 +448,17 @@ fn push_gable_roof(
         roof_layer,
         right_hint,
     );
+    // Close the triangular prism with a flat eave-level ceiling. Without this
+    // the single top slopes let sun/GI rays enter from below and make the roof
+    // behave like a translucent green filter.
+    push_quad_hinted(
+        world_mesh,
+        cube_verts,
+        [l0, r0, r1, l1],
+        [uv(l0), uv(r0), uv(r1), uv(l1)],
+        gable_layer,
+        rot_y(Vec3::new(0.0, -1.0, 0.0), yaw),
+    );
     push_triangle_hinted(
         world_mesh,
         cube_verts,
@@ -528,6 +539,14 @@ fn push_striped_gable_roof(
     let r1 = t(half_w, 0.0, half_d);
     let b0 = t(0.0, ridge_h, -half_d);
     let b1 = t(0.0, ridge_h, half_d);
+    push_quad_hinted(
+        world_mesh,
+        cube_verts,
+        [l0, r0, r1, l1],
+        [uv(l0), uv(r0), uv(r1), uv(l1)],
+        gable_layer,
+        rot_y(Vec3::new(0.0, -1.0, 0.0), yaw),
+    );
     push_triangle_hinted(
         world_mesh,
         cube_verts,
@@ -697,6 +716,26 @@ fn push_over_ground_tunnel(
             wall_uv,
             [outer_n; 4],
             layer,
+        );
+        let bottom_p = [
+            local(inner_x, 0.0, z0),
+            local(outer_x, 0.0, z0),
+            local(outer_x, 0.0, z1),
+            local(inner_x, 0.0, z1),
+        ];
+        let bottom_uv = [
+            [inner_x * 0.35, z0 * 0.35],
+            [outer_x * 0.35, z0 * 0.35],
+            [outer_x * 0.35, z1 * 0.35],
+            [inner_x * 0.35, z1 * 0.35],
+        ];
+        push_quad_hinted(
+            world_mesh,
+            cube_verts,
+            bottom_p,
+            bottom_uv,
+            layer,
+            local_normal(0.0, -1.0, 0.0),
         );
 
         for (z, z_sign) in [(z0, -1.0f32), (z1, 1.0f32)] {
@@ -1139,6 +1178,22 @@ fn push_beam(
             mid,
         );
     }
+    for (end, hint) in [(a, -axis), (b, axis)] {
+        let p = [end + offs[0], end + offs[1], end + offs[2], end + offs[3]];
+        push_quad_hinted(
+            world_mesh,
+            cube_verts,
+            p,
+            [
+                [p[0].x * 0.35, p[0].y * 0.35],
+                [p[1].x * 0.35, p[1].y * 0.35],
+                [p[2].x * 0.35, p[2].y * 0.35],
+                [p[3].x * 0.35, p[3].y * 0.35],
+            ],
+            layer,
+            hint,
+        );
+    }
 }
 
 fn push_octahedron(
@@ -1217,6 +1272,41 @@ fn push_cylinder(
             layer,
         );
     }
+    let cap_uv = |p: Vec3| [p.x * 0.35 + p.z * 0.35, p.z * 0.35];
+    for i in 0..sides {
+        let a0 = i as f32 * std::f32::consts::TAU / sides as f32;
+        let a1 = (i + 1) as f32 * std::f32::consts::TAU / sides as f32;
+        let b0 = Vec3::new(
+            center_xz.x + radius * a0.cos(),
+            y0,
+            center_xz.z + radius * a0.sin(),
+        );
+        let b1 = Vec3::new(
+            center_xz.x + radius * a1.cos(),
+            y0,
+            center_xz.z + radius * a1.sin(),
+        );
+        let t0 = Vec3::new(b0.x, y1, b0.z);
+        let t1 = Vec3::new(b1.x, y1, b1.z);
+        let bc = Vec3::new(center_xz.x, y0, center_xz.z);
+        let tc = Vec3::new(center_xz.x, y1, center_xz.z);
+        push_triangle_hinted(
+            world_mesh,
+            cube_verts,
+            [bc, b0, b1],
+            [cap_uv(bc), cap_uv(b0), cap_uv(b1)],
+            layer,
+            Vec3::new(0.0, -1.0, 0.0),
+        );
+        push_triangle_hinted(
+            world_mesh,
+            cube_verts,
+            [tc, t0, t1],
+            [cap_uv(tc), cap_uv(t0), cap_uv(t1)],
+            layer,
+            Vec3::Y,
+        );
+    }
 }
 
 fn push_cone(
@@ -1254,6 +1344,30 @@ fn push_cone(
             [uv(p0), uv(p1), uv(apex)],
             [n0, n1, Vec3::Y],
             layer,
+        );
+    }
+    let center_base = Vec3::new(center_xz.x, y0, center_xz.z);
+    let base_uv = |p: Vec3| [p.x * 0.35 + p.z * 0.35, p.z * 0.35];
+    for i in 0..sides {
+        let a0 = i as f32 * std::f32::consts::TAU / sides as f32;
+        let a1 = (i + 1) as f32 * std::f32::consts::TAU / sides as f32;
+        let p0 = Vec3::new(
+            center_xz.x + radius * a0.cos(),
+            y0,
+            center_xz.z + radius * a0.sin(),
+        );
+        let p1 = Vec3::new(
+            center_xz.x + radius * a1.cos(),
+            y0,
+            center_xz.z + radius * a1.sin(),
+        );
+        push_triangle_hinted(
+            world_mesh,
+            cube_verts,
+            [center_base, p0, p1],
+            [base_uv(center_base), base_uv(p0), base_uv(p1)],
+            layer,
+            Vec3::new(0.0, -1.0, 0.0),
         );
     }
 }
@@ -1631,8 +1745,8 @@ pub fn generate(seed: u64) -> TrimeshData {
         let yaw = (64.0 - cx).atan2(70.0 - cz);
         let roof_layer = match k % 3 {
             0 => snow_layer,
-            1 => leaves_layer,
-            _ => log_layer,
+            1 => terracotta_layer,
+            _ => ochre_layer,
         };
         let wall_layer = if k % 4 == 0 { log_layer } else { stone_layer };
         push_house(
