@@ -48,6 +48,9 @@ const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 const TARGET_COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const TARGET_DEPTH_FORMAT: vk::Format = vk::Format::R32_SFLOAT;
 const GI_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+/// Linear HDR scene color; tonemapping and gamma happen only in the final
+/// presentation shader, after all linear-space alpha blending.
+const HDR_SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const CASCADE_COUNT: usize = 4;
 const SHADOW_MAP_SIZE: u32 = 2048;
 const SHADOW_FAR: f32 = 240.0;
@@ -806,6 +809,9 @@ struct Swapchain {
     depth_image: vk::Image,
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
+    hdr_image: vk::Image,
+    hdr_memory: vk::DeviceMemory,
+    hdr_view: vk::ImageView,
     render_finished: Vec<vk::Semaphore>,
 }
 
@@ -972,6 +978,27 @@ unsafe fn create_swapchain(
         0,
         1,
     )?;
+    let (hdr_image, hdr_memory) = core.create_image(
+        vk::ImageType::TYPE_2D,
+        HDR_SCENE_FORMAT,
+        vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        },
+        1,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageTiling::OPTIMAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let hdr_view = core.create_image_view(
+        hdr_image,
+        vk::ImageViewType::TYPE_2D,
+        HDR_SCENE_FORMAT,
+        vk::ImageAspectFlags::COLOR,
+        0,
+        1,
+    )?;
 
     let mut render_finished = Vec::with_capacity(images.len());
     for _ in 0..images.len() {
@@ -1010,6 +1037,9 @@ unsafe fn create_swapchain(
         depth_image,
         depth_memory,
         depth_view,
+        hdr_image,
+        hdr_memory,
+        hdr_view,
         render_finished,
     })
 }
@@ -1025,6 +1055,13 @@ impl Swapchain {
         if self.depth_image != vk::Image::null() {
             core.device.destroy_image(self.depth_image, None);
             core.device.free_memory(self.depth_memory, None);
+        }
+        if self.hdr_view != vk::ImageView::null() {
+            core.device.destroy_image_view(self.hdr_view, None);
+        }
+        if self.hdr_image != vk::Image::null() {
+            core.device.destroy_image(self.hdr_image, None);
+            core.device.free_memory(self.hdr_memory, None);
         }
         for &v in &self.views {
             core.device.destroy_image_view(v, None);
@@ -2460,6 +2497,11 @@ struct GraphicsResources {
     hud_pipeline: vk::Pipeline,
     /// Depth-only world pass for the cascaded shadow map.
     shadow_pipeline: vk::Pipeline,
+    /// Linear HDR scene -> tonemapped/gamma-encoded presentation target.
+    tonemap_pipeline: vk::Pipeline,
+    tonemap_pipeline_layout: vk::PipelineLayout,
+    tonemap_set_layout: vk::DescriptorSetLayout,
+    tonemap_set: vk::DescriptorSet,
     /// Indexed [frame slot][GI history set to read].
     sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
 }
@@ -2473,6 +2515,7 @@ unsafe fn create_graphics_resources(
     impostor: &ImpostorResources,
     gi: &GiResources,
     shadow: &ShadowResources,
+    hdr_view: vk::ImageView,
 ) -> Result<GraphicsResources, String> {
     let gfx_layouts = [gfx_set_layout];
     let push_range = vk::PushConstantRange::default()
@@ -2488,7 +2531,43 @@ unsafe fn create_graphics_resources(
         "create graphics pipeline layout"
     );
 
+    let tonemap_bindings = [binding(
+        0,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        vk::ShaderStageFlags::FRAGMENT,
+    )];
+    let tonemap_set_layout = create_set_layout(&core.device, &tonemap_bindings)?;
+    let tonemap_set_layouts = [tonemap_set_layout];
+    let tonemap_pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&tonemap_set_layouts);
+    let tonemap_pipeline_layout = vk_try!(
+        core.device.create_pipeline_layout(&tonemap_pl_info, None),
+        "create tonemap pipeline layout"
+    );
+    let tonemap_set = allocate_sets(&core.device, pool, tonemap_set_layout, 1)?[0];
+    write_sampler_descriptor(
+        &core.device,
+        tonemap_set,
+        0,
+        hdr_view,
+        core.sampler,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+
     let color_formats = [swapchain_format];
+    let tonemap_pipeline = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_frag.spv")),
+            vertex_bindings: &[],
+            vertex_attributes: &[],
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: false,
+            blend: false,
+            layout: tonemap_pipeline_layout,
+        },
+    )?;
     let sky_pipeline = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
@@ -2712,6 +2791,10 @@ unsafe fn create_graphics_resources(
         billboard_pipeline,
         hud_pipeline,
         shadow_pipeline,
+        tonemap_pipeline,
+        tonemap_pipeline_layout,
+        tonemap_set_layout,
+        tonemap_set,
         sets,
     })
 }
@@ -2910,6 +2993,7 @@ unsafe fn create_render_assets(
     core: &VkCore,
     data: &WorldData,
     target_format: vk::Format,
+    hdr_view: vk::ImageView,
 ) -> Result<RenderAssets, String> {
     let pool = create_descriptor_pool(&core.device)?;
     let gfx_set_layout = create_gfx_set_layout(&core.device)?;
@@ -2933,6 +3017,7 @@ unsafe fn create_render_assets(
         &impostor,
         &gi,
         &shadow,
+        hdr_view,
     )?;
     let gi_mib = (2.0 * 4.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
     println!(
@@ -2997,6 +3082,9 @@ struct HeadlessTarget {
     depth_image: vk::Image,
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
+    hdr_image: vk::Image,
+    hdr_memory: vk::DeviceMemory,
+    hdr_view: vk::ImageView,
 }
 
 // ---- Debug impostor billboards ---------------------------------------------
@@ -3422,7 +3510,7 @@ impl Renderer {
             println!("gpu: {}", core.device_name);
             let swapchain =
                 create_swapchain(&core, requested_width.max(1), requested_height.max(1), true)?;
-            let assets = create_render_assets(&core, &data, swapchain.format)?;
+            let assets = create_render_assets(&core, &data, swapchain.format, swapchain.hdr_view)?;
             let (image_available, in_flight, command_buffers) = create_frame_sync(&core)?;
             let billboards = create_billboards(&core)?;
             let hud = create_hud(&core)?;
@@ -3479,7 +3567,6 @@ impl Renderer {
         unsafe {
             let core = VkCore::new(None)?;
             println!("gpu (headless): {}", core.device_name);
-            let assets = create_render_assets(&core, &data, format)?;
             let extent = vk::Extent3D {
                 width,
                 height,
@@ -3519,6 +3606,24 @@ impl Renderer {
                 0,
                 1,
             )?;
+            let (hdr_image, hdr_memory) = core.create_image(
+                vk::ImageType::TYPE_2D,
+                HDR_SCENE_FORMAT,
+                extent,
+                1,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageTiling::OPTIMAL,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
+            let hdr_view = core.create_image_view(
+                hdr_image,
+                vk::ImageViewType::TYPE_2D,
+                HDR_SCENE_FORMAT,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+            )?;
+            let assets = create_render_assets(&core, &data, format, hdr_view)?;
             let (image_available, in_flight, command_buffers) = create_frame_sync(&core)?;
             let billboards = create_billboards(&core)?;
             core.one_time(|device, cb| {
@@ -3552,6 +3657,9 @@ impl Renderer {
                     depth_image,
                     depth_memory,
                     depth_view,
+                    hdr_image,
+                    hdr_memory,
+                    hdr_view,
                 }),
                 scene: assets.scene,
                 impostor: assets.impostor,
@@ -4054,6 +4162,8 @@ impl Renderer {
         cb: vk::CommandBuffer,
         color_view: vk::ImageView,
         depth_view: vk::ImageView,
+        hdr_image: vk::Image,
+        hdr_view: vk::ImageView,
         extent: vk::Extent2D,
         gfx_set: vk::DescriptorSet,
         impostor_debug: bool,
@@ -4076,7 +4186,7 @@ impl Renderer {
             extent,
         };
         let color_attachments = [vk::RenderingAttachmentInfo::default()
-            .image_view(color_view)
+            .image_view(hdr_view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -4104,6 +4214,19 @@ impl Renderer {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent,
         };
+
+        barrier_image(
+            dev,
+            cb,
+            hdr_image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
 
         dev.cmd_begin_rendering(cb, &rendering_info);
         dev.cmd_set_viewport(cb, 0, &[viewport]);
@@ -4142,10 +4265,67 @@ impl Renderer {
             dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
         }
 
+        dev.cmd_end_rendering(cb);
+
+        barrier_image(
+            dev,
+            cb,
+            hdr_image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_READ,
+        );
+
+        let final_color_attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(color_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(clear_color)];
+        let final_depth_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(depth_view)
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE);
+        let final_rendering_info = vk::RenderingInfo::default()
+            .render_area(render_area)
+            .layer_count(1)
+            .color_attachments(&final_color_attachments)
+            .depth_attachment(&final_depth_attachment);
+        dev.cmd_begin_rendering(cb, &final_rendering_info);
+        dev.cmd_set_viewport(cb, 0, &[viewport]);
+        dev.cmd_set_scissor(cb, 0, &[scissor]);
+        dev.cmd_bind_pipeline(
+            cb,
+            vk::PipelineBindPoint::GRAPHICS,
+            self.gfx.tonemap_pipeline,
+        );
+        dev.cmd_bind_descriptor_sets(
+            cb,
+            vk::PipelineBindPoint::GRAPHICS,
+            self.gfx.tonemap_pipeline_layout,
+            0,
+            &[self.gfx.tonemap_set],
+            &[],
+        );
+        dev.cmd_draw(cb, 3, 1, 0, 0);
+
         if let Some(hud) = &self.hud {
             let count = hud.counts[frame_slot];
             if count > 0 {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.gfx.hud_pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gfx.pipeline_layout,
+                    0,
+                    &[gfx_set],
+                    &[],
+                );
                 dev.cmd_bind_vertex_buffers(cb, 0, &[hud.buffers[frame_slot]], &[0]);
                 dev.cmd_draw(cb, count, 1, 0, 0);
             }
@@ -4175,6 +4355,14 @@ impl Renderer {
                 old_format, new_swapchain.format
             ));
         }
+        write_sampler_descriptor(
+            &self.core.device,
+            self.gfx.tonemap_set,
+            0,
+            new_swapchain.hdr_view,
+            self.core.sampler,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
         self.swapchain = Some(new_swapchain);
         self.swapchain_dirty = false;
         Ok(())
@@ -4312,12 +4500,14 @@ impl Renderer {
             (None, None)
         };
 
-        let (color_image, color_view, depth_view, render_finished) = {
+        let (color_image, color_view, depth_view, hdr_image, hdr_view, render_finished) = {
             let sc = self.swapchain.as_ref().unwrap();
             (
                 sc.images[image_index],
                 sc.views[image_index],
                 sc.depth_view,
+                sc.hdr_image,
+                sc.hdr_view,
                 sc.render_finished[image_index],
             )
         };
@@ -4370,6 +4560,8 @@ impl Renderer {
             cb,
             color_view,
             depth_view,
+            hdr_image,
+            hdr_view,
             swapchain_extent,
             gfx_set,
             self.impostor_debug,
@@ -4537,6 +4729,8 @@ impl Renderer {
         let color_image = target.color_image;
         let color_view = target.color_view;
         let depth_view = target.depth_view;
+        let hdr_image = target.hdr_image;
+        let hdr_view = target.hdr_view;
         let extent = vk::Extent2D { width, height };
 
         let frame_slot = 0usize;
@@ -4633,6 +4827,8 @@ impl Renderer {
             cb,
             color_view,
             depth_view,
+            hdr_image,
+            hdr_view,
             extent,
             gfx_set,
             self.impostor_debug,
@@ -4749,6 +4945,7 @@ impl Drop for Renderer {
                     target.depth_memory,
                     target.depth_view,
                 );
+                destroy_image(dev, target.hdr_image, target.hdr_memory, target.hdr_view);
             }
             for sem in self.image_available {
                 dev.destroy_semaphore(sem, None);
@@ -4762,7 +4959,10 @@ impl Drop for Renderer {
             dev.destroy_pipeline(self.gfx.billboard_pipeline, None);
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
+            dev.destroy_pipeline(self.gfx.tonemap_pipeline, None);
             dev.destroy_pipeline_layout(self.gfx.pipeline_layout, None);
+            dev.destroy_pipeline_layout(self.gfx.tonemap_pipeline_layout, None);
+            dev.destroy_descriptor_set_layout(self.gfx.tonemap_set_layout, None);
             for i in 0..MAX_FRAMES_IN_FLIGHT {
                 dev.unmap_memory(self.billboards.memories[i]);
                 destroy_buffer(dev, self.billboards.buffers[i], self.billboards.memories[i]);

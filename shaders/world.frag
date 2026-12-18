@@ -166,7 +166,5 @@ void main() {
         col = albedo * (direct + indirect);
     }
     col *= u.gi_params.x;
-    col = col / (1.0 + col);
-    col = pow(col, vec3(1.0 / 2.2));
     out_color = vec4(col, outAlpha);
 }

@@ -60,6 +60,8 @@ fn main() {
         ("billboard.frag", "billboard_frag.spv"),
         ("world.vert", "world_vert.spv"),
         ("world.frag", "world_frag.spv"),
+        ("tonemap.vert", "tonemap_vert.spv"),
+        ("tonemap.frag", "tonemap_frag.spv"),
         ("hud.vert", "hud_vert.spv"),
         ("hud.frag", "hud_frag.spv"),
         ("shadow.vert", "shadow_vert.spv"),

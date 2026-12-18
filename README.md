@@ -6,6 +6,8 @@ The world is 128 × 48 × 128 voxels generated with 3D Perlin noise (terrain hei
 
 Lowland columns below sea level are covered by a flat water surface at `SEA_LEVEL + 1`. Water is not part of the voxel grid, but its arbitrary reflection direction is traced by the current GI trace mode's scene raytracer (`traceScene`: I, IX, or DDA) and the hit is shaded with the current lighting mode — no SSR, mirrored camera, or extra ray tracer. The water pass is alpha-blended: after a small absorption-term opacity, the rest of the Fresnel energy transmits to the already-rendered underwater terrain. Press `T` (or `--reflection-dda-debug`) to force the brute-force non-aligned voxel-DDA reflection debug reference instead.
 
+Sky, terrain and transparent water render into a linear `R16G16B16A16_SFLOAT` HDR target, so alpha blending happens in linear light. A final fullscreen `tonemap.frag` pass applies `c / (1 + c)` and the `1/2.2` gamma when writing the UNORM presentation target; the HUD is drawn afterward in display space.
+
 ![Transparent Fresnel water reflection traced with the current GI mode](docs/water.png)
 
 ![Brute-force DDA reflection debug reference for the same water view](docs/water_reflection_dda.png)

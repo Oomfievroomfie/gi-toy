@@ -83,7 +83,5 @@ void main() {
     vec3 ambient = mix(u.sky_horizon.rgb, u.sky_zenith.rgb, 0.5) * 0.65;
     vec3 lit = color * (u.sun_color.rgb * (ndl * 0.55) + ambient);
     lit *= u.gi_params.x;
-    lit = lit / (1.0 + lit);
-    lit = pow(lit, vec3(1.0 / 2.2));
     out_color = vec4(lit, 1.0);
 }
