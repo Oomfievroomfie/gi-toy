@@ -109,13 +109,12 @@ void main() {
 
     // Direct sunlight. GI mode traces shadows through the impostor scene;
     // no-GI DDA-shadows mode traces them through exact voxels; no-GI
-    // unshadowed mode leaves visibility at 1. Clean water is a specular
-    // surface: it does not receive a diffuse cast shadow on the surface
-    // plane. Occlusion of the sun appears only in its reflection ray, which
-    // is shaded by shadeReflectedHit.
+    // unshadowed mode leaves visibility at 1. On water this visibility is
+    // used only by the sun's specular glint below; the water body and world
+    // reflections are not shadowed by the water surface's own visibility.
     float ndl = max(dot(n, sunDir), 0.0);
     float visibility = 1.0;
-    if (!isWater && (gi_enabled || dda_sun_shadows) && ndl > 0.0) {
+    if ((gi_enabled || dda_sun_shadows) && ndl > 0.0) {
         if (u.shadow_params.x > 0.5) {
             visibility = sampleCsm(v_pos, n, ndl);
         } else {
@@ -132,6 +131,7 @@ void main() {
         }
     }
     vec3 direct = u.sun_color.rgb * (ndl * visibility);
+    vec3 unshadowed_direct = u.sun_color.rgb * ndl;
 
     // Indirect light. With GI on this is the trilinearly interpolated probe
     // field. Non-GI mode uses a typical hemisphere ambient gradient instead:
@@ -156,6 +156,7 @@ void main() {
         // viewer's side: upward reflection rays start in the cube above the
         // water, downward rays (underwater view) start in the cube below.
         vec3 reflDir = reflect(-viewDir, n);
+        float ndv = abs(dot(n, viewDir));
         float viewSide = dot(n, viewDir) >= 0.0 ? 1.0 : -1.0;
         vec3 rayOrigin = v_pos + n * (viewSide * 0.05);
         bool reflectionDda = u.gi_params.w > 0.5;
@@ -174,17 +175,30 @@ void main() {
         } else {
             // Schlick uses the unsigned incidence cosine; from below the
             // surface the view vector faces the back side of the normal.
-            float ndv = abs(dot(n, viewDir));
             float f0 = 0.02;
             float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
-            vec3 body = vec3(0.018, 0.060, 0.075) * (direct + indirect);
+            // The sun's specular reflection is a smooth Blinn-Phong glint.
+            // Unlike the world reflection, it is what the surface visibility
+            // above is allowed to shadow.
+            vec3 halfDir = normalize(viewDir + sunDir);
+            float ndh = max(dot(n, halfDir), 0.0);
+            float specPower = 128.0;
+            float specNorm = (specPower + 8.0) / (8.0 * 3.14159265);
+            float specFresnel = f0 + (1.0 - f0)
+                * pow(1.0 - clamp(dot(viewDir, halfDir), 0.0, 1.0), 5.0);
+            float sunGlint = pow(ndh, specPower) * specNorm * ndl
+                * specFresnel * visibility;
+            // Clean water has no diffuse surface shadow. Its tinted body is
+            // driven by unshadowed transmitted sun plus indirect light.
+            vec3 body = vec3(0.018, 0.060, 0.075) * (unshadowed_direct + indirect);
             // A small absorption-term opacity keeps the water tinted while
             // the rest of the Fresnel energy is transmitted from the already
             // rendered underwater terrain through alpha blending.
             float bodyOpacity = 0.22;
             outAlpha = fresnel + (1.0 - fresnel) * bodyOpacity;
-            col = (reflection * fresnel + body * (1.0 - fresnel) * bodyOpacity)
-                / max(outAlpha, 1e-4);
+            col = (reflection * fresnel
+                + body * (1.0 - fresnel) * bodyOpacity
+                + u.sun_color.rgb * sunGlint) / max(outAlpha, 1e-4);
         }
     } else {
         col = albedo * (direct + indirect);
