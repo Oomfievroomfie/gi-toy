@@ -2358,9 +2358,9 @@ struct GiResources {
     images: [[GiImage; 4]; 2],
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
-    update_pipeline: vk::Pipeline,
-    /// Host-visible atomic-max of the max SH change written by the last
-    /// gi_update dispatch. Used to detect actual GI convergence.
+    update_pipeline_34: vk::Pipeline,
+    update_pipeline_26: vk::Pipeline,
+    /// Host-visible convergence statistics written by the last gi_update sweep.
     stats_buffer: vk::Buffer,
     stats_memory: vk::DeviceMemory,
     stats_ptr: *mut u32,
@@ -2490,9 +2490,14 @@ unsafe fn create_gi_resources(
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_copy_comp.spv")),
         pipeline_layout,
     )?;
-    let update_pipeline = create_compute_pipeline(
+    let update_pipeline_34 = create_compute_pipeline(
         &core.device,
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp.spv")),
+        pipeline_layout,
+    )?;
+    let update_pipeline_26 = create_compute_pipeline(
+        &core.device,
+        include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp_26.spv")),
         pipeline_layout,
     )?;
 
@@ -2590,7 +2595,8 @@ unsafe fn create_gi_resources(
         images,
         pipeline_layout,
         copy_pipeline,
-        update_pipeline,
+        update_pipeline_34,
+        update_pipeline_26,
         stats_buffer,
         stats_memory,
         stats_ptr,
@@ -2653,9 +2659,11 @@ unsafe fn cmd_clear_gi_set(device: &Device, cb: vk::CommandBuffer, images: &[GiI
 struct GraphicsResources {
     pipeline_layout: vk::PipelineLayout,
     sky_pipeline: vk::Pipeline,
-    world_pipeline: vk::Pipeline,
+    world_pipeline_34: vk::Pipeline,
+    world_pipeline_26: vk::Pipeline,
     /// Rasterized impostor billboards (debug view).
-    billboard_pipeline: vk::Pipeline,
+    billboard_pipeline_34: vk::Pipeline,
+    billboard_pipeline_26: vk::Pipeline,
     /// Top-left bitmap-font camera/state readout.
     hud_pipeline: vk::Pipeline,
     /// Depth-only world pass for the cascaded shadow map.
@@ -2777,11 +2785,25 @@ unsafe fn create_graphics_resources(
             offset: 32,
         },
     ];
-    let world_pipeline = create_graphics_pipeline(
+    let world_pipeline_34 = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag.spv")),
+            vertex_bindings: &world_bindings,
+            vertex_attributes: &world_attributes,
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: true,
+            layout: pipeline_layout,
+        },
+    )?;
+    let world_pipeline_26 = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_26.spv")),
             vertex_bindings: &world_bindings,
             vertex_attributes: &world_attributes,
             color_formats: &color_formats,
@@ -2817,11 +2839,25 @@ unsafe fn create_graphics_resources(
             offset: 20,
         },
     ];
-    let billboard_pipeline = create_graphics_pipeline(
+    let billboard_pipeline_34 = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_frag.spv")),
+            vertex_bindings: &billboard_bindings,
+            vertex_attributes: &billboard_attributes,
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: false,
+            layout: pipeline_layout,
+        },
+    )?;
+    let billboard_pipeline_26 = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_frag_26.spv")),
             vertex_bindings: &billboard_bindings,
             vertex_attributes: &billboard_attributes,
             color_formats: &color_formats,
@@ -2958,8 +2994,10 @@ unsafe fn create_graphics_resources(
     Ok(GraphicsResources {
         pipeline_layout,
         sky_pipeline,
-        world_pipeline,
-        billboard_pipeline,
+        world_pipeline_34,
+        world_pipeline_26,
+        billboard_pipeline_34,
+        billboard_pipeline_26,
         hud_pipeline,
         shadow_pipeline,
         tonemap_pipeline,
@@ -4213,7 +4251,12 @@ impl Renderer {
         );
 
         // Update the selected probe slices from the old history.
-        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.gi.update_pipeline);
+        let update_pipeline = if self.impostor_view_count == CLASSIC_VIEW_COUNT {
+            self.gi.update_pipeline_26
+        } else {
+            self.gi.update_pipeline_34
+        };
+        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, update_pipeline);
         dev.cmd_bind_descriptor_sets(
             cb,
             vk::PipelineBindPoint::COMPUTE,
@@ -4501,22 +4544,28 @@ impl Renderer {
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.gfx.sky_pipeline);
         dev.cmd_draw(cb, 3, 1, 0, 0);
 
+        let world_pipeline = if self.impostor_view_count == CLASSIC_VIEW_COUNT {
+            self.gfx.world_pipeline_26
+        } else {
+            self.gfx.world_pipeline_34
+        };
+        let billboard_pipeline = if self.impostor_view_count == CLASSIC_VIEW_COUNT {
+            self.gfx.billboard_pipeline_26
+        } else {
+            self.gfx.billboard_pipeline_34
+        };
         if billboard_mode != BillboardMode::Normal {
             // Debug view: draw each metacube's selected cube-direction view as
             // a billboard quad (color/depth from the BC1/BC4 atlases). No DDA,
             // no terrain vertex buffer, and no actual-world GI or shadows.
             let count = self.billboards.counts[frame_slot];
             if count > 0 {
-                dev.cmd_bind_pipeline(
-                    cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.gfx.billboard_pipeline,
-                );
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, billboard_pipeline);
                 dev.cmd_bind_vertex_buffers(cb, 0, &[self.billboards.buffers[frame_slot]], &[0]);
                 dev.cmd_draw(cb, count, 1, 0, 0);
             }
         } else {
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.gfx.world_pipeline);
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, world_pipeline);
             dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
             dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
         }
@@ -4749,7 +4798,6 @@ impl Renderer {
         } else {
             0.0
         };
-        ubo.shadow_params[3] = self.impostor_view_count as f32;
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.cascade_vps = cascades.vps;
         if self.billboard_mode != BillboardMode::Normal {
@@ -5046,7 +5094,6 @@ impl Renderer {
         } else {
             0.0
         };
-        ubo.shadow_params[3] = self.impostor_view_count as f32;
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.cascade_vps = cascades.vps;
         if self.billboard_mode != BillboardMode::Normal {
@@ -5237,8 +5284,10 @@ impl Drop for Renderer {
             }
 
             dev.destroy_pipeline(self.gfx.sky_pipeline, None);
-            dev.destroy_pipeline(self.gfx.world_pipeline, None);
-            dev.destroy_pipeline(self.gfx.billboard_pipeline, None);
+            dev.destroy_pipeline(self.gfx.world_pipeline_34, None);
+            dev.destroy_pipeline(self.gfx.world_pipeline_26, None);
+            dev.destroy_pipeline(self.gfx.billboard_pipeline_34, None);
+            dev.destroy_pipeline(self.gfx.billboard_pipeline_26, None);
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
             dev.destroy_pipeline(self.gfx.tonemap_pipeline, None);
@@ -5257,7 +5306,8 @@ impl Drop for Renderer {
             }
 
             dev.destroy_pipeline(self.gi.copy_pipeline, None);
-            dev.destroy_pipeline(self.gi.update_pipeline, None);
+            dev.destroy_pipeline(self.gi.update_pipeline_34, None);
+            dev.destroy_pipeline(self.gi.update_pipeline_26, None);
             dev.destroy_pipeline_layout(self.gi.pipeline_layout, None);
             for set in 0..2 {
                 for img in &self.gi.images[set] {
