@@ -42,6 +42,37 @@ float sampleCsm(vec3 pos, vec3 n, float ndl) {
     return texture(u_shadow, vec4(uv, float(cascade), ndc.z - bias));
 }
 
+const float PI = 3.141592653589793;
+
+// Beckmann NDF and Smith masking-shadowing from the supplied CC0 shadertoy
+// implementation (Walter's rational approximation for the Beckmann Lambda).
+float distBeckmann(float NdotH, float alpha) {
+    float alphaSquared = alpha * alpha;
+    float cos2Theta = NdotH * NdotH;
+    float numerator = exp((cos2Theta - 1.0) / (alphaSquared * cos2Theta));
+    float denominator = PI * alphaSquared * cos2Theta * cos2Theta;
+    return numerator / denominator;
+}
+
+float smithBeckmannLambdaWalter(float a) {
+    a = min(a, 1.548133);
+    return (1.0 - (1.259 - 0.396 * a) * a) / ((3.535 + 2.181 * a) * a);
+}
+
+// Returns G2 / (4 * NdotV); the BRDF's NdotL factor cancels algebraically.
+float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
+    float NdotL = max(0.0, dot(N, L));
+    float NdotV = max(0.0, dot(N, V));
+    if (NdotL <= 0.0 || NdotV <= 0.0) {
+        return 0.0;
+    }
+    float aL = NdotL / (r * sqrt(1.0 - NdotL * NdotL) + 1e-9);
+    float aV = NdotV / (r * sqrt(1.0 - NdotV * NdotV) + 1e-9);
+    float lambdaL = smithBeckmannLambdaWalter(aL);
+    float lambdaV = smithBeckmannLambdaWalter(aV);
+    return 1.0 / (1.0 + lambdaL + lambdaV) / (4.0 * NdotV);
+}
+
 // Shades a secondary reflection hit like an ordinary opaque surface: the
 // current lighting mode picks GI/fallback indirect light and shadow method.
 // forceDda is used only by the brute-force reflection debug reference.
@@ -170,35 +201,42 @@ void main() {
         } else {
             reflection = skyRadiance(reflDir);
         }
+        // Schlick uses the unsigned incidence cosine; from below the
+        // surface the view vector faces the back side of the normal.
+        float f0 = 0.02;
+        float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
+        // Directional sun specular: Beckmann NDF with separable Smith
+        // masking-shadowing, evaluated from the same H/V/L geometry as the
+        // world reflection. This is the only term the water surface's own
+        // visibility is allowed to shadow.
+        float alpha = 0.01;
+        vec3 halfSum = viewDir + sunDir;
+        float halfLen = length(halfSum);
+        vec3 halfDir = halfLen > 1e-6 ? halfSum / halfLen : n;
+        float ndh = max(dot(n, halfDir), 0.0);
+        float D = ndh > 1e-4 ? distBeckmann(ndh, alpha) : 0.0;
+        float geo = geoSmithBeckmann(n, viewDir, sunDir, alpha);
+        float specFresnel = f0 + (1.0 - f0)
+            * pow(1.0 - clamp(dot(viewDir, halfDir), 0.0, 1.0), 5.0);
+        float sunGlint = specFresnel * D * geo * visibility;
+        vec3 sunSpec = u.sun_color.rgb * sunGlint;
+        // Clean water has no diffuse surface shadow. Its tinted body is
+        // driven by unshadowed transmitted sun plus indirect light.
+        vec3 body = vec3(0.018, 0.060, 0.075) * (unshadowed_direct + indirect);
+        // A small absorption-term opacity keeps the water tinted while
+        // the rest of the Fresnel energy is transmitted from the already
+        // rendered underwater terrain through alpha blending.
+        float bodyOpacity = 0.22;
+        outAlpha = fresnel + (1.0 - fresnel) * bodyOpacity;
         if (reflectionDda) {
-            col = reflection;
+            // The debug reference uses the identical reflection and sun
+            // glint shading, differing only in opaque/no-Fresnel output.
+            outAlpha = 1.0;
+            col = reflection + sunSpec;
         } else {
-            // Schlick uses the unsigned incidence cosine; from below the
-            // surface the view vector faces the back side of the normal.
-            float f0 = 0.02;
-            float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
-            // The sun's specular reflection is a smooth Blinn-Phong glint.
-            // Unlike the world reflection, it is what the surface visibility
-            // above is allowed to shadow.
-            vec3 halfDir = normalize(viewDir + sunDir);
-            float ndh = max(dot(n, halfDir), 0.0);
-            float specPower = 128.0;
-            float specNorm = (specPower + 8.0) / (8.0 * 3.14159265);
-            float specFresnel = f0 + (1.0 - f0)
-                * pow(1.0 - clamp(dot(viewDir, halfDir), 0.0, 1.0), 5.0);
-            float sunGlint = pow(ndh, specPower) * specNorm * ndl
-                * specFresnel * visibility;
-            // Clean water has no diffuse surface shadow. Its tinted body is
-            // driven by unshadowed transmitted sun plus indirect light.
-            vec3 body = vec3(0.018, 0.060, 0.075) * (unshadowed_direct + indirect);
-            // A small absorption-term opacity keeps the water tinted while
-            // the rest of the Fresnel energy is transmitted from the already
-            // rendered underwater terrain through alpha blending.
-            float bodyOpacity = 0.22;
-            outAlpha = fresnel + (1.0 - fresnel) * bodyOpacity;
             col = (reflection * fresnel
                 + body * (1.0 - fresnel) * bodyOpacity
-                + u.sun_color.rgb * sunGlint) / max(outAlpha, 1e-4);
+                + sunSpec) / max(outAlpha, 1e-4);
         }
     } else {
         col = albedo * (direct + indirect);
