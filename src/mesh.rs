@@ -138,7 +138,9 @@ pub fn build_world_mesh(world: &World) -> Vec<WorldVertex> {
     // leaving sealed low caves dry. Water is intentionally not part of the
     // voxel grid, so GI/ray tracing keeps treating it as air and the surface
     // can reflect the current GI probe field directly.
-    let water_top_y = SEA_LEVEL as f32;
+    // Lift the water surface quads slightly above the top voxel faces they
+    // overlap, avoiding coplanar z-fighting.
+    let water_top_y = SEA_LEVEL as f32 + 0.001;
     let water_corners = &FACE_CORNERS[2];
     let water_normal = FACE_NORMALS[2];
     let order = [0usize, 1, 2, 0, 2, 3];
@@ -277,9 +279,10 @@ mod tests {
             .collect();
         assert!(!water.is_empty());
         assert_eq!(water.len() % 6, 0);
+        let expected_y = SEA_LEVEL as f32 + 0.001 + 1.0;
         assert!(water
             .iter()
-            .all(|v| v.pos[1] == SEA_LEVEL as f32 + 1.0 && v.normal == [0.0, 1.0, 0.0]));
+            .all(|v| v.pos[1] == expected_y && v.normal == [0.0, 1.0, 0.0]));
         let water_columns: std::collections::HashSet<(i32, i32)> = water
             .chunks(6)
             .map(|quad| {
