@@ -1,0 +1,329 @@
+//! gitoy: a tiny Minecraft-style voxel world with metacube-impostor GI.
+//!
+//! Windowed mode presents through a swapchain and winit. Headless mode renders
+//! the same frames fully offscreen (no window, no Vulkan surface) and dumps a
+//! PNG, which also makes automated screenshots reliable.
+
+mod app;
+mod vk;
+
+use glam::Vec3;
+use std::path::PathBuf;
+use std::time::Instant;
+use winit::event_loop::{ControlFlow, EventLoop};
+
+const USAGE: &str = "\
+gitoy - voxel world with metacube impostor GI (Vulkan 1.3 + winit)
+
+USAGE:
+  gitoy                                     Run the interactive window (click to capture mouse)
+  gitoy --headless [OPTIONS]                Render offscreen without opening a window
+
+HEADLESS OPTIONS:
+  --headless                Do not create a window or Vulkan surface
+  --out PATH                PNG file to write after the last frame (default: gitoy_headless.png)
+  --frames N                Number of frames to render; each frame updates 8 GI z-slices (default: 512)
+  --width W                 Output width in pixels (default: 1280)
+  --height H                Output height in pixels (default: 720)
+  --camera X,Y,Z,YAW,PITCH  Camera eye and look angles in radians (default: elevated scenic view, yaw -0.88, pitch -0.33)
+  --gi-off                  Non-GI fallback: unshadowed sun plus hemisphere ambient
+  --impostor-debug          Draw each metacube's selected impostor view as a billboard (debug view)
+  --dda-debug               GI trace type DDA: pure voxel tracing for GI and sun shadows
+  --ix                      GI trace type IX: impostors for every cube, including the origin cube
+  --dda-shadows             No GI: DDA-shadowed sun plus hemisphere ambient
+  --csm                     Replace direct-sun shadow casting with cascaded shadow maps
+  -h, --help                Show this help
+
+WINDOW CONTROLS:
+  click               Capture the mouse (noclip first-person flight)
+  mouse               Look around
+  W A S D             Fly relative to the view
+  Space / Shift       Fly up / down
+  Ctrl                Speed boost
+  G                   Cycle lighting: GI -> no GI, no shadows -> no GI, DDA shadows
+  R                   Reset GI history
+  V                   Toggle the impostor billboard debug view
+  B                   Cycle GI trace type: DDA -> I (hybrid) -> IX (all impostor), clears GI history
+  U                   Toggle vsync / uncapped present mode (recreates the swapchain)
+  M                   Toggle cascaded shadow maps for direct sun
+  F12                 Save a screenshot to screenshots/gitoy_<time>.png
+  Esc                 Release mouse capture (never closes the application)
+";
+
+#[derive(Clone, Copy)]
+struct CameraSpec {
+    eye: Vec3,
+    yaw: f32,
+    pitch: f32,
+}
+
+struct HeadlessOptions {
+    width: u32,
+    height: u32,
+    frames: u32,
+    out: PathBuf,
+    camera: Option<CameraSpec>,
+    gi: bool,
+    dda_shadows: bool,
+    impostor_debug: bool,
+    trace_mode: vk::TraceMode,
+    csm: bool,
+}
+
+enum RunMode {
+    Window,
+    Headless(HeadlessOptions),
+}
+
+fn parse_camera(text: &str) -> Result<CameraSpec, String> {
+    let parts: Vec<f32> = text
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .parse::<f32>()
+                .map_err(|_| format!("invalid number in --camera: {s:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+    if parts.len() != 5 {
+        return Err("--camera expects X,Y,Z,YAW,PITCH (5 comma-separated numbers)".to_string());
+    }
+    Ok(CameraSpec {
+        eye: Vec3::new(parts[0], parts[1], parts[2]),
+        yaw: parts[3],
+        pitch: parts[4],
+    })
+}
+
+fn parse_args(args: &[String]) -> Result<RunMode, String> {
+    let mut headless = false;
+    let mut width = 1280u32;
+    let mut height = 720u32;
+    let mut frames = 512u32;
+    let mut out = PathBuf::from("gitoy_headless.png");
+    let mut camera = None;
+    let mut gi = true;
+    let mut dda_shadows = false;
+    let mut impostor_debug = false;
+    let mut trace_mode = vk::TraceMode::Hybrid;
+    let mut csm = false;
+    let mut saw_headless_only_option = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--headless" => headless = true,
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--out" => {
+                i += 1;
+                let value = args.get(i).ok_or("--out requires a path")?;
+                out = PathBuf::from(value);
+                saw_headless_only_option = true;
+            }
+            "--frames" => {
+                i += 1;
+                let value = args.get(i).ok_or("--frames requires a number")?;
+                frames = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --frames value: {value:?}"))?;
+                saw_headless_only_option = true;
+            }
+            "--width" => {
+                i += 1;
+                let value = args.get(i).ok_or("--width requires a number")?;
+                width = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --width value: {value:?}"))?;
+                saw_headless_only_option = true;
+            }
+            "--height" => {
+                i += 1;
+                let value = args.get(i).ok_or("--height requires a number")?;
+                height = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --height value: {value:?}"))?;
+                saw_headless_only_option = true;
+            }
+            "--camera" => {
+                i += 1;
+                let value = args.get(i).ok_or("--camera requires X,Y,Z,YAW,PITCH")?;
+                camera = Some(parse_camera(value)?);
+                saw_headless_only_option = true;
+            }
+            "--gi-off" => {
+                gi = false;
+                saw_headless_only_option = true;
+            }
+            "--impostor-debug" => {
+                impostor_debug = true;
+                saw_headless_only_option = true;
+            }
+            "--dda-shadows" => {
+                dda_shadows = true;
+                saw_headless_only_option = true;
+            }
+            "--dda-debug" => {
+                trace_mode = vk::TraceMode::Dda;
+                saw_headless_only_option = true;
+            }
+            "--csm" => {
+                csm = true;
+                saw_headless_only_option = true;
+            }
+            "--ix" => {
+                trace_mode = vk::TraceMode::ImpostorAll;
+                saw_headless_only_option = true;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if headless {
+        if width == 0 || height == 0 {
+            return Err("--width and --height must be at least 1".to_string());
+        }
+        if frames == 0 {
+            return Err("--frames must be at least 1".to_string());
+        }
+        Ok(RunMode::Headless(HeadlessOptions {
+            width,
+            height,
+            frames,
+            out,
+            camera,
+            gi,
+            dda_shadows,
+            impostor_debug,
+            trace_mode,
+            csm,
+        }))
+    } else {
+        if saw_headless_only_option {
+            return Err(
+                "options such as --out/--frames/--camera/--gi-off/--impostor-debug/--dda-debug are only valid with --headless"
+                    .to_string(),
+            );
+        }
+        Ok(RunMode::Window)
+    }
+}
+
+fn run_window() {
+    let event_loop = EventLoop::new().expect("failed to create the winit event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = app::App::new();
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("event loop error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
+    let mut renderer = vk::Renderer::new_headless(opts.width, opts.height)?;
+    let mode = if opts.dda_shadows {
+        vk::LightingMode::NoGiDdaShadows
+    } else if opts.gi {
+        vk::LightingMode::Gi
+    } else {
+        vk::LightingMode::NoGiNoShadows
+    };
+    renderer.set_lighting_mode(mode);
+    renderer.set_impostor_debug(opts.impostor_debug);
+    renderer.set_trace_mode(opts.trace_mode);
+    renderer.set_csm_enabled(opts.csm);
+
+    let (eye, yaw, pitch) = match opts.camera {
+        Some(c) => (c.eye, c.yaw, c.pitch),
+        None => (
+            Vec3::from_array(vk::DEFAULT_EYE),
+            vk::DEFAULT_YAW,
+            vk::DEFAULT_PITCH,
+        ),
+    };
+
+    let mut modes = vec![mode.label()];
+    if opts.impostor_debug {
+        modes.push("impostor billboard debug view");
+    }
+    if opts.csm {
+        modes.push("cascaded shadow maps");
+    }
+    if opts.trace_mode != vk::TraceMode::Hybrid {
+        modes.push(match opts.trace_mode {
+            vk::TraceMode::Dda => "trace DDA",
+            vk::TraceMode::ImpostorAll => "trace IX (all impostor)",
+            vk::TraceMode::Hybrid => "trace I (hybrid)",
+        });
+    }
+    println!(
+        "headless: rendering {} frames at {}x{} ({}), output {}",
+        opts.frames,
+        opts.width,
+        opts.height,
+        modes.join(", "),
+        opts.out.display()
+    );
+    let start = Instant::now();
+    for frame in 0..opts.frames {
+        if frame + 1 == opts.frames {
+            renderer.request_screenshot(opts.out.clone());
+        }
+        renderer.render(eye, yaw, pitch)?;
+    }
+    println!("headless: done in {:.2?}", start.elapsed());
+    Ok(())
+}
+
+/// When the executable is started from Explorer or another context without a
+/// terminal, Windows creates a console just for us. Hide it, but keep it when
+/// a shell is already attached so CLI logs remain visible.
+#[cfg(target_os = "windows")]
+fn hide_orphan_console() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+        fn GetConsoleWindow() -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    let mut list = [0u32; 8];
+    let count = unsafe { GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) };
+    if count == 1 {
+        let hwnd = unsafe { GetConsoleWindow() };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hide_orphan_console() {}
+
+fn main() {
+    hide_orphan_console();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args) {
+        Ok(RunMode::Window) => run_window(),
+        Ok(RunMode::Headless(opts)) => {
+            if let Err(e) = run_headless(&opts) {
+                eprintln!("headless error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}\n");
+            eprint!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}

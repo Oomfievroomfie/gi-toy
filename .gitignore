@@ -1,0 +1,6 @@
+/target/
+/screenshots/
+/.cargo-home/
+/.ref/
+/gitoy_headless.png
+/gitoy.zip

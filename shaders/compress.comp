@@ -1,0 +1,344 @@
+#version 460
+
+// Compresses one impostor atlas (26 views, each 32x32, tiled 13x2 into
+// 416x64) into BC1 colour blocks and BC4 depth blocks. Runs for each metacube
+// right after its views have been rasterized. Output is written to storage
+// buffers that are copied into the BC1 / BC4 texture arrays.
+
+layout(set = 0, binding = 0) uniform sampler2D u_color;
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+
+layout(std430, set = 0, binding = 2) buffer Bc1Out { uint words[]; } bc1;
+layout(std430, set = 0, binding = 3) buffer Bc4Out { uint words[]; } bc4;
+
+layout(push_constant) uniform Push {
+    uint layer;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const ivec2 ATLAS_SIZE = ivec2(416, 64);
+const uint BLOCKS_X = 104u;  // 416 / 4
+const uint BLOCKS_Y = 16u;   // 64 / 4
+const uint WORDS_PER_LAYER = BLOCKS_X * BLOCKS_Y * 2u; // 3328 uints = 13312 bytes
+
+uint to565(vec3 c) {
+    uint r = uint(clamp(c.r, 0.0, 1.0) * 31.0 + 0.5);
+    uint g = uint(clamp(c.g, 0.0, 1.0) * 63.0 + 0.5);
+    uint b = uint(clamp(c.b, 0.0, 1.0) * 31.0 + 0.5);
+    return (r << 11) | (g << 5) | b;
+}
+
+vec3 from565(uint c) {
+    float r = float((c >> 11) & 31u) / 31.0;
+    float g = float((c >> 5) & 63u) / 63.0;
+    float b = float(c & 31u) / 31.0;
+    return vec3(r, g, b);
+}
+
+// validMask bit i is 1 when texel i belongs to the impostor silhouette.
+// Opaque blocks use BC1's 4-colour mode. Cutout/mixed blocks use the
+// 3-colour + transparent mode: alpha 0 on empty texels is what tells the
+// shaders that a depth value is not real.
+uvec2 encodeBc1(vec3 px[16], uint validMask) {
+    vec3 mn = vec3(1.0);
+    vec3 mx = vec3(0.0);
+    int validCount = 0;
+    for (int i = 0; i < 16; i++) {
+        if (((validMask >> i) & 1u) == 0u) {
+            continue;
+        }
+        if (validCount == 0) {
+            mn = px[i];
+            mx = px[i];
+        } else {
+            mn = min(mn, px[i]);
+            mx = max(mx, px[i]);
+        }
+        validCount++;
+    }
+
+    if (validCount == 16) {
+        uint c0 = to565(mx);
+        uint c1 = to565(mn);
+        if (c0 < c1) {
+            uint t = c0;
+            c0 = c1;
+            c1 = t;
+        }
+        vec3 a = from565(c0);
+        vec3 b = from565(c1);
+        vec3 pal[4];
+        pal[0] = a;
+        pal[1] = b;
+        if (c0 > c1) {
+            pal[2] = (2.0 * a + b) / 3.0;
+            pal[3] = (a + 2.0 * b) / 3.0;
+        } else {
+            pal[2] = (a + b) * 0.5;
+        }
+        int nPal = (c0 > c1) ? 4 : 3;
+        uint bits = 0u;
+        for (int i = 0; i < 16; i++) {
+            int best = 0;
+            float bestErr = 1e9;
+            for (int k = 0; k < nPal; k++) {
+                vec3 d = px[i] - pal[k];
+                float e = dot(d, d);
+                if (e < bestErr) {
+                    bestErr = e;
+                    best = k;
+                }
+            }
+            bits |= uint(best) << (2 * i);
+        }
+        return uvec2(c0 | (c1 << 16), bits);
+    }
+
+    uint c0 = 0u;
+    uint c1 = 0u;
+    if (validCount > 0) {
+        c0 = to565(mn);
+        c1 = to565(mx);
+        if (c0 > c1) {
+            uint t = c0;
+            c0 = c1;
+            c1 = t;
+        }
+    }
+    vec3 a = from565(c0);
+    vec3 b = from565(c1);
+    vec3 pal[3];
+    pal[0] = a;
+    pal[1] = b;
+    pal[2] = (a + b) * 0.5;
+    uint bits = 0u;
+    for (int i = 0; i < 16; i++) {
+        int best = 3; // transparent cutout
+        if (((validMask >> i) & 1u) != 0u) {
+            best = 0;
+            float bestErr = 1e9;
+            for (int k = 0; k < 3; k++) {
+                vec3 d = px[i] - pal[k];
+                float e = dot(d, d);
+                if (e < bestErr) {
+                    bestErr = e;
+                    best = k;
+                }
+            }
+        }
+        bits |= uint(best) << (2 * i);
+    }
+    return uvec2(c0 | (c1 << 16), bits);
+}
+
+uvec2 encodeBc4(float d[16]) {
+    // Depth atlases are not arbitrary float blocks: empty texels are exactly
+    // 0, and valid hits occupy only part of the range. Specialize the BC4
+    // encoder for that distribution instead of treating 0 as another depth.
+    int emptyCount = 0;
+    float mn = 1e9;
+    float mx = -1e9;
+    for (int i = 0; i < 16; i++) {
+        if (d[i] <= 0.001) {
+            emptyCount++;
+        } else {
+            mn = min(mn, d[i]);
+            mx = max(mx, d[i]);
+        }
+    }
+    if (emptyCount == 16) {
+        return uvec2(0u, 0u);
+    }
+
+    uint bestLo = 0u;
+    uint bestHi = 0u;
+    float bestErr = 1e9;
+
+    // Mode 8 (r0 > r1): eight levels between r0 and r1. With empty texels,
+    // pin r1 to 0 so they decode exactly as 0; valid depths share the
+    // remaining seven levels from 0 to max. Without empties, use the full
+    // valid range [min, max].
+    {
+        uint r0 = uint(clamp(mx, 0.0, 1.0) * 255.0 + 0.5);
+        uint r1 = emptyCount > 0
+            ? 0u
+            : uint(clamp(mn, 0.0, 1.0) * 255.0 + 0.5);
+        if (r0 < r1) {
+            uint t = r0;
+            r0 = r1;
+            r1 = t;
+        }
+        float ep0 = float(r0) / 255.0;
+        float ep1 = float(r1) / 255.0;
+        float pal[8];
+        pal[0] = ep0;
+        pal[1] = ep1;
+        for (int k = 2; k < 8; k++) {
+            pal[k] = mix(ep0, ep1, float(k - 1) / 7.0);
+        }
+        uint lo = r0 | (r1 << 8);
+        uint hi = 0u;
+        float err = 0.0;
+        for (int i = 0; i < 16; i++) {
+            uint idx = 0u;
+            if (r0 > r1) {
+                float best = 1e9;
+                for (int k = 0; k < 8; k++) {
+                    float e = abs(d[i] - pal[k]);
+                    if (e < best) {
+                        best = e;
+                        idx = uint(k);
+                    }
+                }
+            }
+            err += (d[i] - pal[idx]) * (d[i] - pal[idx]);
+            int bit = 16 + i * 3;
+            if (bit < 32) {
+                lo |= idx << bit;
+                if (bit + 3 > 32) {
+                    hi |= idx >> (32 - bit);
+                }
+            } else {
+                hi |= idx << (bit - 32);
+            }
+        }
+        bestLo = lo;
+        bestHi = hi;
+        bestErr = err;
+    }
+
+    // Mode 6 (r0 <= r1): six levels between r0 and r1, plus exact 0 and 1.
+    // Useful for mixed empty/hit blocks: put r0/r1 at the valid depth range
+    // and encode empty texels as index 6 (0.0). The mode with lower squared
+    // error over the block's actual texels wins.
+    if (emptyCount > 0) {
+        uint r0 = uint(clamp(mn, 0.0, 1.0) * 255.0 + 0.5);
+        uint r1 = uint(clamp(mx, 0.0, 1.0) * 255.0 + 0.5);
+        if (r0 < r1) {
+            float ep0 = float(r0) / 255.0;
+            float ep1 = float(r1) / 255.0;
+            float pal[8];
+            pal[0] = ep0;
+            pal[1] = ep1;
+            for (int k = 2; k < 6; k++) {
+                pal[k] = mix(ep0, ep1, float(k - 1) / 5.0);
+            }
+            pal[6] = 0.0;
+            pal[7] = 1.0;
+            uint lo = r0 | (r1 << 8);
+            uint hi = 0u;
+            float err = 0.0;
+            for (int i = 0; i < 16; i++) {
+                uint idx = 6u;
+                if (d[i] > 0.001) {
+                    float best = 1e9;
+                    idx = 0u;
+                    for (int k = 0; k < 6; k++) {
+                        float e = abs(d[i] - pal[k]);
+                        if (e < best) {
+                            best = e;
+                            idx = uint(k);
+                        }
+                    }
+                }
+                err += (d[i] - pal[idx]) * (d[i] - pal[idx]);
+                int bit = 16 + i * 3;
+                if (bit < 32) {
+                    lo |= idx << bit;
+                    if (bit + 3 > 32) {
+                        hi |= idx >> (32 - bit);
+                    }
+                } else {
+                    hi |= idx << (bit - 32);
+                }
+            }
+            if (err < bestErr) {
+                bestLo = lo;
+                bestHi = hi;
+                bestErr = err;
+            }
+        }
+    }
+    return uvec2(bestLo, bestHi);
+}
+
+void main() {
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+    if (block.x >= int(BLOCKS_X) || block.y >= int(BLOCKS_Y)) {
+        return;
+    }
+    ivec2 base = block * 4;
+    vec3 colors[16];
+    float depths[16];
+    uint validMask = 0u;
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            ivec2 p = base + ivec2(x, y);
+            int i = y * 4 + x;
+            vec4 color = texelFetch(u_color, p, 0);
+            colors[i] = color.rgb;
+            depths[i] = texelFetch(u_depth, p, 0).r;
+            if (color.a > 0.5) {
+                validMask |= 1u << uint(i);
+            }
+        }
+    }
+    // Empty texels carry no depth. Fill each from the nearest actually filled
+    // texel in the whole 32x32 view tile (not just this 4x4 block), so empty
+    // pixels inherit a meaningful neighboring depth even across block edges.
+    // The BC1 cutout remains the only occupancy test in the shaders.
+    float filled[16];
+    for (int i = 0; i < 16; i++) {
+        filled[i] = 0.0;
+        if (((validMask >> uint(i)) & 1u) != 0u) {
+            filled[i] = depths[i];
+            continue;
+        }
+        ivec2 p = base + ivec2(i & 3, i >> 2);
+        ivec2 tileMin = (p / 32) * 32;
+        ivec2 tileMax = tileMin + 31;
+        float bestDepth = 0.0;
+        int bestD2 = 1 << 30;
+        for (int r = 1; r <= 32; r++) {
+            bool found = false;
+            for (int dy = -r; dy <= r; dy++) {
+                for (int dx = -r; dx <= r; dx++) {
+                    if (abs(dx) != r && abs(dy) != r) {
+                        continue;
+                    }
+                    ivec2 q = p + ivec2(dx, dy);
+                    if (q.x < tileMin.x || q.y < tileMin.y
+                        || q.x > tileMax.x || q.y > tileMax.y) {
+                        continue;
+                    }
+                    if (texelFetch(u_color, q, 0).a > 0.5) {
+                        int d2 = dx * dx + dy * dy;
+                        if (d2 < bestD2) {
+                            bestD2 = d2;
+                            bestDepth = texelFetch(u_depth, q, 0).r;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            if (found) {
+                break;
+            }
+        }
+        if (bestD2 < (1 << 30)) {
+            filled[i] = bestDepth;
+        }
+    }
+    uvec2 colorBlock = encodeBc1(colors, validMask);
+    uvec2 depthBlock = encodeBc4(filled);
+    uint blockIndex = uint(block.y) * BLOCKS_X + uint(block.x);
+    uint wordBase = pc.layer * WORDS_PER_LAYER + blockIndex * 2u;
+    bc1.words[wordBase] = colorBlock.x;
+    bc1.words[wordBase + 1u] = colorBlock.y;
+    bc4.words[wordBase] = depthBlock.x;
+    bc4.words[wordBase + 1u] = depthBlock.y;
+}

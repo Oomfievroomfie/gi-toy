@@ -1,0 +1,187 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Progressive GI: for each air probe in the selected z-slice range, shoot the
+// 26 view-aligned cube directions through the metacube impostors / DDA, shade
+// first hits with sun + previous-frame indirect light, project the weighted
+// result into L1 spherical harmonics, and blend it into the probe history.
+//
+// The previous frame's probe field is bound as gi0..gi3 (see common.glsl); the
+// updated field is written to dst0..dst3.
+
+#include "common.glsl"
+
+layout(set = 0, binding = 6, rgba16f) uniform image3D dst0;
+layout(set = 0, binding = 7, rgba16f) uniform image3D dst1;
+layout(set = 0, binding = 8, rgba16f) uniform image3D dst2;
+layout(set = 0, binding = 9, rgba16f) uniform image3D dst3;
+layout(set = 0, binding = 13) buffer GiStats {
+    uint maxDeltaBits;
+} giStats;
+
+layout(push_constant) uniform Push {
+    ivec4 range; // x = first z slice, y = slice count
+    uint frame;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+const float MAX_HISTORY = 128.0;
+const float GI_MAX_DIST = 160.0;
+const float SHADOW_MAX_DIST = 300.0;
+const int DDA_RAY_COUNT = 16;
+
+uint hashU(uint x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+vec3 randomDirection(ivec3 probe, uint frame, uint ray) {
+    uint h = uint(probe.x) * 73856093u
+           ^ uint(probe.y) * 19349663u
+           ^ uint(probe.z) * 83492791u
+           ^ (frame + 1u) * 2654435761u
+           ^ (ray + 1u) * 1597334677u;
+    h = hashU(h);
+    float u1 = float(h & 0xFFFFFFu) / 16777216.0;
+    h = hashU(h);
+    float u2 = float(h & 0xFFFFFFu) / 16777216.0;
+    float y = 1.0 - 2.0 * u1;
+    float r = sqrt(max(0.0, 1.0 - y * y));
+    float phi = 6.28318530718 * u2;
+    return vec3(r * cos(phi), y, r * sin(phi));
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    c.z += pc.range.x;
+    ivec3 dims = u.dims.xyz;
+    if (c.z >= pc.range.x + pc.range.y || any(greaterThanEqual(c, dims))) {
+        return;
+    }
+    if (voxelAt(c) != 0) {
+        return;
+    }
+    vec4 o0 = imageLoad(gi0, c);
+    if (o0.a >= MAX_HISTORY) {
+        // This probe has reached full history. gi_copy already copied the
+        // previous value into dst, so there is nothing more to update.
+        return;
+    }
+
+    vec3 probePos = vec3(c) + 0.5;
+    vec3 sunDir = normalize(u.sun_dir.xyz);
+    float ndlSun = 0.0;
+
+    vec3 s0 = vec3(0.0);
+    vec3 sx = vec3(0.0);
+    vec3 sy = vec3(0.0);
+    vec3 sz = vec3(0.0);
+
+    bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
+    int sunView = 0;
+    float bestSunDot = -1e9;
+    for (int i = 0; i < VIEW_COUNT; i++) {
+        float d = dot(u.view_n[i].xyz, sunDir);
+        if (d > bestSunDot) {
+            bestSunDot = d;
+            sunView = i;
+        }
+    }
+    vec3 sunViewDir = u.view_n[sunView].xyz;
+
+    // I/IX shoot along the 26 cube face/edge/vertex directions so every
+    // crossed cube has an exactly matching orthographic impostor view. DDA is
+    // the conventional reference and instead uses uniform random directions
+    // with Monte Carlo 4*pi/N weights; DDA does not need view-aligned rays.
+    bool ddaReference = int(u.gi_params.z + 0.5) == 1;
+    int rayCount = ddaReference ? DDA_RAY_COUNT : VIEW_COUNT;
+    for (int r = 0; r < rayCount; r++) {
+        vec3 dir;
+        float weight;
+        if (ddaReference) {
+            dir = randomDirection(c, pc.frame, uint(r));
+            weight = 12.566370614359172 / float(DDA_RAY_COUNT);
+        } else {
+            vec3 view_dir = u.view_n[r].xyz;
+            dir = -view_dir;
+            int nonZero = int(abs(view_dir.x) > 0.01)
+                + int(abs(view_dir.y) > 0.01)
+                + int(abs(view_dir.z) > 0.01);
+            weight = nonZero == 1 ? 0.57528 : (nonZero == 2 ? 0.46471 : 0.44227);
+        }
+        Hit h;
+        vec3 radiance;
+        if (!traceScene(probePos, dir, GI_MAX_DIST, h)) {
+            radiance = skyRadiance(dir);
+        } else {
+            vec3 n = h.normal;
+            ndlSun = max(dot(n, sunDir), 0.0);
+            float visibility = 1.0;
+            if (ndlSun > 0.0) {
+                Hit shadowHit;
+                // Same 0.6-world-unit bias as the surface shader: avoids false
+                // grazing hits from neighboring impostor cells at boundaries.
+                float visSun = traceScene(h.pos + n * 0.6, sunDir, SHADOW_MAX_DIST, shadowHit) ? 0.0 : 1.0;
+                if (int(u.gi_params.z + 0.5) == 1) {
+                    visibility = visSun;
+                } else {
+                    // Partially-random-walk spill: blend the real-sun estimate
+                    // with the same visibility along the nearest view axis
+                    // (where impostor sampling has no angular error) and a
+                    // slightly jittered sun-ray estimate.
+                    Hit viewHit;
+                    float visView = traceScene(h.pos + n * 0.6, sunViewDir, SHADOW_MAX_DIST, viewHit) ? 0.0 : 1.0;
+                    vec3 jitter = randomDirection(c, pc.frame + 17u, uint(r));
+                    vec3 jitterDir = normalize(sunDir + 0.5 * jitter);
+                    Hit jitterHit;
+                    float visJitter = traceScene(h.pos + n * 0.6, jitterDir, SHADOW_MAX_DIST, jitterHit) ? 0.0 : 1.0;
+                    visibility = (visSun + visView + visJitter) / 3.0;
+                }
+            }
+            vec3 direct = u.sun_color.rgb * (ndlSun * visibility);
+            vec3 indirect = vec3(0.0);
+            if (giOn) {
+                indirect = sampleGiBounce(h.pos + n * 0.8, n);
+            }
+            radiance = h.albedo * (direct + indirect);
+        }
+        s0 += radiance * (SH_C0 * weight);
+        sx += radiance * (SH_C1 * dir.x * weight);
+        sy += radiance * (SH_C1 * dir.y * weight);
+        sz += radiance * (SH_C1 * dir.z * weight);
+    }
+
+    vec4 o1 = imageLoad(gi1, c);
+    vec4 o2 = imageLoad(gi2, c);
+    vec4 o3 = imageLoad(gi3, c);
+
+    float countNew = min(o0.a + 1.0, MAX_HISTORY);
+    float alpha = 1.0 / countNew;
+
+    vec3 r0 = mix(o0.rgb, s0, alpha);
+    vec3 r1 = mix(o1.rgb, sx, alpha);
+    vec3 r2 = mix(o2.rgb, sy, alpha);
+    vec3 r3 = mix(o3.rgb, sz, alpha);
+    vec3 d0 = abs(r0 - o0.rgb);
+    vec3 d1 = abs(r1 - o1.rgb);
+    vec3 d2 = abs(r2 - o2.rgb);
+    vec3 d3 = abs(r3 - o3.rgb);
+    float delta = max(
+        max(max(d0.x, d0.y), max(d0.z, max(d1.x, d1.y))),
+        max(max(d1.z, max(d2.x, d2.y)), max(d2.z, max(d3.x, max(d3.y, d3.z))))
+    );
+    atomicMax(giStats.maxDeltaBits, floatBitsToUint(delta));
+
+    imageStore(dst0, c, vec4(r0, countNew));
+    imageStore(dst1, c, vec4(r1, 0.0));
+    imageStore(dst2, c, vec4(r2, 0.0));
+    imageStore(dst3, c, vec4(r3, 0.0));
+}

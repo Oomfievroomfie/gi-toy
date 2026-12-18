@@ -1,0 +1,606 @@
+// Shared voxel / impostor raytracing and GI sampling code.
+//
+// Included by the GI compute shaders (compute descriptor layout) and by the
+// graphics shaders (graphics descriptor layout). Binding numbers are supplied
+// with macros before including this file.
+
+#ifndef UBO_BINDING
+#define UBO_BINDING 11
+#endif
+#ifndef BC1_BINDING
+#define BC1_BINDING 0
+#endif
+#ifndef BC4_BINDING
+#define BC4_BINDING 1
+#endif
+#ifndef VOXEL_BINDING
+#define VOXEL_BINDING 10
+#endif
+#ifndef ATLAS_BINDING
+#define ATLAS_BINDING 12
+#endif
+#ifndef SH0_BINDING
+#define SH0_BINDING 2
+#define SH1_BINDING 3
+#define SH2_BINDING 4
+#define SH3_BINDING 5
+#endif
+
+const int CUBE_SIZE = 8;
+const int VIEW_COUNT = 26;   // cube faces + edges + vertices
+const int VIEW_COLS = 13;    // 26 views tiled 13 x 2
+const int VIEW_RES = 32;
+const int SHADOW_CASCADES = 4;
+const float ATLAS_W = 416.0;
+const float ATLAS_H = 64.0;
+const float R_BOUND = 6.928203230275509; // half diagonal of an 8^3 cube
+const float SH_C0 = 0.28209479177387814;
+const float SH_C1 = 0.4886025119029199;
+const float SH_IRR1 = 0.32573500793527993; // (2/3) * SH_C1
+
+struct Scene {
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    vec4 camera_pos;
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 sky_zenith;
+    vec4 sky_horizon;
+    vec4 sky_ground;
+    vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA shadows), z = trace type (0 I, 1 DDA, 2 IX)
+    ivec4 dims;       // world width, height, depth
+    ivec4 cube_dims;  // metacube counts x/y/z, cube size
+    vec4 view_n[VIEW_COUNT];
+    vec4 view_u[VIEW_COUNT];
+    vec4 view_v[VIEW_COUNT];
+    mat4 shadow_vp[SHADOW_CASCADES];
+    vec4 shadow_splits;  // far view depth of each cascade
+    vec4 shadow_params;  // x = render-sun-with-CSM, y = shadow map size
+};
+
+layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
+    Scene u;
+};
+
+layout(set = 0, binding = BC1_BINDING) uniform sampler2DArray u_bc1;
+layout(set = 0, binding = BC4_BINDING) uniform sampler2DArray u_bc4;
+layout(set = 0, binding = ATLAS_BINDING) uniform sampler2DArray u_atlas;
+
+layout(std430, set = 0, binding = VOXEL_BINDING) readonly buffer VoxelBuffer {
+    uint voxel_words[];
+} u_voxels;
+
+// Accumulated incident-radiance SH coefficients of the GI probe volume.
+// gi0 = L00 (alpha = accumulated batch count), gi1/2/3 = L1x/L1y/L1z.
+layout(set = 0, binding = SH0_BINDING, rgba16f) uniform image3D gi0;
+layout(set = 0, binding = SH1_BINDING, rgba16f) uniform image3D gi1;
+layout(set = 0, binding = SH2_BINDING, rgba16f) uniform image3D gi2;
+layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
+
+struct Hit {
+    vec3 pos;
+    vec3 normal;       // estimated surface normal (depth gradient or voxel face)
+    vec3 albedo;
+    float t;
+};
+
+int voxelAt(ivec3 c) {
+    ivec3 dims = u.dims.xyz;
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, dims))) {
+        return 0;
+    }
+    int idx = c.x + dims.x * (c.y + dims.y * c.z);
+    uint word = u_voxels.voxel_words[idx >> 2];
+    return int((word >> ((idx & 3) * 8)) & 255u);
+}
+
+// Texture array layer for a block and face index (+X,-X,+Y,-Y,+Z,-Z).
+int blockLayer(int block, int face) {
+    if (block == 1) { // grass
+        if (face == 2) return 0;
+        if (face == 3) return 2;
+        return 1;
+    }
+    if (block == 2) return 2; // dirt
+    if (block == 3) return 3; // stone
+    if (block == 4) return 4; // sand
+    if (block == 5) return 5; // snow
+    if (block == 6) return (face == 2 || face == 3) ? 7 : 6; // log
+    if (block == 7) return 8; // leaves
+    if (block == 8) return 9; // bedrock
+    return 0;
+}
+
+// Texture UV on a voxel face, matching the mesh corner table.
+vec2 faceUV(vec3 fpos, int face) {
+    vec3 f = fract(fpos);
+    if (face == 0) return vec2(f.z, 1.0 - f.y);          // +X
+    if (face == 1) return vec2(1.0 - f.z, 1.0 - f.y);    // -X
+    if (face == 2) return vec2(f.x, f.z);                // +Y
+    if (face == 3) return vec2(f.x, f.z);                // -Y
+    if (face == 4) return vec2(1.0 - f.x, 1.0 - f.y);    // +Z
+    return vec2(f.x, 1.0 - f.y);                         // -Z
+}
+
+vec3 skyRadiance(vec3 d) {
+    float up = clamp(d.y, 0.0, 1.0);
+    vec3 sky = mix(u.sky_horizon.rgb, u.sky_zenith.rgb, pow(up, 0.45));
+    return mix(sky, u.sky_ground.rgb, clamp(-d.y * 2.0, 0.0, 1.0));
+}
+
+// ---------------------------------------------------------------------------
+// Intra-cube voxel DDA (used for rays that start inside a metacube and as the
+// exact fallback where the impostor views cannot represent the geometry).
+// ---------------------------------------------------------------------------
+bool ddaVoxels(ivec3 cube, float tStart, float tEnd, vec3 origin, vec3 dir, out Hit hit) {
+    ivec3 cmin = cube * CUBE_SIZE;
+    ivec3 cmax = cmin + CUBE_SIZE;
+    vec3 p = origin + dir * (tStart + 1e-4);
+    ivec3 v = clamp(ivec3(floor(p)), cmin, cmax - ivec3(1));
+    ivec3 stepv = ivec3(sign(dir));
+
+    vec3 tMax;
+    vec3 tDelta;
+    for (int a = 0; a < 3; a++) {
+        if (abs(dir[a]) > 1e-7) {
+            float boundary = float(v[a] + (stepv[a] > 0 ? 1 : 0));
+            tMax[a] = (boundary - origin[a]) / dir[a];
+            tDelta[a] = 1.0 / abs(dir[a]);
+        } else {
+            tMax[a] = 1e30;
+            tDelta[a] = 1e30;
+        }
+    }
+
+    float tCur = tStart;
+    int lastAxis = -1;
+    for (int i = 0; i < 48; i++) {
+        int block = voxelAt(v);
+        if (block != 0) {
+            vec3 n;
+            int face;
+            if (lastAxis < 0) {
+                // Origin started inside geometry; this normally only happens
+                // for shadow rays after a bad offset. Pick the facing side.
+                n = -normalize(dir);
+                vec3 an = abs(n);
+                if (an.x >= an.y && an.x >= an.z) {
+                    face = n.x > 0.0 ? 0 : 1;
+                } else if (an.y >= an.z) {
+                    face = n.y > 0.0 ? 2 : 3;
+                } else {
+                    face = n.z > 0.0 ? 4 : 5;
+                }
+            } else {
+                n = vec3(0.0);
+                n[lastAxis] = -float(stepv[lastAxis]);
+                face = lastAxis * 2 + (stepv[lastAxis] > 0 ? 1 : 0);
+            }
+            hit.t = tCur;
+            hit.pos = origin + dir * tCur;
+            hit.normal = n;
+            int layer = blockLayer(block, face);
+            hit.albedo = textureLod(u_atlas, vec3(faceUV(hit.pos, face), float(layer)), 0.0).rgb;
+            return true;
+        }
+
+        int axis = 0;
+        if (tMax[1] < tMax[axis]) axis = 1;
+        if (tMax[2] < tMax[axis]) axis = 2;
+        float tNext = tMax[axis];
+        if (tNext > tEnd + 1e-4) {
+            break;
+        }
+        v[axis] += stepv[axis];
+        if (v[axis] < cmin[axis] || v[axis] >= cmax[axis]) {
+            break;
+        }
+        tCur = tNext;
+        tMax[axis] += tDelta[axis];
+        lastAxis = axis;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Impostor sampling: choose one of 26 views from the ray's absolute direction,
+// project the ray/entry point into that view and read one texel of the BC1
+// color and BC4 depth atlases. View tiles are 32x32, tiled 13 columns by 2
+// rows inside each cube's 416x64 atlas layer.
+// ---------------------------------------------------------------------------
+vec2 impostorUV(int view, float un, float vn) {
+    vec2 tile = vec2(float(view % VIEW_COLS), float(view / VIEW_COLS));
+    float half_res = 0.5 * float(VIEW_RES);
+    vec2 px = vec2((un + 1.0) * half_res, (1.0 - vn) * half_res);
+    px = clamp(px, vec2(0.0), vec2(float(VIEW_RES) - 0.001));
+    return (tile * float(VIEW_RES) + px) / vec2(ATLAS_W, ATLAS_H);
+}
+
+float impostorDepth(int view, int layer, float un, float vn) {
+    vec2 uv = impostorUV(view, un, vn);
+    return textureLod(u_bc4, vec3(uv, float(layer)), 0.0).r;
+}
+
+vec3 impostorColor(int view, int layer, float un, float vn) {
+    vec2 uv = impostorUV(view, un, vn);
+    return textureLod(u_bc1, vec3(uv, float(layer)), 0.0).rgb;
+}
+
+// BC1 alpha is the coverage cutout: 0 means the texel is empty and its BC4
+// depth was filled from a neighbor only to keep the depth block well-behaved.
+float impostorAlpha(int view, int layer, float un, float vn) {
+    vec2 uv = impostorUV(view, un, vn);
+    return textureLod(u_bc1, vec3(uv, float(layer)), 0.0).a;
+}
+
+float depthToZ(float depth) {
+    float zraw = (depth - 0.01) / 0.99;
+    return (zraw * 2.0 - 1.0) * R_BOUND;
+}
+
+bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, out Hit hit) {
+    vec3 center = (vec3(cube) + 0.5) * float(CUBE_SIZE);
+    vec3 p0 = origin + dir * tStart;
+    vec3 local = p0 - center;
+
+    // Pick the cube face/edge/vertex view looking most directly into the ray.
+    int best = 0;
+    float bestDot = -1e9;
+    for (int i = 0; i < VIEW_COUNT; i++) {
+        float d = dot(u.view_n[i].xyz, -dir);
+        if (d > bestDot) {
+            bestDot = d;
+            best = i;
+        }
+    }
+
+    vec3 n = u.view_n[best].xyz;
+    vec3 U = u.view_u[best].xyz;
+    vec3 V = u.view_v[best].xyz;
+    float un = dot(local, U) / R_BOUND;
+    float vn = dot(local, V) / R_BOUND;
+    float zEntry = dot(local, n);
+    float dn = dot(dir, n);
+    if (dn > -1e-5) {
+        return false;
+    }
+
+    ivec3 cd = u.cube_dims.xyz;
+    int layer = cube.x + cd.x * (cube.y + cd.y * cube.z);
+
+    // View-aligned ("cuboid") rays are already exact orthographic rays for
+    // this view, so they need no reprojection step and an empty texel is a
+    // plain miss. Non-aligned rays are handled below.
+    bool viewAligned = bestDot > 0.9999;
+    if (viewAligned && impostorAlpha(best, layer, un, vn) <= 0.5) {
+        return false;
+    }
+    // Empty texels carry depth inherited from a non-empty neighbor. Use that
+    // filled depth to reproject the lookup before testing the cutout, moving
+    // the cutout edge together with the depth field.
+    float depth = impostorDepth(best, layer, un, vn);
+    float zHit = depthToZ(depth);
+    float t = tStart + (zHit - zEntry) / dn;
+
+    // Single-step displacement (angle compensation, not iterative parallax):
+    // the first depth sample estimates where along the actual ray the surface
+    // lies. Move the lookup footprint to the ray's projected position at that
+    // depth and take the final sample there. This removes most of the error
+    // between the ray direction and the chosen view axis. The cutout is also
+    // tested at the displaced position so empty/populated edges move together.
+    // Keep this acceptance window tight: widening it lets far-away impostor
+    // hits act as occluders outside their cube, causing cell-border artifacts.
+    // The depth codec (BC4) is responsible for keeping the stored depth close
+    // enough to the true surface that genuine hits stay inside this window.
+    const float EARLY_TOLERANCE = 1.05;
+    const float LATE_TOLERANCE = 1.05;
+    float earlyTol = EARLY_TOLERANCE;
+    float lateTol = LATE_TOLERANCE;
+    float along = t - tStart;
+    bool immediateBlock = false;
+    if (insideOrigin && t < tStart - earlyTol) {
+        // The view behind the origin is blocked by a surface that lies behind
+        // the origin along the ray. Check the opposite view's depth at the
+        // point to see whether the point can nevertheless reach outside the
+        // cube in the ray direction.
+        int opposite = 0;
+        float oppositeDot = -1e9;
+        for (int i = 0; i < VIEW_COUNT; i++) {
+            float d = dot(u.view_n[i].xyz, dir);
+            if (d > oppositeDot) {
+                oppositeDot = d;
+                opposite = i;
+            }
+        }
+        vec3 oppositeN = u.view_n[opposite].xyz;
+        vec3 oppositeU = u.view_u[opposite].xyz;
+        vec3 oppositeV = u.view_v[opposite].xyz;
+        float oppositeUn = dot(local, oppositeU) / R_BOUND;
+        float oppositeVn = dot(local, oppositeV) / R_BOUND;
+        if (impostorAlpha(opposite, layer, oppositeUn, oppositeVn) > 0.5) {
+            float oppositeZ = depthToZ(impostorDepth(opposite, layer, oppositeUn, oppositeVn));
+            float pointZ = dot(local, oppositeN);
+            if (oppositeZ > pointZ + 0.05) {
+                // There is solid between the point and the outside along the
+                // ray direction: block the ray at the origin (basic same-cell
+                // IX approximation for mostly-infilled cubes).
+                t = tStart;
+                along = 0.0;
+                immediateBlock = true;
+            }
+        }
+    }
+    if (!viewAligned && !immediateBlock
+        && along > 0.0
+        && t <= tEnd + lateTol) {
+        float un1 = un + dot(dir, U) * along / R_BOUND;
+        float vn1 = vn + dot(dir, V) * along / R_BOUND;
+        if (impostorAlpha(best, layer, un1, vn1) <= 0.5) {
+            // The reprojected lookup is outside the moved cutout edge: miss.
+            return false;
+        }
+        float depth1 = impostorDepth(best, layer, un1, vn1);
+        float zHit1 = depthToZ(depth1);
+        float t1 = tStart + (zHit1 - zEntry) / dn;
+        if (t1 >= tStart - earlyTol && t1 <= tEnd + lateTol) {
+            un = un1;
+            vn = vn1;
+            depth = depth1;
+            zHit = zHit1;
+            t = t1;
+        }
+    }
+
+    // A slight negative error can happen at the entry face because the view is
+    // not exactly parallel to the ray. Anything farther in front is a miss.
+    if (t < tStart - earlyTol || t > tEnd + lateTol) {
+        return false;
+    }
+    if (impostorAlpha(best, layer, un, vn) <= 0.5) {
+        return false;
+    }
+    t = clamp(t, tStart, tEnd);
+    un = clamp(un, -1.0, 1.0);
+    vn = clamp(vn, -1.0, 1.0);
+    vec3 color = impostorColor(best, layer, un, vn);
+
+    // Reconstruct a shading normal from the depth gradient of the view.
+    // Cut-out neighbors fall back to zHit; their filled depth is not real.
+    const float du = 2.0 / 32.0;
+    float zL = impostorAlpha(best, layer, un - du, vn) > 0.5
+        ? depthToZ(impostorDepth(best, layer, un - du, vn))
+        : zHit;
+    float zR = impostorAlpha(best, layer, un + du, vn) > 0.5
+        ? depthToZ(impostorDepth(best, layer, un + du, vn))
+        : zHit;
+    float zD = impostorAlpha(best, layer, un, vn - du) > 0.5
+        ? depthToZ(impostorDepth(best, layer, un, vn - du))
+        : zHit;
+    float zU = impostorAlpha(best, layer, un, vn + du) > 0.5
+        ? depthToZ(impostorDepth(best, layer, un, vn + du))
+        : zHit;
+    float dzdu = (zR - zL) / (2.0 * R_BOUND * du);
+    float dzdv = (zU - zD) / (2.0 * R_BOUND * du);
+    vec3 nrm = normalize(n - dzdu * U - dzdv * V);
+
+    hit.pos = origin + dir * t;
+    hit.normal = nrm;
+    hit.albedo = color;
+    hit.t = t;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-DDA debug fallback: exact voxel traversal through the entire world, with
+// no impostors. This is the ground-truth reference for checking GI/sun-shadow
+// light leaks. It is selected at runtime by gi_params.z == 1 (DDA trace type).
+// ---------------------------------------------------------------------------
+bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+    hit.pos = origin;
+    hit.normal = vec3(0.0, 1.0, 0.0);
+    hit.albedo = vec3(0.0);
+    hit.t = 0.0;
+
+    ivec3 dims = u.dims.xyz;
+    ivec3 v = ivec3(floor(origin + dir * 1e-4));
+    if (any(lessThan(v, ivec3(0))) || any(greaterThanEqual(v, dims))) {
+        return false;
+    }
+    ivec3 stepv = ivec3(sign(dir));
+    vec3 tMax;
+    vec3 tDelta;
+    for (int a = 0; a < 3; a++) {
+        if (abs(dir[a]) > 1e-7) {
+            float boundary = float(v[a] + (stepv[a] > 0 ? 1 : 0));
+            tMax[a] = (boundary - origin[a]) / dir[a];
+            tDelta[a] = 1.0 / abs(dir[a]);
+        } else {
+            tMax[a] = 1e30;
+            tDelta[a] = 1e30;
+        }
+    }
+
+    float tCur = 0.0;
+    int lastAxis = -1;
+    for (int i = 0; i < 512; i++) {
+        int block = voxelAt(v);
+        if (block != 0) {
+            vec3 n;
+            int face;
+            if (lastAxis < 0) {
+                n = -normalize(dir);
+                vec3 an = abs(n);
+                if (an.x >= an.y && an.x >= an.z) {
+                    face = n.x > 0.0 ? 0 : 1;
+                } else if (an.y >= an.z) {
+                    face = n.y > 0.0 ? 2 : 3;
+                } else {
+                    face = n.z > 0.0 ? 4 : 5;
+                }
+            } else {
+                n = vec3(0.0);
+                n[lastAxis] = -float(stepv[lastAxis]);
+                face = lastAxis * 2 + (stepv[lastAxis] > 0 ? 1 : 0);
+            }
+            hit.t = tCur;
+            hit.pos = origin + dir * tCur;
+            hit.normal = n;
+            int layer = blockLayer(block, face);
+            hit.albedo = textureLod(u_atlas, vec3(faceUV(hit.pos, face), float(layer)), 0.0).rgb;
+            return true;
+        }
+
+        int axis = 0;
+        if (tMax[1] < tMax[axis]) axis = 1;
+        if (tMax[2] < tMax[axis]) axis = 2;
+        float tNext = tMax[axis];
+        if (tNext > maxDist) {
+            break;
+        }
+        v[axis] += stepv[axis];
+        if (v[axis] < 0 || v[axis] >= dims[axis]) {
+            return false;
+        }
+        tCur = tNext;
+        tMax[axis] += tDelta[axis];
+        lastAxis = axis;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Scene trace used for GI and sun shadows. gi_params.z selects the trace type:
+//   0 = I  (hybrid: exact DDA inside the origin cube, impostors after that)
+//   1 = DDA (pure voxel traversal for the whole ray, debug reference)
+//   2 = IX (impostor views for every cube, including the origin cube)
+// ---------------------------------------------------------------------------
+bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+    hit.pos = origin;
+    hit.normal = vec3(0.0, 1.0, 0.0);
+    hit.albedo = vec3(0.0);
+    hit.t = 0.0;
+
+    int traceType = int(u.gi_params.z + 0.5);
+    if (traceType == 1) {
+        return ddaWorld(origin, dir, maxDist, hit);
+    }
+
+    ivec3 cd = u.cube_dims.xyz;
+    ivec3 c = ivec3(floor(origin / float(CUBE_SIZE)));
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, cd))) {
+        return false;
+    }
+
+    ivec3 stepc = ivec3(sign(dir));
+    vec3 tMaxC;
+    vec3 tDeltaC;
+    for (int a = 0; a < 3; a++) {
+        if (abs(dir[a]) > 1e-7) {
+            int boundary = (c[a] + (stepc[a] > 0 ? 1 : 0)) * CUBE_SIZE;
+            tMaxC[a] = (float(boundary) - origin[a]) / dir[a];
+            tDeltaC[a] = float(CUBE_SIZE) / abs(dir[a]);
+        } else {
+            tMaxC[a] = 1e30;
+            tDeltaC[a] = 1e30;
+        }
+    }
+
+    // 1. Origin metacube: exact DDA for the hybrid mode, the cube's own
+    // impostor views for IX.
+    float tExit = min(tMaxC.x, min(tMaxC.y, tMaxC.z));
+    float firstEnd = min(tExit, maxDist);
+    if (firstEnd > 1e-5) {
+        if (traceType == 2) {
+            if (traceImpostor(c, origin, dir, 1e-4, firstEnd, true, hit)) {
+                return true;
+            }
+        } else {
+            if (ddaVoxels(c, 0.0, firstEnd, origin, dir, hit)) {
+                return true;
+            }
+        }
+    }
+    if (tExit >= maxDist) {
+        return false;
+    }
+
+    // 2. For every following metacube test its impostor views.
+    for (int i = 0; i < 256; i++) {
+        int axis = 0;
+        if (tMaxC[1] < tMaxC[axis]) axis = 1;
+        if (tMaxC[2] < tMaxC[axis]) axis = 2;
+        c[axis] += stepc[axis];
+        if (c[axis] < 0 || c[axis] >= cd[axis]) {
+            return false;
+        }
+        tMaxC[axis] += tDeltaC[axis];
+        float tEnter = tExit;
+        tExit = min(tMaxC.x, min(tMaxC.y, tMaxC.z));
+        if (tEnter > maxDist) {
+            return false;
+        }
+        float tLeave = min(tExit, maxDist);
+        float tStart = tEnter + 1e-4;
+        if (tStart < tLeave) {
+            if (traceImpostor(c, origin, dir, tStart, tLeave, false, hit)) {
+                return true;
+            }
+        }
+        if (tExit >= maxDist) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Trilinear lookup of the incident-radiance SH probe field. Solid probe cells
+// are skipped; the remaining air probes are renormalized.
+// ---------------------------------------------------------------------------
+vec3 sampleGiBounce(vec3 p, vec3 n) {
+    vec3 q = p - 0.5;
+    ivec3 base = ivec3(floor(q));
+    vec3 f = q - vec3(base);
+    ivec3 dims = u.dims.xyz;
+
+    vec3 a0 = vec3(0.0);
+    vec3 ax = vec3(0.0);
+    vec3 ay = vec3(0.0);
+    vec3 az = vec3(0.0);
+    float wsum = 0.0;
+
+    for (int dz = 0; dz < 2; dz++) {
+        for (int dy = 0; dy < 2; dy++) {
+            for (int dx = 0; dx < 2; dx++) {
+                ivec3 cell = base + ivec3(dx, dy, dz);
+                if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
+                    continue;
+                }
+                if (voxelAt(cell) != 0) {
+                    continue;
+                }
+                vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
+                float w = wv.x * wv.y * wv.z;
+                if (w <= 0.0) {
+                    continue;
+                }
+                a0 += imageLoad(gi0, cell).rgb * w;
+                ax += imageLoad(gi1, cell).rgb * w;
+                ay += imageLoad(gi2, cell).rgb * w;
+                az += imageLoad(gi3, cell).rgb * w;
+                wsum += w;
+            }
+        }
+    }
+    if (wsum <= 1e-6) {
+        return vec3(0.0);
+    }
+    a0 /= wsum;
+    ax /= wsum;
+    ay /= wsum;
+    az /= wsum;
+
+    // Diffuse reflection from an L1 SH radiance field:
+    // E/pi for a normal n = L00*Y00 + (2/3) * sum L1*Y1(n).
+    return a0 * SH_C0 + (ax * n.x + ay * n.y + az * n.z) * SH_IRR1;
+}

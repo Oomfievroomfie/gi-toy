@@ -1,0 +1,404 @@
+//! Window, first-person noclip camera and input handling (winit 0.30).
+
+use crate::vk::{LightingMode, Renderer};
+use glam::Vec3;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+const SENSITIVITY: f32 = 0.0022;
+const MOVE_SPEED: f32 = 12.0;
+const SPRINT_MULTIPLIER: f32 = 3.5;
+
+struct Camera {
+    eye: Vec3,
+    yaw: f32,
+    pitch: f32,
+}
+
+impl Camera {
+    fn forward(&self) -> Vec3 {
+        Vec3::new(
+            -self.yaw.sin() * self.pitch.cos(),
+            self.pitch.sin(),
+            -self.yaw.cos() * self.pitch.cos(),
+        )
+    }
+
+    fn right(&self) -> Vec3 {
+        Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin())
+    }
+}
+
+struct AppState {
+    // Renderer must be dropped before the window it draws into.
+    renderer: Renderer,
+    camera: Camera,
+    keys: HashSet<KeyCode>,
+    captured: bool,
+    last_frame: Instant,
+    title_timer: Instant,
+    title_frames: u32,
+    stats_timer: Instant,
+    stats_frames: u32,
+    print_stats: bool,
+    window: Arc<Window>,
+}
+
+impl AppState {
+    fn set_capture(&mut self, capture: bool) {
+        if capture == self.captured {
+            return;
+        }
+        let result = if capture {
+            self.window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+                .map(|_| {
+                    self.window.set_cursor_visible(false);
+                })
+        } else {
+            self.window.set_cursor_visible(true);
+            self.window.set_cursor_grab(CursorGrabMode::None)
+        };
+        match result {
+            Ok(()) => {
+                self.captured = capture;
+                if !capture {
+                    self.keys.clear();
+                }
+            }
+            Err(e) => {
+                eprintln!("could not change mouse capture: {e}");
+            }
+        }
+    }
+
+    fn update_title(&mut self, fps: f32) {
+        let lighting = self.renderer.lighting_mode();
+        let view = if self.renderer.impostor_debug_enabled() {
+            "IMPOSTOR BILLBOARDS"
+        } else {
+            "mesh"
+        };
+        let trace = match lighting {
+            LightingMode::Gi => self.renderer.trace_mode().label(),
+            LightingMode::NoGiDdaShadows => "DDA SHADOWS",
+            LightingMode::NoGiNoShadows => "UNSHADOWED",
+        };
+        let vsync = if self.renderer.vsync_enabled() {
+            "on"
+        } else {
+            "off"
+        };
+        let csm = if self.renderer.csm_enabled() {
+            "on"
+        } else {
+            "off"
+        };
+        self.window.set_title(&format!(
+            "gitoy | {:.0} fps | {} | {} | trace {} | vsync {} | csm {} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  B: cycle trace  U: vsync  M: csm  F12: screenshot  Esc: release mouse",
+            fps,
+            lighting.label(),
+            view,
+            trace,
+            vsync,
+            csm
+        ));
+    }
+
+    fn render(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.1);
+        self.last_frame = now;
+
+        if self.captured {
+            let (forward, right) = (self.camera.forward(), self.camera.right());
+            let mut direction = Vec3::ZERO;
+            if self.keys.contains(&KeyCode::KeyW) {
+                direction += forward;
+            }
+            if self.keys.contains(&KeyCode::KeyS) {
+                direction -= forward;
+            }
+            if self.keys.contains(&KeyCode::KeyD) {
+                direction += right;
+            }
+            if self.keys.contains(&KeyCode::KeyA) {
+                direction -= right;
+            }
+            if self.keys.contains(&KeyCode::Space) {
+                direction += Vec3::Y;
+            }
+            if self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight) {
+                direction -= Vec3::Y;
+            }
+            if direction.length_squared() > 0.0 {
+                let mut speed = MOVE_SPEED;
+                if self.keys.contains(&KeyCode::ControlLeft)
+                    || self.keys.contains(&KeyCode::ControlRight)
+                {
+                    speed *= SPRINT_MULTIPLIER;
+                }
+                self.camera.eye += direction.normalize() * speed * dt;
+            }
+        }
+
+        if let Err(e) = self
+            .renderer
+            .render(self.camera.eye, self.camera.yaw, self.camera.pitch)
+        {
+            eprintln!("render error: {e}");
+            return;
+        }
+
+        self.title_frames += 1;
+        let title_elapsed = self.title_timer.elapsed().as_secs_f32();
+        if title_elapsed >= 0.5 {
+            let fps = self.title_frames as f32 / title_elapsed;
+            self.title_frames = 0;
+            self.title_timer = Instant::now();
+            self.update_title(fps);
+        }
+
+        if self.print_stats {
+            self.stats_frames += 1;
+            let stats_elapsed = self.stats_timer.elapsed().as_secs_f32();
+            if stats_elapsed >= 1.0 {
+                println!(
+                    "stats: {:.1} fps, eye ({:.1}, {:.1}, {:.1}), mode {}",
+                    self.stats_frames as f32 / stats_elapsed,
+                    self.camera.eye.x,
+                    self.camera.eye.y,
+                    self.camera.eye.z,
+                    self.renderer.lighting_mode().label()
+                );
+                self.stats_frames = 0;
+                self.stats_timer = Instant::now();
+            }
+        }
+    }
+}
+
+pub struct App {
+    state: Option<AppState>,
+    print_stats: bool,
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self {
+            state: None,
+            print_stats: std::env::var_os("GITOY_STATS").is_some(),
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title(
+                "gitoy | click: capture mouse  WASD: move  Space/Shift: up/down  Ctrl: fast  G: GI  R: reset  Esc: release",
+            )
+            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        let window = match event_loop.create_window(attributes) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("could not create window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let renderer = match Renderer::new(window.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("renderer initialization failed: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V impostor billboard debug view, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
+        let (nonempty, draws) = renderer.impostor_stats();
+        println!("ready: {nonempty} non-empty metacubes, {draws} impostor view draws in the atlas layer set");
+        let now = Instant::now();
+        self.state = Some(AppState {
+            renderer,
+            camera: Camera {
+                eye: Vec3::from_array(crate::vk::DEFAULT_EYE),
+                yaw: crate::vk::DEFAULT_YAW,
+                pitch: crate::vk::DEFAULT_PITCH,
+            },
+            keys: HashSet::new(),
+            captured: false,
+            last_frame: now,
+            title_timer: now,
+            title_frames: 0,
+            stats_timer: now,
+            stats_frames: 0,
+            print_stats: self.print_stats,
+            window,
+        });
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                state.renderer.resize(size.width, size.height);
+            }
+            WindowEvent::RedrawRequested => {
+                state.render();
+            }
+            WindowEvent::Focused(false) => {
+                state.set_capture(false);
+                state.keys.clear();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if !state.captured {
+                    state.set_capture(true);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state: key_state,
+                        repeat,
+                        ..
+                    },
+                ..
+            } => {
+                if repeat {
+                    return;
+                }
+                match key_state {
+                    ElementState::Pressed => {
+                        if code == KeyCode::Escape {
+                            if state.captured {
+                                state.set_capture(false);
+                            }
+                            return;
+                        }
+                        state.keys.insert(code);
+                        match code {
+                            KeyCode::KeyG => {
+                                let mode = state.renderer.cycle_lighting_mode();
+                                println!(
+                                    "lighting: {}{}",
+                                    mode.label(),
+                                    if mode == LightingMode::Gi {
+                                        " (accumulation restarts from zero)"
+                                    } else {
+                                        " (GI history cleared)"
+                                    }
+                                );
+                            }
+                            KeyCode::KeyR => {
+                                state.renderer.reset_gi();
+                                println!("GI: history reset");
+                            }
+                            KeyCode::KeyV => {
+                                let enabled = state.renderer.toggle_impostor_debug();
+                                println!(
+                                    "view: {}",
+                                    if enabled {
+                                        "impostor billboard debug (selected view per metacube, no world raytrace)"
+                                    } else {
+                                        "raster mesh"
+                                    }
+                                );
+                            }
+                            KeyCode::KeyB => {
+                                let mode = state.renderer.cycle_trace_mode();
+                                println!("trace: {} (GI accumulation cleared)", mode.label());
+                            }
+                            KeyCode::KeyU => {
+                                let enabled = state.renderer.toggle_vsync();
+                                println!(
+                                    "vsync: {} ({})",
+                                    if enabled { "on" } else { "off" },
+                                    if enabled {
+                                        "FIFO"
+                                    } else {
+                                        "uncapped present mode"
+                                    }
+                                );
+                            }
+                            KeyCode::KeyM => {
+                                let enabled = state.renderer.toggle_csm();
+                                println!(
+                                    "cascaded shadow maps: {}",
+                                    if enabled { "on" } else { "off" }
+                                );
+                            }
+                            KeyCode::F12 => {
+                                let stamp = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(0);
+                                let path = PathBuf::from(format!("screenshots/gitoy_{stamp}.png"));
+                                state.renderer.request_screenshot(path.clone());
+                                println!("screenshot queued: {}", path.display());
+                            }
+                            _ => {}
+                        }
+                    }
+                    ElementState::Released => {
+                        state.keys.remove(&code);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if !state.captured {
+            return;
+        }
+        if let DeviceEvent::MouseMotion { delta } = event {
+            let dx = delta.0 as f32 * SENSITIVITY;
+            let dy = delta.1 as f32 * SENSITIVITY;
+            state.camera.yaw -= dx;
+            state.camera.pitch = (state.camera.pitch - dy).clamp(-1.553, 1.553);
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(state) = self.state.as_ref() {
+            state.window.request_redraw();
+        }
+    }
+}

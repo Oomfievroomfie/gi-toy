@@ -1,0 +1,204 @@
+# gitoy
+
+A small Minecraft-style voxel world in Rust using **Vulkan 1.3**, **winit**, and a primitive metacube-impostor global illumination system.
+
+The world is 128 × 48 × 128 voxels generated with 3D Perlin noise (terrain heights, mountains, caves, trees). It is divided into 1536 **GI metacubes** of 8 × 8 × 8 voxels. Each metacube has 26 impostor views (the 26 cube-face, edge and vertex directions) rasterized at 32 × 32, stored as BC1 color + BC4 depth texture arrays, and ray traced in compute shaders for GI. No hardware ray tracing is used.
+
+![World rendered with the normal mesh and accumulated GI](docs/world.png)
+
+## Build and run
+
+Requirements:
+
+- Rust (stable, 2021 edition)
+- A Vulkan 1.3 device
+- `glslc` on `PATH` (or set `GLSLC` to its path). `build.rs` compiles the shaders to SPIR-V at build time.
+- Windows for the Win32 window surface (headless mode in this build is also Windows-only).
+
+```powershell
+cargo build --release
+cargo run --release
+```
+
+### Window controls
+
+Click the window to capture the mouse for first-person noclip flight.
+
+| Input | Action |
+|---|---|
+| Mouse | Look around |
+| `W` `A` `S` `D` | Fly relative to the view |
+| `Space` / `Shift` | Fly up / down |
+| `Ctrl` | Speed boost |
+| `G` | Cycle lighting: **GI** → **no GI, no shadows** → **no GI, DDA shadows** → GI. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
+| `R` | Reset GI history |
+| `V` | Toggle the impostor **billboard debug view** |
+| `B` | Cycle GI/sun-shadow trace type: **DDA → I (hybrid, default) → IX (all impostors)** → DDA. Clears GI history |
+| `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
+| `M` | Toggle cascaded shadow maps for final direct-sun visibility |
+| `F12` | Save a screenshot to `screenshots/gitoy_<time>.png` |
+| `Esc` | Release mouse capture only; it never closes the window |
+
+The demo starts in the air above the forest. If the executable is launched without an attached terminal, its console window is hidden at startup; launching it from a terminal keeps the logs visible.
+
+The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / GI OFF unshadowed / GI OFF DDA shadows), trace type (DDA / I / IX), view (mesh/billboards), vsync state and CSM on/off. `F12` screenshots include the HUD; headless renders omit it.
+
+### Headless mode (offscreen, no window)
+
+```powershell
+# 512 frames, default scenic camera, GI on
+.\target\release\gitoy.exe --headless --frames 512 --out docs\headless.png
+
+# The billboard debug view (each metacube's selected impostor view)
+.\target\release\gitoy.exe --headless --frames 64 --impostor-debug --gi-off --out docs\impostors.png
+
+# Custom camera: X,Y,Z,YAW,PITCH in radians
+.\target\release\gitoy.exe --headless --frames 512 --width 1280 --height 720 `
+  --camera "20,42,106,-0.88,-0.33" --out docs\view.png
+```
+
+| Option | Meaning |
+|---|---|
+| `--headless` | Do not create a window or Vulkan surface; render to an offscreen image |
+| `--out PATH` | PNG to write after the last frame (default `gitoy_headless.png`) |
+| `--frames N` | Number of frames to render; each frame updates 8 GI z-slices (default 512) |
+| `--width W`, `--height H` | Output size (default 1280 × 720) |
+| `--camera X,Y,Z,YAW,PITCH` | Camera eye and look angles in radians |
+| `--gi-off` | Non-GI fallback: unshadowed direct sun plus hemisphere ambient gradient (no GI accumulation; history is cleared) |
+| `--impostor-debug` | Draw the billboard debug view |
+| `--dda-debug` | GI trace type DDA: exact voxel traversal for GI and sun-shadow rays (debug/reference) |
+| `--ix` | GI trace type IX: use impostor views for every cube, including intra-cell raytracing |
+| `--dda-shadows` | No GI: direct sun is shadowed by exact voxel DDA, with the same hemisphere ambient gradient |
+| `--csm` | Replace direct-sun shadow visibility with 4-cascade shadow maps |
+| `-h`, `--help` | Show usage |
+
+Headless mode needs no display and makes image dumping reliable for automation. After 16 frames every GI z-slice has been visited once; give it a few hundred frames for the temporal average to settle.
+
+## Impostor billboard debug view
+
+Press `V` in the window or pass `--impostor-debug` in headless mode to see the impostors on their own:
+
+![Impostor billboard debug view](docs/impostor_billboards.png)
+
+For every non-empty 8³ metacube the CPU builds one billboard quad lying in the image plane of the cube-direction view whose normal is closest to the direction toward the camera. The fragment shader:
+
+1. samples that cube's 32 × 32 BC1 color and BC4 depth texels for the selected view,
+2. discards empty depth texels,
+3. applies a single basic, non-POM parallax/displacement step using the camera angle relative to the view axis,
+4. reconstructs the displaced point and writes `gl_FragDepth` so the billboards depth-sort against each other,
+5. uses only simple impostor lighting (no world DDA, terrain mesh, GI field, or actual-world shadows).
+
+The remaining cracks between neighboring billboards are inherent to this coarse 26-view, 32 × 32 impostor approximation. No conservative rasterization, dilation, or world expansion is used.
+
+## How it works
+
+### 1. World generation
+
+- 128 × 48 × 128 voxels, divided into 16 × 6 × 16 metacubes of 8³ voxels.
+- 3D Perlin noise (`src/noise.rs`) for continental shape, hills, ridge/mountain detail, and winding caves. Carving extends up to the terrain top, so a few tunnels break through as natural cave mouths/skylights and caves receive real sky light instead of being sealed pockets.
+- Block types: grass, dirt, stone, sand, snow, log, leaves, bedrock. Block textures are generated procedurally into a 16×16 texture array (`src/blocks.rs`).
+- A static terrain mesh is built from exposed voxel faces (`src/mesh.rs`).
+
+### 2. Runtime impostor generation (26 views → BC1 + BC4)
+
+For every metacube with geometry:
+
+- 26 orthographic views come from the 26 nonzero cube-face/edge/vertex directions, `{-1, 0, 1}³` normalized (`src/views.rs`), tiled 13 × 2 in a 416 × 64 layer.
+- Against 120k uniform sphere samples, this set lowers the worst-case nearest-view angle from about 37.3° (the old 20-face icosahedron set) to 27.6°, and the mean angle from 18.0° to 15.5°. It uses 39 MiB total for both texture arrays instead of 30 MiB (+30%). For comparison, a 32-direction set made from the 12 icosahedron vertices plus its 20 face normals reaches 22.7° coverage at 48 MiB total.
+- A graphics pipeline rasterizes the cube's exposed voxel faces into an `R8G8B8A8_UNORM` color target and an `R32_SFLOAT` depth target with a `D32_SFLOAT` hardware depth buffer. The projection accounts for Vulkan's top-left framebuffer / y-down NDC.
+- A compute shader (`shaders/compress.comp`) encodes each 4 × 4 block into a BC1 color block and a BC4 depth block in storage buffers. Empty color texels use BC1's transparent cutout (alpha 0); mixed/empty blocks therefore use BC1's 3-color + transparent mode.
+- Empty depth texels are not encoded as depth 0. Each is filled from the nearest valid texel in the same 4 × 4 block before BC4 encoding (an all-empty block stays zero), and the shaders use the BC1 alpha cutout to decide whether a depth is real. This keeps BC4's endpoints and 3-bit levels confined to actual surface depths instead of wasting range on zeros.
+- The buffers are copied into two texture arrays (`BC1_RGBA_UNORM_BLOCK` and `BC4_UNORM_BLOCK`), one layer per metacube (19.5 MiB each for 1536 layers, 39 MiB total). Empty metacube color layers are initialized to transparent cutout blocks (c0 == c1 with all indices 3), not zero BC1 blocks, since an all-zero BC1 block decodes as opaque; empty depth layers are zero.
+
+The generation is one-time startup work; all of the above happens at runtime on the GPU.
+
+### 3. Software ray tracing through impostors
+
+`shaders/common.glsl` implements the shared raytracer used by GI and sun shadows. `B` cycles three trace types (and switching clears GI history so the field is rebuilt):
+
+- **DDA**: exact voxel DDA through the whole world for GI and sun-shadow rays; ground-truth/debug reference (`--dda-debug` headless). As a conventional DDA GI reference it shoots 16 uniformly random probe-ray directions per update, not the view-aligned cube directions used by I/IX.
+- **I** (default): hybrid — exact DDA inside the ray's origin metacube, impostor views for every following cube.
+- **IX**: impostor views for every cube, including the origin cube. There is no intra-cell DDA in this mode, so near-surface hits and self-shadowing get the full impostor error (`--ix` headless). For a same-cell ray whose source-side view is blocked by a surface behind the origin, the tracer also checks the opposite impostor's depth at the point: if solid lies between that point and the outside along the ray, the ray is treated as immediately blocked; if the point can still access the outside, the ray continues normally. This uses only the impostor atlases (no voxel fill counts or DDA).
+
+- In the default I mode, a ray inside its origin metacube is traced exactly with voxel DDA. DDA mode does this for the whole ray; IX mode does not use DDA at all.
+- Empty impostor depth texels are filled from the nearest actually valid texel in the whole 32×32 view tile (not just the 4×4 compression block). Non-view-aligned sampling uses that filled depth to reproject the lookup first, then tests the cutout at the displaced position so empty/populated edges move with the depth; this single-step (non-POM) mapping is shared by GI tracing and the billboard debug view. View-aligned (cube-direction) rays are exact orthographic rays and skip the reprojection step.
+- Once the ray leaves the origin cube, each metacube it crosses is tested by sampling its impostor:
+  - choose the cube-direction view whose normal best opposes the ray (`max dot(n, -dir)`),
+  - read one BC1 color texel (whose alpha is the coverage cutout) and, only for covered texels, one BC4 depth texel chosen from the ray's absolute orientation after a depth-based lookup shift,
+  - decode the surface depth, reject it when it lies outside the cube's ray interval by more than the tolerance below, and reconstruct a shading normal from the depth gradient. Cut-out neighbors in the gradient fall back to the center depth.
+- The lookup shift is a single basic displacement step (non-POM): the first depth sample estimates the surface position along the ray, the lookup is moved to that projected position, and the final sample is taken there.
+- Hit acceptance uses an EARLY/LATE window of ±1.05 world units around the cube ray interval. A tighter window leaks sunlight in caves; the window is still a tolerance, not an exact interval test.
+- Each cube's impostor is built from its **own isolated solid occupancy**: faces on a cube boundary are kept even when the adjacent world voxel is solid. Otherwise solid-to-solid boundaries vanish from the views and rays tunnel through thick rock. (Interior solid-to-solid faces remain hidden, same as in the normal mesh.)
+- Transparent sky is returned when the ray leaves the world.
+- Sun-shadow rays (GI on only) start with a 0.6-world-unit normal bias. Near-vertical views showed dark slivers along a metacube boundary in sunlit grass; increasing the bias from 0.25 to 0.6 removed them. Grazing rays from ground cells were picking up false impostor hits at cell boundaries. With bias 0.6 and the ±1.05 window, the seam view and a dark-cave leak view are clean while a naturally open cave still receives light.
+
+No ray-tracing hardware or RT extensions are used.
+
+### Cascaded shadow map (`M` / `--csm`)
+
+- Optional 4-cascade `D32_SFLOAT` shadow maps, 2048 × 2048 per cascade, rendered depth-only from the static terrain mesh with orthographic light views fitted to isotropic spheres around the camera. The shadow maps are per-frame-slot double buffered.
+- Cascades are selected by radial distance from the camera, and their light-view fits depend only on camera position and sun direction — camera yaw, pitch and aspect do not affect them.
+- When enabled, final direct-sun visibility in GI mode and no-GI DDA-shadows mode samples the CSM with a hardware linear depth-comparison sampler (one lookup = hardware 2×2 PCF), plus normal offset and depth bias, instead of casting shadow rays through `traceScene` or `ddaWorld`. It does nothing in the no-GI unshadowed mode.
+- GI probe primary rays and their real-sun-direction visibility rays use the selected trace type. CSM only replaces the final direct-sun visibility.
+
+### 4. GI accumulation
+
+- A 3D probe field (one probe per voxel, 128 × 48 × 128) stores incident-radiance **L1 spherical harmonics**: four RGB coefficients (`L00`, `L1x`, `L1y`, `L1z`) in four `RGBA16F` 3D storage images. The alpha channel of the first image stores the accumulated batch count.
+- Two history sets are ping-ponged (8 images total, 48 MiB). Solid voxels get zero probes and are skipped during interpolation.
+- While GI is active, not paused, and not yet converged, every frame:
+  - `gi_copy.comp` copies the current history into the write set (clearing solid probes).
+  - `gi_update.comp` updates 8 z-slices of probes. In I and IX, each air probe shoots rays along the 26 cube face/edge/vertex directions (the same directions as the impostor views), weighted by their spherical Voronoi solid angles. Every cube the ray enters then selects the exactly opposite orthographic view, so its projection matches the ray direction and cannot leak through silhouette/edge mismatch. DDA mode is the conventional reference: it instead shoots 16 uniformly random directions per update with 4π/N Monte Carlo weights, using exact voxel traversal.
+  - A ray that hits a surface evaluates:
+    - direct sun with a shadow ray through the same scene (I/IX blend visibility from the real sun direction, the nearest view-axis direction, and a per-frame jittered sun direction; DDA traces only the real sun direction), and
+    - indirect light from the previous frame's probe field, sampled trilinearly at the hit point and projected onto the hit normal.
+  - The result is projected into L1 SH (with the 4π measure factor), then blended into the probe with `alpha = 1 / (count + 1)` until the probe reaches 128 samples. Probes at 128 are skipped by `gi_update.comp`.
+- After every completed sweep (16 frames at 8 slices per frame), the CPU reads the sweep's atomic-max probe change written by `gi_update.comp`. When the maximum absolute SH coefficient change is at most `0.01`, GI is marked converged and the history copy and slice-update dispatches are skipped entirely. The default view reaches this around 20 sweeps, far before the 128-sample history cap. A reset, lighting-mode change, or trace-type change restarts accumulation and updates.
+- While the billboard debug view (`V` / `--impostor-debug`) is active, lighting updates are paused: no GI copy/update dispatches and no CSM shadow pass run. GI state/history is frozen and resumes when the debug view is left.
+- With GI on, terrain fragments add direct sun (ray-traced shadow, or CSM when `M`/`--csm` is enabled) plus the trilinearly interpolated indirect SH field. Visible only after a few frames as the ping-pong sweeps through the world; `R` clears history.
+- With GI off there are two fallback modes. Both use a hemisphere ambient gradient (cool sky ambient on upward faces blending to warm ground bounce on downward faces) and skip GI lookups. **No GI, no shadows** (`--gi-off`, or `G` once from GI) leaves direct sun unshadowed. **No GI, DDA shadows** (`--dda-shadows`, or `G` again) shadows direct sun with exact voxel DDA instead of impostors. Leaving GI clears both ping-pong history sets, so returning to GI restarts accumulation from zero; the GI history stays cleared while cycling through the two no-GI modes.
+
+The GI field is progressive and temporally accumulated (DDGI-style probe grid with L1 radiance), not a per-frame direct solve.
+
+### 5. Vulkan 1.3 renderer
+
+- Raw `ash` Vulkan 1.3 with dynamic rendering and `synchronization2` barriers.
+- Compute pipelines for impostor compression, GI history copy, and GI slice updates.
+- Graphics pipelines for impostor view rasterization, sky, terrain, and debug billboards.
+- A single graphics+compute queue; two frames in flight; per-frame UBO/readback synchronization.
+- `winit` 0.30 event loop for the window and input.
+- Screenshot readback uses `TRANSFER_SRC` on the swapchain image (windowed `F12`) or on an offscreen `R8G8B8A8_UNORM` image (headless). PNG encoding uses the `png` crate.
+
+## Project layout
+
+```
+src/
+  main.rs      CLI, window vs. headless entry points, orphan-console hiding
+  app.rs       winit handlers, first-person camera, input, F12 screenshots
+  vk.rs        Vulkan 1.3 renderer, impostor generation, GI, debug billboards
+  lib.rs       library module exports
+  noise.rs     3D Perlin noise + fBm
+  world.rs     world generation
+  views.rs     cube-face/edge/vertex view bases, projection constants
+  blocks.rs    block table + procedural texture array
+  mesh.rs      terrain and per-metacube source vertex builders
+shaders/
+  common.glsl      DDA, impostor sampling/tracing, displacement step, GI lookup
+  impostor.*       impostor view rasterization
+  compress.comp    BC1/BC4 block encoding
+  gi_copy.comp     history ping-pong copy
+  gi_update.comp   progressive probe GI
+  sky.*            sky background
+  world.*          terrain shading (sun shadow + GI)
+  billboard.*      impostor billboard debug view
+docs/              README screenshots
+```
+
+## Limitations / notes
+
+- The 32 × 32, 26-view impostors are deliberately primitive. Nearest-view selection and single-texel sampling produce visible seams, blockiness, and angular error. The single displacement step reduces the angle error but does not eliminate it.
+- The debug billboard view intentionally shows those impostors directly; gaps between billboards remain.
+- GI is indirect-light-only in the probe field; direct sun is added analytically in the shading pass. Sky visibility comes from probes missing the world and seeing the sky dome.
+- No water, transparency, entities, or physics; this is a noclip fly-through demo.
+- World seed is fixed. Framebuffer images use manual gamma; the swapchain format is chosen as UNORM.
+- The window path currently uses a Win32 surface (with `raw-window-handle`); Linux/macOS window support would need the corresponding surface extensions.
+- The default headless frame count is chosen to balance runtime and convergence. GI keeps refining indefinitely up to its history cap.
