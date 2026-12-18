@@ -144,6 +144,12 @@ vec3 skyRadiance(vec3 d) {
     return mix(sky, u.sky_ground.rgb, clamp(-d.y * 2.0, 0.0, 1.0));
 }
 
+vec3 hemisphereAmbient(vec3 n) {
+    vec3 sky_ambient = vec3(0.36, 0.44, 0.56);
+    vec3 ground_ambient = vec3(0.18, 0.16, 0.14);
+    return mix(ground_ambient, sky_ambient, 0.5 + 0.5 * n.y);
+}
+
 // ---------------------------------------------------------------------------
 // Intra-cube voxel DDA (used for rays that start inside a metacube and as the
 // exact fallback where the impostor views cannot represent the geometry).
@@ -661,7 +667,10 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
         }
     }
     if (wsum <= 1e-6) {
-        return vec3(0.0);
+        // No in-bounds air probes around this point (for example, a face on
+        // or beyond the edge of the GI grid). Use the same hemisphere ambient
+        // fallback as non-GI shading instead of returning black.
+        return hemisphereAmbient(n);
     }
     a0 /= wsum;
     ax /= wsum;

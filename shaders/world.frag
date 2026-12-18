@@ -118,9 +118,7 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     if (gi_enabled) {
         indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
     } else {
-        vec3 sky_ambient = vec3(0.36, 0.44, 0.56);
-        vec3 ground_ambient = vec3(0.18, 0.16, 0.14);
-        indirect = mix(ground_ambient, sky_ambient, 0.5 + 0.5 * rn.y);
+        indirect = hemisphereAmbient(rn);
     }
     return rh.albedo * (direct + indirect);
 }
@@ -170,9 +168,7 @@ void main() {
     if (gi_enabled) {
         indirect = sampleGiBounce(v_pos + n * 0.75, n);
     } else {
-        vec3 sky_ambient = vec3(0.36, 0.44, 0.56);
-        vec3 ground_ambient = vec3(0.18, 0.16, 0.14);
-        indirect = mix(ground_ambient, sky_ambient, 0.5 + 0.5 * n.y);
+        indirect = hemisphereAmbient(n);
     }
 
     vec3 col;
