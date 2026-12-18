@@ -121,7 +121,7 @@ The remaining cracks between neighboring billboards are inherent to this coarse 
 
 - 128 × 48 × 128 voxels, divided into 16 × 6 × 16 metacubes of 8³ voxels.
 - 3D Perlin noise (`src/noise.rs`) for continental shape, hills, ridge/mountain detail, and winding caves. Carving extends up to the terrain top, so a few tunnels break through as natural cave mouths/skylights and caves receive real sky light instead of being sealed pockets.
-- Block types: grass, dirt, stone, sand, snow, log, leaves, bedrock. Block textures are generated procedurally into a 16×16 texture array (`src/blocks.rs`).
+- Block types: grass, dirt, stone, sand, snow, log, leaves, bedrock. Block textures are generated procedurally into a 16×16 texture array (`src/blocks.rs`). The shared texture-array sampler repeats on U/V (each array layer has its own atlas tile and no mipmaps), so trimesh faces with world-space tiling UVs sample properly instead of clamping to an edge texel; the array layer coordinate remains clamped.
 - A static terrain mesh is built from exposed voxel faces (`src/mesh.rs`).
 
 ### 2. Runtime impostor generation (34 views → BC1 + BC4 + BC1 normals)
