@@ -86,16 +86,6 @@ void main() {
     vec3 sz = vec3(0.0);
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
-    int sunView = 0;
-    float bestSunDot = -1e9;
-    for (int i = 0; i < VIEW_COUNT; i++) {
-        float d = dot(u.view_n[i].xyz, sunDir);
-        if (d > bestSunDot) {
-            bestSunDot = d;
-            sunView = i;
-        }
-    }
-    vec3 sunViewDir = u.view_n[sunView].xyz;
 
     // I/IX shoot along the 26 cube face/edge/vertex directions so every
     // crossed cube has an exactly matching orthographic impostor view. DDA is
@@ -129,21 +119,8 @@ void main() {
                 Hit shadowHit;
                 // Same 0.6-world-unit bias as the surface shader: avoids false
                 // grazing hits from neighboring impostor cells at boundaries.
-                float visSun = traceScene(h.pos + n * 0.6, sunDir, SHADOW_MAX_DIST, shadowHit) ? 0.0 : 1.0;
-                if (int(u.gi_params.z + 0.5) == 1) {
-                    visibility = visSun;
-                } else {
-                    // Partially-random-walk spill: blend the real-sun estimate
-                    // with the same visibility along the nearest view axis
-                    // (where impostor sampling has no angular error) and a
-                    // slightly jittered sun-ray estimate.
-                    Hit viewHit;
-                    float visView = traceScene(h.pos + n * 0.6, sunViewDir, SHADOW_MAX_DIST, viewHit) ? 0.0 : 1.0;
-                    vec3 jitter = randomDirection(c, pc.frame + 17u, uint(r));
-                    vec3 jitterDir = normalize(sunDir + 0.5 * jitter);
-                    Hit jitterHit;
-                    float visJitter = traceScene(h.pos + n * 0.6, jitterDir, SHADOW_MAX_DIST, jitterHit) ? 0.0 : 1.0;
-                    visibility = (visSun + visView + visJitter) / 3.0;
+                if (traceScene(h.pos + n * 0.6, sunDir, SHADOW_MAX_DIST, shadowHit)) {
+                    visibility = 0.0;
                 }
             }
             vec3 direct = u.sun_color.rgb * (ndlSun * visibility);

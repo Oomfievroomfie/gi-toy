@@ -149,7 +149,7 @@ No ray-tracing hardware or RT extensions are used.
   - `gi_copy.comp` copies the current history into the write set (clearing solid probes).
   - `gi_update.comp` updates 8 z-slices of probes. In I and IX, each air probe shoots rays along the 26 cube face/edge/vertex directions (the same directions as the impostor views), weighted by their spherical Voronoi solid angles. Every cube the ray enters then selects the exactly opposite orthographic view, so its projection matches the ray direction and cannot leak through silhouette/edge mismatch. DDA mode is the conventional reference: it instead shoots 16 uniformly random directions per update with 4π/N Monte Carlo weights, using exact voxel traversal.
   - A ray that hits a surface evaluates:
-    - direct sun with a shadow ray through the same scene (I/IX blend visibility from the real sun direction, the nearest view-axis direction, and a per-frame jittered sun direction; DDA traces only the real sun direction), and
+    - direct sun with a shadow ray through the same scene, and
     - indirect light from the previous frame's probe field, sampled trilinearly at the hit point and projected onto the hit normal.
   - The result is projected into L1 SH (with the 4π measure factor), then blended into the probe with `alpha = 1 / (count + 1)` until the probe reaches 128 samples. Probes at 128 are skipped by `gi_update.comp`.
   - After blending, the L1 coefficients are constrained to keep the reconstructed radiance nonnegative: `|L1| <= L0 * Y0 / Y1`. An unconstrained L1 projection of a bright, localized patch develops a negative lobe (SH ringing), which shows up as a black ring around the patch and grows as the GI converges.
