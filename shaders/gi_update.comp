@@ -84,16 +84,17 @@ void main() {
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
-    // I/IX shoot along the 34 orthographic impostor view directions so every
-    // crossed cube has an exactly matching orthographic impostor view. DDA is
-    // the conventional reference and instead uses uniform random directions
-    // with Monte Carlo 4*pi/N weights; DDA does not need view-aligned rays.
-    bool ddaReference = int(u.gi_params.z + 0.5) == 1;
-    int rayCount = ddaReference ? DDA_RAY_COUNT : activeViewCount();
+    // I/IX shoot along the orthographic impostor view directions so every
+    // crossed cube has an exactly matching view. DDA and Raycast are the
+    // exact references and instead use uniform random directions with
+    // Monte Carlo 4*pi/N weights; neither needs view-aligned rays.
+    int traceType = int(u.gi_params.z + 0.5);
+    bool uniformReference = traceType == 1 || traceType == 3;
+    int rayCount = uniformReference ? DDA_RAY_COUNT : activeViewCount();
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
         float weight;
-        if (ddaReference) {
+        if (uniformReference) {
             dir = randomDirection(c, pc.frame, uint(r));
             weight = 12.566370614359172 / float(DDA_RAY_COUNT);
         } else {

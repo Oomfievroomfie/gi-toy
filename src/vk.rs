@@ -86,6 +86,8 @@ pub enum TraceMode {
     Dda,
     /// 2 = IX: impostor views for every cube, including the origin cube.
     ImpostorAll,
+    /// 3 = hardware ray query over the opaque triangle mesh.
+    Raycast,
 }
 
 impl TraceMode {
@@ -94,6 +96,7 @@ impl TraceMode {
             TraceMode::Hybrid => "I",
             TraceMode::Dda => "DDA",
             TraceMode::ImpostorAll => "IX",
+            TraceMode::Raycast => "RAYCAST",
         }
     }
 
@@ -102,6 +105,7 @@ impl TraceMode {
             TraceMode::Hybrid => 0.0,
             TraceMode::Dda => 1.0,
             TraceMode::ImpostorAll => 2.0,
+            TraceMode::Raycast => 3.0,
         }
     }
 }
@@ -329,6 +333,7 @@ struct VkCore {
     mem_props: vk::PhysicalDeviceMemoryProperties,
     sampler: vk::Sampler,
     device_name: String,
+    ray_query_supported: bool,
 }
 
 impl VkCore {
@@ -475,9 +480,43 @@ impl VkCore {
             let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(true)
                 .synchronization2(true);
+            let device_ext_props = instance
+                .enumerate_device_extension_properties(physical_device)
+                .unwrap_or_default();
+            let has_device_ext = |name: &std::ffi::CStr| {
+                device_ext_props
+                    .iter()
+                    .any(|p| p.extension_name_as_c_str().map_or(false, |n| n == name))
+            };
+            let ray_extensions_supported = has_device_ext(khr::acceleration_structure::NAME)
+                && has_device_ext(khr::ray_query::NAME)
+                && has_device_ext(khr::deferred_host_operations::NAME);
+            let mut query_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut query_ray = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let mut query_bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+            let mut query_features = vk::PhysicalDeviceFeatures2::default();
+            query_features = query_features.push_next(&mut query_accel);
+            query_features = query_features.push_next(&mut query_ray);
+            query_features = query_features.push_next(&mut query_bda);
+            instance.get_physical_device_features2(physical_device, &mut query_features);
+            let ray_query_supported = ray_extensions_supported
+                && query_accel.acceleration_structure == vk::TRUE
+                && query_ray.ray_query == vk::TRUE
+                && query_bda.buffer_device_address == vk::TRUE;
+            let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+                .acceleration_structure(ray_query_supported);
+            let mut ray_features =
+                vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(ray_query_supported);
+            let mut bda_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
+                .buffer_device_address(ray_query_supported);
             let mut features2 = vk::PhysicalDeviceFeatures2::default();
             features2.features.shader_storage_image_extended_formats = vk::TRUE;
-            let mut features2 = features2.push_next(&mut features13);
+            features2 = features2.push_next(&mut features13);
+            if ray_query_supported {
+                features2 = features2.push_next(&mut accel_features);
+                features2 = features2.push_next(&mut ray_features);
+                features2 = features2.push_next(&mut bda_features);
+            }
 
             let queue_priorities = [1.0f32];
             let queue_info = [vk::DeviceQueueCreateInfo::default()
@@ -486,6 +525,11 @@ impl VkCore {
             let mut device_extension_names: Vec<*const std::os::raw::c_char> = Vec::new();
             if surface.is_some() {
                 device_extension_names.push(khr::swapchain::NAME.as_ptr());
+            }
+            if ray_query_supported {
+                device_extension_names.push(khr::acceleration_structure::NAME.as_ptr());
+                device_extension_names.push(khr::ray_query::NAME.as_ptr());
+                device_extension_names.push(khr::deferred_host_operations::NAME.as_ptr());
             }
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_info)
@@ -541,6 +585,7 @@ impl VkCore {
                 mem_props,
                 sampler,
                 device_name,
+                ray_query_supported,
             })
         }
     }
@@ -1227,6 +1272,24 @@ unsafe fn write_buffer_descriptor(
     device.update_descriptor_sets(&[write], &[]);
 }
 
+unsafe fn write_acceleration_descriptor(
+    device: &Device,
+    set: vk::DescriptorSet,
+    binding: u32,
+    acceleration_structure: vk::AccelerationStructureKHR,
+) {
+    let structures = [acceleration_structure];
+    let mut accel_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+        .acceleration_structures(&structures);
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(binding)
+        .descriptor_count(1)
+        .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+        .push_next(&mut accel_info);
+    device.update_descriptor_sets(&[write], &[]);
+}
+
 unsafe fn create_shader_module(device: &Device, bytes: &[u8]) -> Result<vk::ShaderModule, String> {
     let code = shader_bytes(bytes)?;
     let info = vk::ShaderModuleCreateInfo::default().code(&code);
@@ -1369,6 +1432,15 @@ unsafe fn create_graphics_pipeline(
 
 // ---- Scene resources --------------------------------------------------------
 
+struct RaySceneResources {
+    acceleration_structure: vk::AccelerationStructureKHR,
+    acceleration_buffer: vk::Buffer,
+    acceleration_memory: vk::DeviceMemory,
+    blas: vk::AccelerationStructureKHR,
+    blas_buffer: vk::Buffer,
+    blas_memory: vk::DeviceMemory,
+}
+
 struct SceneResources {
     scene_buffers: [vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     scene_memories: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
@@ -1382,6 +1454,7 @@ struct SceneResources {
     world_vb_memory: vk::DeviceMemory,
     world_vertex_count: u32,
     shadow_vertex_count: u32,
+    ray_scene: Option<RaySceneResources>,
 }
 
 unsafe fn create_scene_resources(
@@ -1529,16 +1602,29 @@ unsafe fn create_scene_resources(
         bytemuck::cast_slice(&voxel_words),
         vk::BufferUsageFlags::STORAGE_BUFFER,
     )?;
-    let (world_vb, world_vb_memory) = core.upload_buffer(
-        bytemuck::cast_slice(world_mesh),
-        vk::BufferUsageFlags::VERTEX_BUFFER,
-    )?;
+    let mut world_vb_usage = vk::BufferUsageFlags::VERTEX_BUFFER;
+    if core.ray_query_supported {
+        world_vb_usage |= vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+    }
+    let (world_vb, world_vb_memory) =
+        core.upload_buffer(bytemuck::cast_slice(world_mesh), world_vb_usage)?;
     // Water quads are appended after the opaque terrain mesh. The shadow pass
     // must stop before them.
     let shadow_vertex_count = world_mesh
         .iter()
         .take_while(|v| v.layer != WATER_LAYER as f32)
         .count() as u32;
+    let ray_scene = if core.ray_query_supported {
+        Some(create_ray_scene_resources(
+            core,
+            world_vb,
+            shadow_vertex_count / 3,
+        )?)
+    } else {
+        None
+    };
 
     Ok(SceneResources {
         scene_buffers,
@@ -1553,6 +1639,214 @@ unsafe fn create_scene_resources(
         world_vb_memory,
         world_vertex_count: world_mesh.len() as u32,
         shadow_vertex_count,
+        ray_scene,
+    })
+}
+
+unsafe fn create_ray_scene_resources(
+    core: &VkCore,
+    world_vb: vk::Buffer,
+    primitive_count: u32,
+) -> Result<RaySceneResources, String> {
+    let accel = ash::khr::acceleration_structure::Device::new(&core.instance, &core.device);
+    let world_address = core
+        .device
+        .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(world_vb));
+    let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+        .vertex_format(vk::Format::R32G32B32_SFLOAT)
+        .vertex_data(vk::DeviceOrHostAddressConstKHR {
+            device_address: world_address,
+        })
+        .vertex_stride(size_of::<WorldVertex>() as u64)
+        .max_vertex(primitive_count * 3)
+        .index_type(vk::IndexType::NONE_KHR)
+        .index_data(vk::DeviceOrHostAddressConstKHR::default())
+        .transform_data(vk::DeviceOrHostAddressConstKHR::default());
+    let geometry = vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+        .flags(vk::GeometryFlagsKHR::OPAQUE)
+        .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
+    let geometries = [geometry];
+    let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+        .geometries(&geometries);
+    let mut blas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+    accel.get_acceleration_structure_build_sizes(
+        vk::AccelerationStructureBuildTypeKHR::DEVICE,
+        &build_info,
+        &[primitive_count],
+        &mut blas_sizes,
+    );
+    let (blas_buffer, blas_memory) = core.create_buffer(
+        blas_sizes.acceleration_structure_size,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let blas = vk_try!(
+        accel.create_acceleration_structure(
+            &vk::AccelerationStructureCreateInfoKHR::default()
+                .buffer(blas_buffer)
+                .size(blas_sizes.acceleration_structure_size)
+                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
+            None
+        ),
+        "create BLAS"
+    );
+    let (blas_scratch, blas_scratch_memory) = core.create_buffer(
+        blas_sizes.build_scratch_size + 255,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let blas_scratch_address = {
+        let addr = core.device.get_buffer_device_address(
+            &vk::BufferDeviceAddressInfo::default().buffer(blas_scratch),
+        );
+        (addr + 255) & !255
+    };
+    let build_info =
+        build_info
+            .dst_acceleration_structure(blas)
+            .scratch_data(vk::DeviceOrHostAddressKHR {
+                device_address: blas_scratch_address,
+            });
+    let range =
+        vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitive_count);
+    let ranges = [range];
+    core.one_time(|device, cb| {
+        barrier_memory(
+            device,
+            cb,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags2::SHADER_READ,
+        );
+        accel.cmd_build_acceleration_structures(cb, &[build_info], &[&ranges]);
+        barrier_memory(
+            device,
+            cb,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags2::SHADER_READ,
+        );
+    })?;
+    destroy_buffer(&core.device, blas_scratch, blas_scratch_memory);
+    let blas_address = accel.get_acceleration_structure_device_address(
+        &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(blas),
+    );
+    let instance = vk::AccelerationStructureInstanceKHR {
+        transform: vk::TransformMatrixKHR {
+            matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        },
+        instance_custom_index_and_mask: vk::Packed24_8::new(0, 0xff),
+        instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+            0,
+            vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
+        ),
+        acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+            device_handle: blas_address,
+        },
+    };
+    let instance_bytes = std::slice::from_raw_parts(
+        (&instance as *const vk::AccelerationStructureInstanceKHR) as *const u8,
+        size_of::<vk::AccelerationStructureInstanceKHR>(),
+    );
+    let (instance_buffer, instance_memory) = core.upload_buffer(
+        instance_bytes,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+    )?;
+    let instance_address = core
+        .device
+        .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(instance_buffer));
+    let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+        .array_of_pointers(false)
+        .data(vk::DeviceOrHostAddressConstKHR {
+            device_address: instance_address,
+        });
+    let geometry = vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+        .flags(vk::GeometryFlagsKHR::OPAQUE)
+        .geometry(vk::AccelerationStructureGeometryDataKHR { instances });
+    let geometries = [geometry];
+    let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+        .geometries(&geometries);
+    let mut tlas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+    accel.get_acceleration_structure_build_sizes(
+        vk::AccelerationStructureBuildTypeKHR::DEVICE,
+        &build_info,
+        &[1],
+        &mut tlas_sizes,
+    );
+    let (acceleration_buffer, acceleration_memory) = core.create_buffer(
+        tlas_sizes.acceleration_structure_size,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let acceleration_structure = vk_try!(
+        accel.create_acceleration_structure(
+            &vk::AccelerationStructureCreateInfoKHR::default()
+                .buffer(acceleration_buffer)
+                .size(tlas_sizes.acceleration_structure_size)
+                .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL),
+            None
+        ),
+        "create TLAS"
+    );
+    let (tlas_scratch, tlas_scratch_memory) = core.create_buffer(
+        tlas_sizes.build_scratch_size + 255,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let tlas_scratch_address = {
+        let addr = core.device.get_buffer_device_address(
+            &vk::BufferDeviceAddressInfo::default().buffer(tlas_scratch),
+        );
+        (addr + 255) & !255
+    };
+    let build_info = build_info
+        .dst_acceleration_structure(acceleration_structure)
+        .scratch_data(vk::DeviceOrHostAddressKHR {
+            device_address: tlas_scratch_address,
+        });
+    let range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(1);
+    let ranges = [range];
+    core.one_time(|device, cb| {
+        barrier_memory(
+            device,
+            cb,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags2::SHADER_READ,
+        );
+        accel.cmd_build_acceleration_structures(cb, &[build_info], &[&ranges]);
+        barrier_memory(
+            device,
+            cb,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags2::SHADER_READ,
+        );
+    })?;
+    destroy_buffer(&core.device, tlas_scratch, tlas_scratch_memory);
+    destroy_buffer(&core.device, instance_buffer, instance_memory);
+    Ok(RaySceneResources {
+        acceleration_structure,
+        acceleration_buffer,
+        acceleration_memory,
+        blas,
+        blas_buffer,
+        blas_memory,
     })
 }
 
@@ -2486,6 +2780,7 @@ struct GiResources {
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
     update_pipeline: vk::Pipeline,
+    update_pipeline_ray: Option<vk::Pipeline>,
     /// Indexed [frame slot][history set currently used as readable input].
     compute_sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
 }
@@ -2617,6 +2912,15 @@ unsafe fn create_gi_resources(
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp.spv")),
         pipeline_layout,
     )?;
+    let update_pipeline_ray = if core.ray_query_supported {
+        Some(create_compute_pipeline(
+            &core.device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp_ray.spv")),
+            pipeline_layout,
+        )?)
+    } else {
+        None
+    };
     let mut compute_sets = [[vk::DescriptorSet::null(); 2]; MAX_FRAMES_IN_FLIGHT];
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
         for front in 0..2 {
@@ -2679,6 +2983,18 @@ unsafe fn create_gi_resources(
                 core.sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
+            if let Some(ray) = &scene.ray_scene {
+                write_buffer_descriptor(
+                    &core.device,
+                    set,
+                    14,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    scene.world_vb,
+                    0,
+                    vk::WHOLE_SIZE,
+                );
+                write_acceleration_descriptor(&core.device, set, 13, ray.acceleration_structure);
+            }
             compute_sets[frame][front] = set;
         }
     }
@@ -2688,6 +3004,7 @@ unsafe fn create_gi_resources(
         pipeline_layout,
         copy_pipeline,
         update_pipeline,
+        update_pipeline_ray,
         compute_sets,
     })
 }
@@ -2748,8 +3065,10 @@ struct GraphicsResources {
     pipeline_layout: vk::PipelineLayout,
     sky_pipeline: vk::Pipeline,
     world_pipeline: vk::Pipeline,
+    world_pipeline_ray: Option<vk::Pipeline>,
     /// Rasterized impostor billboards (debug view).
     billboard_pipeline: vk::Pipeline,
+    billboard_pipeline_ray: Option<vk::Pipeline>,
     /// Top-left bitmap-font camera/state readout.
     hud_pipeline: vk::Pipeline,
     /// Depth-only world pass for the cascaded shadow map.
@@ -2885,6 +3204,24 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
+    let world_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_ray.spv")),
+                vertex_bindings: &world_bindings,
+                vertex_attributes: &world_attributes,
+                color_formats: &color_formats,
+                depth_format: DEPTH_FORMAT,
+                depth_test: true,
+                blend: true,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
 
     let billboard_bindings = [vk::VertexInputBindingDescription {
         binding: 0,
@@ -2925,6 +3262,24 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
+    let billboard_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_frag_ray.spv")),
+                vertex_bindings: &billboard_bindings,
+                vertex_attributes: &billboard_attributes,
+                color_formats: &color_formats,
+                depth_format: DEPTH_FORMAT,
+                depth_test: true,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
 
     let hud_bindings = [vk::VertexInputBindingDescription {
         binding: 0,
@@ -3045,6 +3400,18 @@ unsafe fn create_graphics_resources(
                 core.sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
+            if let Some(ray) = &scene.ray_scene {
+                write_buffer_descriptor(
+                    &core.device,
+                    set,
+                    14,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    scene.world_vb,
+                    0,
+                    vk::WHOLE_SIZE,
+                );
+                write_acceleration_descriptor(&core.device, set, 13, ray.acceleration_structure);
+            }
             sets[frame][front] = set;
         }
     }
@@ -3053,7 +3420,9 @@ unsafe fn create_graphics_resources(
         pipeline_layout,
         sky_pipeline,
         world_pipeline,
+        world_pipeline_ray,
         billboard_pipeline,
+        billboard_pipeline_ray,
         hud_pipeline,
         shadow_pipeline,
         tonemap_pipeline,
@@ -3066,7 +3435,10 @@ unsafe fn create_graphics_resources(
 
 // ---- Final renderer --------------------------------------------------------
 
-unsafe fn create_gfx_set_layout(device: &Device) -> Result<vk::DescriptorSetLayout, String> {
+unsafe fn create_gfx_set_layout(
+    device: &Device,
+    ray_query_supported: bool,
+) -> Result<vk::DescriptorSetLayout, String> {
     let frag = vk::ShaderStageFlags::FRAGMENT;
     let vert_frag = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
     let mut bindings = Vec::new();
@@ -3084,10 +3456,21 @@ unsafe fn create_gfx_set_layout(device: &Device) -> Result<vk::DescriptorSetLayo
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         frag,
     ));
+    if ray_query_supported {
+        bindings.push(binding(
+            13,
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+            frag,
+        ));
+        bindings.push(binding(14, vk::DescriptorType::STORAGE_BUFFER, frag));
+    }
     create_set_layout(device, &bindings)
 }
 
-unsafe fn create_compute_set_layout(device: &Device) -> Result<vk::DescriptorSetLayout, String> {
+unsafe fn create_compute_set_layout(
+    device: &Device,
+    ray_query_supported: bool,
+) -> Result<vk::DescriptorSetLayout, String> {
     let compute = vk::ShaderStageFlags::COMPUTE;
     let mut bindings = Vec::new();
     bindings.push(binding(
@@ -3110,6 +3493,14 @@ unsafe fn create_compute_set_layout(device: &Device) -> Result<vk::DescriptorSet
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         compute,
     ));
+    if ray_query_supported {
+        bindings.push(binding(
+            13,
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+            compute,
+        ));
+        bindings.push(binding(14, vk::DescriptorType::STORAGE_BUFFER, compute));
+    }
     create_set_layout(device, &bindings)
 }
 
@@ -3289,8 +3680,8 @@ unsafe fn create_render_assets(
     hdr_view: vk::ImageView,
 ) -> Result<RenderAssets, String> {
     let pool = create_descriptor_pool(&core.device)?;
-    let gfx_set_layout = create_gfx_set_layout(&core.device)?;
-    let compute_set_layout = create_compute_set_layout(&core.device)?;
+    let gfx_set_layout = create_gfx_set_layout(&core.device, core.ray_query_supported)?;
+    let compute_set_layout = create_compute_set_layout(&core.device, core.ray_query_supported)?;
     let scene = create_scene_resources(core, &data.world, &data.atlas, &data.world_mesh)?;
     let shadow = create_shadow_resources(core)?;
     let impostor = create_impostor_resources(
@@ -3771,6 +4162,7 @@ fn readback_to_rgba(raw: &[u8], format: vk::Format) -> Vec<u8> {
 
 pub struct Renderer {
     core: VkCore,
+    ray_query_supported: bool,
     pool: vk::DescriptorPool,
     gfx_set_layout: vk::DescriptorSetLayout,
     compute_set_layout: vk::DescriptorSetLayout,
@@ -3831,6 +4223,14 @@ impl Renderer {
         unsafe {
             let core = VkCore::new(Some(window.as_ref()))?;
             println!("gpu: {}", core.device_name);
+            println!(
+                "hardware ray query: {}",
+                if core.ray_query_supported {
+                    "available"
+                } else {
+                    "unavailable (Raycast mode skipped)"
+                }
+            );
             let swapchain =
                 create_swapchain(&core, requested_width.max(1), requested_height.max(1), true)?;
             let assets = create_render_assets(&core, &data, swapchain.format, swapchain.hdr_view)?;
@@ -3838,8 +4238,10 @@ impl Renderer {
             let billboards = create_billboards(&core)?;
             let hud = create_hud(&core)?;
 
+            let ray_query_supported = core.ray_query_supported;
             Ok(Renderer {
                 core,
+                ray_query_supported,
                 pool: assets.pool,
                 gfx_set_layout: assets.gfx_set_layout,
                 compute_set_layout: assets.compute_set_layout,
@@ -3899,6 +4301,14 @@ impl Renderer {
         unsafe {
             let core = VkCore::new(None)?;
             println!("gpu (headless): {}", core.device_name);
+            println!(
+                "hardware ray query: {}",
+                if core.ray_query_supported {
+                    "available"
+                } else {
+                    "unavailable (Raycast mode skipped)"
+                }
+            );
             let extent = vk::Extent3D {
                 width,
                 height,
@@ -3974,8 +4384,10 @@ impl Renderer {
                 );
             })?;
 
+            let ray_query_supported = core.ray_query_supported;
             Ok(Renderer {
                 core,
+                ray_query_supported,
                 pool: assets.pool,
                 gfx_set_layout: assets.gfx_set_layout,
                 compute_set_layout: assets.compute_set_layout,
@@ -4144,9 +4556,16 @@ impl Renderer {
         self.trace_mode
     }
 
+    pub fn ray_query_supported(&self) -> bool {
+        self.ray_query_supported
+    }
+
     /// Switch GI/sun-shadow ray tracing between hybrid I, pure-DDA reference,
     /// and all-impostor IX. Switching clears the accumulated GI field.
     pub fn set_trace_mode(&mut self, mode: TraceMode) {
+        if mode == TraceMode::Raycast && !self.ray_query_supported {
+            return;
+        }
         if self.trace_mode != mode {
             self.trace_mode = mode;
             self.gi_reset_pending = true;
@@ -4157,11 +4576,15 @@ impl Renderer {
     }
 
     pub fn cycle_trace_mode(&mut self) -> TraceMode {
-        let next = match self.trace_mode {
-            TraceMode::Dda => TraceMode::Hybrid,
+        let mut next = match self.trace_mode {
+            TraceMode::Dda => TraceMode::Raycast,
+            TraceMode::Raycast => TraceMode::Hybrid,
             TraceMode::Hybrid => TraceMode::ImpostorAll,
             TraceMode::ImpostorAll => TraceMode::Dda,
         };
+        if next == TraceMode::Raycast && !self.ray_query_supported {
+            next = TraceMode::Hybrid;
+        }
         self.set_trace_mode(next);
         next
     }
@@ -4341,7 +4764,14 @@ impl Renderer {
         );
 
         // Update the selected probe slices from the old history.
-        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.gi.update_pipeline);
+        let update_pipeline = if self.trace_mode == TraceMode::Raycast {
+            self.gi
+                .update_pipeline_ray
+                .unwrap_or(self.gi.update_pipeline)
+        } else {
+            self.gi.update_pipeline
+        };
+        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, update_pipeline);
         dev.cmd_bind_descriptor_sets(
             cb,
             vk::PipelineBindPoint::COMPUTE,
@@ -4612,22 +5042,32 @@ impl Renderer {
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.gfx.sky_pipeline);
         dev.cmd_draw(cb, 3, 1, 0, 0);
 
+        let billboard_pipeline = if self.trace_mode == TraceMode::Raycast {
+            self.gfx
+                .billboard_pipeline_ray
+                .unwrap_or(self.gfx.billboard_pipeline)
+        } else {
+            self.gfx.billboard_pipeline
+        };
+        let world_pipeline = if self.trace_mode == TraceMode::Raycast {
+            self.gfx
+                .world_pipeline_ray
+                .unwrap_or(self.gfx.world_pipeline)
+        } else {
+            self.gfx.world_pipeline
+        };
         if billboard_mode != BillboardMode::Normal {
             // Debug view: draw each metacube's selected cube-direction view as
             // a billboard quad (color/depth from the BC1/BC4 atlases). No DDA,
             // no terrain vertex buffer, and no actual-world GI or shadows.
             let count = self.billboards.counts[frame_slot];
             if count > 0 {
-                dev.cmd_bind_pipeline(
-                    cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.gfx.billboard_pipeline,
-                );
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, billboard_pipeline);
                 dev.cmd_bind_vertex_buffers(cb, 0, &[self.billboards.buffers[frame_slot]], &[0]);
                 dev.cmd_draw(cb, count, 1, 0, 0);
             }
         } else {
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.gfx.world_pipeline);
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, world_pipeline);
             dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
             dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
         }
@@ -5340,6 +5780,12 @@ impl Drop for Renderer {
             dev.destroy_pipeline(self.gfx.sky_pipeline, None);
             dev.destroy_pipeline(self.gfx.world_pipeline, None);
             dev.destroy_pipeline(self.gfx.billboard_pipeline, None);
+            if let Some(pipeline) = self.gfx.world_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline) = self.gfx.billboard_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
             dev.destroy_pipeline(self.gfx.tonemap_pipeline, None);
@@ -5359,6 +5805,9 @@ impl Drop for Renderer {
 
             dev.destroy_pipeline(self.gi.copy_pipeline, None);
             dev.destroy_pipeline(self.gi.update_pipeline, None);
+            if let Some(pipeline) = self.gi.update_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
             dev.destroy_pipeline_layout(self.gi.pipeline_layout, None);
             for set in 0..2 {
                 for img in &self.gi.images[set] {
@@ -5434,6 +5883,16 @@ impl Drop for Renderer {
                 self.impostor.impostor_vb_memory,
             );
 
+            if let Some(ray) = &self.scene.ray_scene {
+                let accel = ash::khr::acceleration_structure::Device::new(
+                    &self.core.instance,
+                    &self.core.device,
+                );
+                accel.destroy_acceleration_structure(ray.acceleration_structure, None);
+                accel.destroy_acceleration_structure(ray.blas, None);
+                destroy_buffer(dev, ray.acceleration_buffer, ray.acceleration_memory);
+                destroy_buffer(dev, ray.blas_buffer, ray.blas_memory);
+            }
             destroy_buffer(dev, self.scene.world_vb, self.scene.world_vb_memory);
             destroy_buffer(dev, self.scene.voxel_buffer, self.scene.voxel_memory);
             destroy_image(

@@ -86,4 +86,32 @@ fn main() {
             panic!("glslc failed to compile {}", input.display());
         }
     }
+
+    // Optional hardware-ray-query variants. A device without VK_KHR_ray_query
+    // never creates or binds these pipelines.
+    for (src, dst) in [
+        ("gi_update.comp", "gi_update_comp_ray.spv"),
+        ("world.frag", "world_frag_ray.spv"),
+        ("billboard.frag", "billboard_frag_ray.spv"),
+    ] {
+        let input = shader_dir.join(src);
+        let output = out_dir.join(dst);
+        let status = Command::new(&glslc)
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg("-DRAY_QUERY=1")
+            .arg("-I")
+            .arg(&shader_dir)
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+        if !status.success() {
+            panic!(
+                "glslc failed to compile ray-query variant of {}",
+                input.display()
+            );
+        }
+    }
 }

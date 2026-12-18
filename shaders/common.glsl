@@ -4,6 +4,10 @@
 // graphics shaders (graphics descriptor layout). Binding numbers are supplied
 // with macros before including this file.
 
+#ifdef RAY_QUERY
+#extension GL_EXT_ray_query : require
+#endif
+
 #ifndef UBO_BINDING
 #define UBO_BINDING 11
 #endif
@@ -18,6 +22,12 @@
 #endif
 #ifndef ATLAS_BINDING
 #define ATLAS_BINDING 12
+#endif
+#ifndef RAY_ACCEL_BINDING
+#define RAY_ACCEL_BINDING 13
+#endif
+#ifndef RAY_VERTEX_BINDING
+#define RAY_VERTEX_BINDING 14
 #endif
 #ifndef SH0_BINDING
 #define SH0_BINDING 2
@@ -47,7 +57,7 @@ struct Scene {
     vec4 sky_zenith;
     vec4 sky_horizon;
     vec4 sky_ground;
-vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA shadows), z = trace type (0 I, 1 DDA, 2 IX), w = water-reflection DDA debug
+vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA shadows), z = trace type (0 I, 1 DDA, 2 IX, 3 Raycast), w = water-reflection DDA debug
     ivec4 dims;       // world width, height, depth
     ivec4 cube_dims;  // metacube counts x/y/z, cube size
     vec4 view_n[VIEW_COUNT];
@@ -73,6 +83,13 @@ layout(set = 0, binding = ATLAS_BINDING) uniform sampler2DArray u_atlas;
 layout(std430, set = 0, binding = VOXEL_BINDING) readonly buffer VoxelBuffer {
     uint voxel_words[];
 } u_voxels;
+
+#ifdef RAY_QUERY
+layout(set = 0, binding = RAY_ACCEL_BINDING) uniform accelerationStructureEXT u_ray_accel;
+layout(std430, set = 0, binding = RAY_VERTEX_BINDING) readonly buffer RayVertexFloats {
+    float ray_vertex_floats[];
+} u_ray_vertices;
+#endif
 
 // Accumulated incident-radiance SH coefficients of the GI probe volume.
 // gi0 = L00 (alpha = accumulated batch count), gi1/2/3 = L1x/L1y/L1z.
@@ -542,10 +559,89 @@ bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 }
 
 // ---------------------------------------------------------------------------
+// Hardware ray-query reference path. It traverses a TLAS over the same opaque
+// world triangle mesh that CSM renders: exact triangle intersections, no
+// voxel DDA and no impostors.
+// ---------------------------------------------------------------------------
+#ifdef RAY_QUERY
+vec3 rayVertexPos(int i) {
+    int b = i * 9;
+    return vec3(
+        u_ray_vertices.ray_vertex_floats[b],
+        u_ray_vertices.ray_vertex_floats[b + 1],
+        u_ray_vertices.ray_vertex_floats[b + 2]
+    );
+}
+
+vec3 rayVertexNormal(int i) {
+    int b = i * 9 + 3;
+    return vec3(
+        u_ray_vertices.ray_vertex_floats[b],
+        u_ray_vertices.ray_vertex_floats[b + 1],
+        u_ray_vertices.ray_vertex_floats[b + 2]
+    );
+}
+
+bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+    hit.pos = origin;
+    hit.normal = vec3(0.0, 1.0, 0.0);
+    hit.albedo = vec3(0.0);
+    hit.t = 0.0;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(
+        q,
+        u_ray_accel,
+        gl_RayFlagsOpaqueEXT,
+        0xff,
+        origin,
+        0.0,
+        dir,
+        maxDist
+    );
+    while (rayQueryProceedEXT(q)) {}
+    if (rayQueryGetIntersectionTypeEXT(q, true)
+        != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return false;
+    }
+    float t = rayQueryGetIntersectionTEXT(q, true);
+    int prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    float w0 = 1.0 - bary.x - bary.y;
+    int v0 = prim * 3;
+    int v1 = v0 + 1;
+    int v2 = v0 + 2;
+    hit.pos = origin + dir * t;
+    hit.normal = normalize(
+        rayVertexNormal(v0) * w0
+        + rayVertexNormal(v1) * bary.x
+        + rayVertexNormal(v2) * bary.y
+    );
+    int u0 = v0 * 9 + 6;
+    int u1 = v1 * 9 + 6;
+    int u2 = v2 * 9 + 6;
+    vec2 uv = vec2(
+        u_ray_vertices.ray_vertex_floats[u0] * w0
+            + u_ray_vertices.ray_vertex_floats[u1] * bary.x
+            + u_ray_vertices.ray_vertex_floats[u2] * bary.y,
+        u_ray_vertices.ray_vertex_floats[u0 + 1] * w0
+            + u_ray_vertices.ray_vertex_floats[u1 + 1] * bary.x
+            + u_ray_vertices.ray_vertex_floats[u2 + 1] * bary.y
+    );
+    float layer = u_ray_vertices.ray_vertex_floats[v0 * 9 + 8] * w0
+        + u_ray_vertices.ray_vertex_floats[v1 * 9 + 8] * bary.x
+        + u_ray_vertices.ray_vertex_floats[v2 * 9 + 8] * bary.y;
+    hit.albedo = textureLod(u_atlas, vec3(uv, layer), 0.0).rgb;
+    hit.t = t;
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Scene trace used for GI and sun shadows. gi_params.z selects the trace type:
 //   0 = I  (hybrid: exact DDA inside the origin cube, impostors after that)
 //   1 = DDA (pure voxel traversal for the whole ray, debug reference)
 //   2 = IX (impostor views for every cube, including the origin cube)
+//   3 = hardware ray query over the opaque triangle mesh (DDA-like exact path)
 // ---------------------------------------------------------------------------
 bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     hit.pos = origin;
@@ -554,6 +650,15 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     hit.t = 0.0;
 
     int traceType = int(u.gi_params.z + 0.5);
+#ifdef RAY_QUERY
+    if (traceType == 3) {
+        return raycastWorld(origin, dir, maxDist, hit);
+    }
+#else
+    if (traceType == 3) {
+        return false;
+    }
+#endif
     if (traceType == 1) {
         return ddaWorld(origin, dir, maxDist, hit);
     }

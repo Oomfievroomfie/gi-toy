@@ -32,6 +32,7 @@ HEADLESS OPTIONS:
   --impostor-lit-debug      Billboards with impostor normals and current sun-shadow mode
   --dda-debug               GI trace type DDA: pure voxel tracing for GI and sun shadows
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
+  --raycast                 GI trace type Raycast: hardware ray queries over the opaque world mesh
   --dda-shadows             No GI: DDA-shadowed sun plus hemisphere ambient
   --csm                     Replace direct-sun shadow casting with cascaded shadow maps
   --reflection-dda-debug    Water reflection debug reference: brute-force non-aligned voxel DDA
@@ -207,6 +208,10 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 trace_mode = vk::TraceMode::ImpostorAll;
                 saw_headless_only_option = true;
             }
+            "--raycast" => {
+                trace_mode = vk::TraceMode::Raycast;
+                saw_headless_only_option = true;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -266,10 +271,18 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     };
     renderer.set_lighting_mode(mode);
     renderer.set_billboard_mode(opts.billboard_mode);
-    renderer.set_trace_mode(opts.trace_mode);
-    if opts.trimesh {
-        renderer.set_trace_mode(vk::TraceMode::ImpostorAll);
+    if opts.trace_mode == vk::TraceMode::Raycast && !renderer.ray_query_supported() {
+        return Err(
+            "this GPU/driver does not support VK_KHR_ray_query; the Raycast GI mode is unavailable"
+                .to_string(),
+        );
     }
+    let effective_trace = if opts.trimesh && opts.trace_mode != vk::TraceMode::Raycast {
+        vk::TraceMode::ImpostorAll
+    } else {
+        opts.trace_mode
+    };
+    renderer.set_trace_mode(effective_trace);
     let csm_enabled = opts.csm || opts.trimesh;
     renderer.set_csm_enabled(csm_enabled);
     renderer.set_reflection_dda_debug(opts.reflection_dda_debug);
@@ -308,13 +321,18 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         "tilted 34 impostor views"
     });
     if opts.trimesh {
-        modes.push("procedural trimesh scene (IX all-impostor tracing)");
+        modes.push(if effective_trace == vk::TraceMode::Raycast {
+            "procedural trimesh scene (hardware raycast tracing)"
+        } else {
+            "procedural trimesh scene (IX all-impostor tracing)"
+        });
     }
-    if opts.trace_mode != vk::TraceMode::Hybrid {
-        modes.push(match opts.trace_mode {
+    if effective_trace != vk::TraceMode::Hybrid {
+        modes.push(match effective_trace {
             vk::TraceMode::Dda => "trace DDA",
             vk::TraceMode::ImpostorAll => "trace IX (all impostor)",
             vk::TraceMode::Hybrid => "trace I (hybrid)",
+            vk::TraceMode::Raycast => "trace Raycast (hardware ray query)",
         });
     }
     println!(
