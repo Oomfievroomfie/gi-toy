@@ -62,17 +62,33 @@ vec3 randomDirection(ivec3 probe, uint frame, uint ray) {
     return vec3(r * cos(phi), y, r * sin(phi));
 }
 
-float probeSweepRotation(ivec3 probe, uint frame) {
-    // Change the angular scan pattern between updates. Reusing one Fibonacci
-    // set every sweep repeats its quadrature error instead of accumulating
-    // samples. Each probe gets an independent yaw so neighbouring probes do
-    // not share the same directional bias.
+mat3 probeSweepRotation(ivec3 probe, uint frame) {
+    // Change the whole angular scan pattern between updates. Yaw alone keeps
+    // every Fibonacci latitude fixed forever, leaving narrow unsampled bands.
+    // Draw a uniform random SO(3) rotation per probe and sweep instead.
     uint h = uint(probe.x) * 73856093u
            ^ uint(probe.y) * 19349663u
            ^ uint(probe.z) * 83492791u
            ^ (frame + 131u) * 2654435761u;
     h = hashU(h);
-    return float(h & 0xFFFFFFu) * (6.28318530718 / 16777216.0);
+    float u1 = float(h & 0xFFFFFFu) / 16777216.0;
+    h = hashU(h);
+    float u2 = float(h & 0xFFFFFFu) / 16777216.0;
+    h = hashU(h);
+    float u3 = float(h & 0xFFFFFFu) / 16777216.0;
+    float a = 6.28318530718 * u2;
+    float b = 6.28318530718 * u3;
+    float s1 = sqrt(1.0 - u1);
+    float s2 = sqrt(u1);
+    float x = s2 * sin(a);
+    float y = s2 * cos(a);
+    float z = s1 * sin(b);
+    float w = s1 * cos(b);
+    return mat3(
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w),
+        2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w),
+        2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)
+    );
 }
 
 vec2 probeJitter(ivec3 probe, uint frame, uint ray) {
@@ -181,10 +197,7 @@ void main() {
         vec3 rayOrigin = probePos;
         if (uniformReference) {
             dir = giUniformProbeDirection(r, visRayCount);
-            float rot = probeSweepRotation(c, pc.frame);
-            float cs = cos(rot);
-            float sn = sin(rot);
-            dir = vec3(cs * dir.x + sn * dir.z, dir.y, -sn * dir.x + cs * dir.z);
+            dir = probeSweepRotation(c, pc.frame) * dir;
             weight = 12.566370614359172 / float(visRayCount);
         } else {
             vec3 view_dir = u.view_n[r].xyz;
