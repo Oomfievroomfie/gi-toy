@@ -116,43 +116,64 @@ vec3 sampleGiS0(vec3 p) {
         | (f.y >= 0.5 ? 2 : 0)
         | (f.z >= 0.5 ? 4 : 0);
     ProbeCutData cutData = probeInterpolationCutData(base, octant);
+
+    int ax0;
+    int ax1;
+    int ax2;
+    vec3 sortedF;
+    if (f.x <= f.y) {
+        if (f.y <= f.z) {
+            ax0 = 0; ax1 = 1; ax2 = 2; sortedF = f.xyz;
+        } else if (f.x <= f.z) {
+            ax0 = 0; ax1 = 2; ax2 = 1; sortedF = f.xzy;
+        } else {
+            ax0 = 2; ax1 = 0; ax2 = 1; sortedF = f.zxy;
+        }
+    } else if (f.x <= f.z) {
+        ax0 = 1; ax1 = 0; ax2 = 2; sortedF = f.yxz;
+    } else if (f.y <= f.z) {
+        ax0 = 1; ax1 = 2; ax2 = 0; sortedF = f.yzx;
+    } else {
+        ax0 = 2; ax1 = 1; ax2 = 0; sortedF = f.zyx;
+    }
+    int corners[4];
+    float weights[4];
+    corners[0] = 0;
+    corners[1] = 1 << ax2;
+    corners[2] = corners[1] | (1 << ax1);
+    corners[3] = 7;
+    weights[0] = 1.0 - sortedF.z;
+    weights[1] = sortedF.z - sortedF.y;
+    weights[2] = sortedF.y - sortedF.x;
+    weights[3] = sortedF.x;
+
     vec3 a0 = vec3(0.0);
     float wsum = 0.0;
     float fallbackW = -1.0;
     vec3 fallbackA0 = vec3(0.0);
-    for (int ci = 0; ci < int(u.cube_dims.w); ci++) {
-        int dx = ci & 1;
-        int dy = (ci >> 1) & 1;
-        int dz = (ci >> 2) & 1;
-        ivec3 cell = base + ivec3(dx, dy, dz);
-                if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
-                    continue;
-                }
-                if (voxelAt(cell) != 0) {
-                    continue;
-                }
-                int corner = dx | (dy << 1) | (dz << 2);
-                vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
-                float w = wv.x * wv.y * wv.z;
-                if (w <= 0.0) {
-                    continue;
-                }
-                if (w > fallbackW) {
-                    fallbackW = w;
-                    fallbackA0 = imageLoad(gi0, cell).rgb;
-                }
-                if (!probeInterpolationAllowedWithData(
-                    cutData,
-                    p,
-                    base,
-                    octant,
-                    corner
-                )) {
-                    continue;
-                }
-                a0 += imageLoad(gi0, cell).rgb * w;
-                wsum += w;
+    for (int ti = 0; ti < int(u.cube_dims.w) >> 1; ti++) {
+        int corner = corners[ti];
+        float w = weights[ti];
+        if (w <= 0.0) {
+            continue;
         }
+        ivec3 cell = base + ivec3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
+            continue;
+        }
+        if (voxelAt(cell) != 0) {
+            continue;
+        }
+        if (w > fallbackW) {
+            fallbackW = w;
+            fallbackA0 = imageLoad(gi0, cell).rgb;
+        }
+        if (!probeInterpolationAllowedWithData(cutData, p, base, octant, corner)) {
+            continue;
+        }
+        a0 += imageLoad(gi0, cell).rgb * w;
+        wsum += w;
+    }
     if (wsum <= 1e-6) {
         if (fallbackW >= 0.0) {
             return fallbackA0 * SH_C0;
