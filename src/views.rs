@@ -3,6 +3,7 @@
 //! Instead of the 20 face normals of an icosahedron, each cube uses the cube's
 //! faces, edges and vertices, with each horizontal face/edge direction split
 //! into two directions tilted +/-15 degrees up/down. That gives 34 views.
+//! Classic 26-view, Tammes 16-view, and Tammes 32-view sets are also stored.
 //!
 //! Every view is orthographic from direction `n` (the direction from the cube
 //! toward its view camera). `u` and `v` are the image right and up axes. The
@@ -17,12 +18,15 @@ pub const VIEW_COUNT: usize = 34;
 pub const CLASSIC_VIEW_COUNT: usize = 26;
 /// Number of views in the Tammes 16-point orientation set.
 pub const TAMMES_VIEW_COUNT: usize = 16;
+/// Number of views in the Tammes 32-point orientation set.
+pub const TAMMES32_VIEW_COUNT: usize = 32;
 /// Each view set is tiled 17 by 2 in a 544 x 64 panel. The 34-view, classic
-/// 26-view, and Tammes 16-view sets live side by side in one 1632 x 64 layer.
+/// 26-view, Tammes 16-view, and Tammes 32-view sets live side by side in one
+/// 2176 x 64 layer.
 pub const VIEW_COLS: usize = 17;
 pub const VIEW_ROWS: usize = 2;
 pub const VIEW_RES: u32 = 32;
-pub const ATLAS_W: u32 = VIEW_COLS as u32 * VIEW_RES * 3;
+pub const ATLAS_W: u32 = VIEW_COLS as u32 * VIEW_RES * 4;
 pub const ATLAS_H: u32 = VIEW_ROWS as u32 * VIEW_RES;
 /// Half the diagonal of an 8x8x8 cube. Every point of the cube projects into
 /// [-R, R] along any unit direction.
@@ -140,6 +144,90 @@ pub fn view_bases_16() -> [ViewBasis; VIEW_COUNT] {
     )
 }
 
+/// Returns the 32-point Tammes packing as orientation bases, stored in the
+/// first 32 slots of the shared view array.
+pub fn view_bases_32() -> [ViewBasis; VIEW_COUNT] {
+    let dirs = [
+        [-0.6989969162100779, -0.6271212627278635, 0.3436891516522039],
+        [0.49094980406068534, 0.7890158970065776, 0.3693537656010571],
+        [
+            -0.6313596063525844,
+            -0.14417871881733418,
+            0.7619695167829891,
+        ],
+        [0.7541356596265822, -0.635005629881686, -0.1674731527682662],
+        [0.749086144459835, 0.5701674207277411, -0.3373115185091881],
+        [-0.8689281351788155, 0.2535648424485949, -0.4250514869620921],
+        [
+            -0.6194268614158602,
+            -0.24557962515156076,
+            -0.7456547532651526,
+        ],
+        [
+            -0.13458758780285052,
+            -0.6669276017952992,
+            -0.7328668058883422,
+        ],
+        [
+            -0.1457890421105444,
+            -0.9480679000251371,
+            0.28268854264440335,
+        ],
+        [-0.06059938137375628, 0.03322932689683355, 0.997608904737273],
+        [
+            -0.5070170397229589,
+            -0.8292384594192634,
+            -0.2351537770279996,
+        ],
+        [0.4816656333173228, -0.4852994148791805, -0.7297141190897621],
+        [-0.7395108435400934, 0.6716172530742219, 0.04532083030634095],
+        [
+            -0.9214543199986693,
+            -0.3407150685784547,
+            -0.18664184471701117,
+        ],
+        [
+            -0.15515786157827297,
+            -0.5733539228784471,
+            0.8044820178912349,
+        ],
+        [0.4693593995118806, -0.7941680802427097, 0.3860036455960694],
+        [0.8804454134574626, -0.3008174970204567, 0.36650335251954413],
+        [0.4403531932574617, -0.3339848890011027, 0.8333925600261126],
+        [-0.3424557898200864, 0.8337959911555409, -0.4330222594182083],
+        [-0.5925020073468433, 0.485894066379035, 0.6425327443388448],
+        [-0.39616239322083785, 0.3477842528747648, -0.849765539222367],
+        [0.198987361922457, -0.945041173760838, -0.2594247669207374],
+        [0.5655531894174745, 0.29305952726083395, 0.7708863103087115],
+        [
+            0.0360859098501853,
+            -0.10518700980165163,
+            -0.9937975146272361,
+        ],
+        [
+            0.24667519452324785,
+            0.9475266327527994,
+            -0.20333378625073467,
+        ],
+        [0.5927637929362558, 0.14438579035442706, -0.792328107116964],
+        [-0.9566187958777783, 0.11012578794316782, 0.2697272515027838],
+        [0.9158593333783732, 0.32670863316770044, 0.2333734142472419],
+        [-0.19898736192245597, 0.9450411737608384, 0.2594247669207364],
+        [0.17353119936273367, 0.6299404543459711, -0.7570085513560085],
+        [0.01907661930365872, 0.6308572458751018, 0.7756643719565985],
+        [
+            0.9550260950868671,
+            -0.03802804204316095,
+            -0.29407316389207283,
+        ],
+    ];
+    build_views(
+        dirs.iter()
+            .map(|d| Vec3::from_array(*d).normalize())
+            .collect(),
+    )
+}
+
 fn build_views(dirs: Vec<Vec3>) -> [ViewBasis; VIEW_COUNT] {
     let count = dirs.len();
     debug_assert!(count <= VIEW_COUNT);
@@ -212,7 +300,7 @@ fn view_weights(views: &[ViewBasis; VIEW_COUNT], count: usize) -> [f32; VIEW_COU
 
 /// Select the view whose outward normal best opposes a ray direction, i.e.
 /// the view looking at the face the ray enters through. Pass only the active
-/// view-set slice (26 or 34 entries).
+/// view-set slice.
 pub fn select_view_basis(views: &[ViewBasis], dir: Vec3) -> usize {
     let mut best = 0usize;
     let mut best_dot = f32::NEG_INFINITY;
@@ -267,6 +355,7 @@ mod tests {
             (view_bases(), VIEW_COUNT),
             (view_bases_26(), CLASSIC_VIEW_COUNT),
             (view_bases_16(), TAMMES_VIEW_COUNT),
+            (view_bases_32(), TAMMES32_VIEW_COUNT),
         ] {
             let active = &views[..count];
             let mut total = 0.0f32;
@@ -282,7 +371,7 @@ mod tests {
                     v.weight
                 );
                 total += v.weight;
-                if count != TAMMES_VIEW_COUNT {
+                if count != TAMMES_VIEW_COUNT && count != TAMMES32_VIEW_COUNT {
                     assert!(
                         active.iter().any(|w| (v.n + w.n).length() < 1e-5),
                         "view {i} has no opposite"

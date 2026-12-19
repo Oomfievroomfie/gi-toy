@@ -104,7 +104,7 @@ impl AppState {
             "off"
         };
         self.window.set_title(&format!(
-            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | csm {} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/26/16 views  B: cycle trace  U: vsync  M: csm  F12: screenshot  Esc: release mouse",
+            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | csm {} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  U: vsync  M: csm  F12: screenshot  Esc: release mouse",
             fps,
             lighting.label(),
             view,
@@ -234,7 +234,7 @@ impl ApplicationHandler for App {
             renderer.set_trace_mode(TraceMode::ImpostorAll);
             renderer.set_csm_enabled(true);
         }
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/26/16 impostor views, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
         let now = Instant::now();

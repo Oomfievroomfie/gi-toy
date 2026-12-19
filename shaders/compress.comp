@@ -1,7 +1,7 @@
 #version 460
 
-// Compresses one impostor atlas (34-view, 26-view and 16-view sets, each
-// 32x32, tiled 17x2 into a 544x64 panel; three panels in 1632x64) into BC1 colour/normal
+// Compresses one impostor atlas (34-view, 26-view, 16-view and 32-view sets,
+// each 32x32, tiled 17x2 into a 544x64 panel; four panels in 2176x64) into BC1 colour/normal
 // blocks and BC4 depth blocks. Runs for each metacube
 // right after its views have been rasterized. Output is written to storage
 // buffers that are copied into the BC1 / BC4 texture arrays.
@@ -26,10 +26,10 @@ layout(local_size_x = 8, local_size_y = 8) in;
 shared int sBest[1024];
 shared float sDepth[1024];
 
-const ivec2 ATLAS_SIZE = ivec2(1632, 64);
-const uint BLOCKS_X = 408u;  // 1632 / 4
+const ivec2 ATLAS_SIZE = ivec2(2176, 64);
+const uint BLOCKS_X = 544u;  // 2176 / 4
 const uint BLOCKS_Y = 16u;   // 64 / 4
-const uint WORDS_PER_LAYER = BLOCKS_X * BLOCKS_Y * 2u; // 3328 uints = 13312 bytes
+const uint WORDS_PER_LAYER = BLOCKS_X * BLOCKS_Y * 2u; // 17408 uints = 69632 bytes
 
 uint to565(vec3 c) {
     uint r = uint(clamp(c.r, 0.0, 1.0) * 31.0 + 0.5);

@@ -44,7 +44,7 @@ const int VIEW_COUNT = 34;   // cube faces + edges + vertices, horizontal views 
 const int VIEW_COLS = 17;    // 34 views tiled 17 x 2
 const int VIEW_RES = 32;
 const int SHADOW_CASCADES = 4;
-const float ATLAS_W = 1632.0;
+const float ATLAS_W = 2176.0;
 const float ATLAS_H = 64.0;
 const float R_BOUND = 6.928203230275509; // half diagonal of an 8^3 cube
 const float SH_C0 = 0.28209479177387814;
@@ -307,15 +307,17 @@ bool ddaVoxels(ivec3 cube, float tStart, float tEnd, vec3 origin, vec3 dir, out 
 }
 
 // ---------------------------------------------------------------------------
-// Impostor sampling: choose one of the 34 views from the ray's absolute direction,
+// Impostor sampling: choose one of the active views from the ray's absolute direction,
 // project the ray/entry point into that view and read one texel of the BC1
 // color and BC4 depth atlases. Each view set is tiled 17 columns by 2 rows
-// in a 544x64 panel; the 34-view, 26-view and Tammes 16-view sets sit side by side.
+// in a 544x64 panel; the 34-view, 26-view, Tammes 16-view and Tammes 32-view
+// sets sit side by side.
 // ---------------------------------------------------------------------------
 vec2 impostorUV(int view, float un, float vn) {
     int count = activeViewCount();
     float panelOffset = count == 26 ? float(VIEW_COLS)
-        : (count == 16 ? float(VIEW_COLS * 2) : 0.0);
+        : (count == 16 ? float(VIEW_COLS * 2)
+        : (count == 32 ? float(VIEW_COLS * 3) : 0.0));
     vec2 tile = vec2(float(view % VIEW_COLS) + panelOffset, float(view / VIEW_COLS));
     float half_res = 0.5 * float(VIEW_RES);
     vec2 px = vec2((un + 1.0) * half_res, (1.0 - vn) * half_res);
@@ -337,6 +339,8 @@ ivec2 impostorTileOrigin(int view) {
         col += VIEW_COLS;
     } else if (count == 16) {
         col += VIEW_COLS * 2;
+    } else if (count == 32) {
+        col += VIEW_COLS * 3;
     }
     return ivec2(col, row) * VIEW_RES;
 }
