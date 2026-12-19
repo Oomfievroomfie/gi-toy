@@ -90,8 +90,8 @@ fn main() {
 
     // Keep GI update on its runtime trace-type branch. Specializing this
     // shader four ways made the driver spend roughly 27 s compiling the GI
-    // update pipelines at startup; the generic pair takes about 8 s and has
-    // the same behavior for every selectable trace mode.
+    // update pipelines at startup. The eager generic pair has the same
+    // behavior for every selectable trace mode.
     for (src, prefix) in [
         ("tonemap.frag", "tonemap_t"),
     ] {

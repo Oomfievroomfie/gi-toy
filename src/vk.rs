@@ -383,7 +383,9 @@ struct HudVertex {
 struct GiPush {
     range: [i32; 4],
     frame: u32,
-    pad: [u32; 3],
+    /// Runtime loop bound so the driver cannot unroll all 128 visibility bins.
+    vis_bins: i32,
+    pad: [u32; 2],
 }
 
 fn shader_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
@@ -5537,7 +5539,8 @@ impl Renderer {
         let push = GiPush {
             range: [gi_slice, GI_SLICES_PER_FRAME, 0, 0],
             frame: gi_frame,
-            pad: [0; 3],
+            vis_bins: GI_VIS_W * GI_VIS_H,
+            pad: [0; 2],
         };
         dev.cmd_push_constants(
             cb,

@@ -25,7 +25,7 @@ layout(set = 0, binding = 26, rgba16f) uniform image3D dst7;
 layout(push_constant) uniform Push {
     ivec4 range; // x = first z slice, y = slice count
     uint frame;
-    uint pad0;
+    int visBins; // runtime-opaque 16*8, deliberately not a compile-time loop bound
     uint pad1;
     uint pad2;
 } pc;
@@ -172,7 +172,10 @@ void main() {
     float visDepthSum[GI_VIS_W * GI_VIS_H];
     float visDepth2Sum[GI_VIS_W * GI_VIS_H];
     float visWeight[GI_VIS_W * GI_VIS_H];
-    int visBins = GI_VIS_W * GI_VIS_H;
+    // A literal 128-bin loop is fully unrolled by the graphics driver and makes
+    // pipeline creation extremely expensive. The push constant has the same
+    // value but is unknown to the shader compiler, so these loops stay rolled.
+    int visBins = pc.visBins;
     for (int b = 0; b < visBins; b++) {
         visDepthSum[b] = 0.0;
         visDepth2Sum[b] = 0.0;
@@ -186,7 +189,7 @@ void main() {
     // equal-weight Fibonacci sphere quadrature so all probes are sampled
     // isotropically, then splat hits into the visibility moment bins.
     bool uniformReference = traceType == 1 || traceType == 3;
-    int visRayCount = GI_VIS_W * GI_VIS_H;
+    int visRayCount = pc.visBins;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
     int acceptedRays = 0;

@@ -1014,7 +1014,10 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 // bilinearly, matching the old trilinear lookup's one-sided extrapolation.
 // ---------------------------------------------------------------------------
 void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
-    for (int i = 0; i < 6; i++) {
+    // u.cube_dims.w is CUBE_SIZE (8), so this runtime bound is the six slots.
+    // Keep it rolled: a literal bound here gets inlined and unrolled into every
+    // caller by the graphics driver.
+    for (int i = 0; i < int(u.cube_dims.w) - 2; i++) {
         cells[i] = ivec3(0);
         weights[i] = 0.0;
     }
@@ -1225,7 +1228,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     // The pyramid/tetrahedron interpolation kernel is combined with the
     // probe's facing of the surface, inverse-square proximity, and its
     // depth-moment visibility.
-    for (int ci = 0; ci < 6; ci++) {
+    for (int ci = 0; ci < int(u.cube_dims.w) - 2; ci++) {
         ivec3 cell = probeCells[ci];
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
             continue;

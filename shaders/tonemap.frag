@@ -117,7 +117,7 @@ vec3 sampleGiS0(vec3 p) {
     float wsum = 0.0;
     float fallbackW = -1.0;
     vec3 fallbackA0 = vec3(0.0);
-    for (int ci = 0; ci < 6; ci++) {
+    for (int ci = 0; ci < int(u.cube_dims.w) - 2; ci++) {
         float w = kernels[ci];
         if (w <= 0.0) {
             continue;
