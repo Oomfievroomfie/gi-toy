@@ -223,40 +223,14 @@ ivec2 giVisibilityWrap(ivec2 t) {
     return t;
 }
 
-// Direction at the centre of one texel of the 8x4 packed octahedral map.
-// This is the inverse of giVisibilityUV. The small x nudge breaks exact ties
-// on the lower-hemisphere triangle diagonals toward a unique branch.
-vec3 giVisibilityDirection(ivec2 tile) {
-    vec2 uv = (vec2(tile) + 0.5) / vec2(float(GI_VIS_W), float(GI_VIS_H));
-    if (uv.x < 0.5) {
-        vec2 q = vec2(uv.x * 2.0, uv.y);
-        vec2 p = vec2(q.x + q.y - 1.0, q.x - q.y);
-        return normalize(vec3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y));
-    }
-    vec2 r = vec2(uv.x * 2.0 + 1e-4, uv.y);
-    vec2 q;
-    vec2 sxz;
-    if (r.x <= 1.5 - abs(r.y - 0.5)) {
-        q = r;
-        sxz = vec2(1.0, 1.0);
-    } else if (r.y >= 0.5 + abs(r.x - 1.5)) {
-        q = vec2(r.x - 1.0, 2.0 - r.y);
-        sxz = vec2(1.0, -1.0);
-    } else if (r.y <= 0.5 - abs(r.x - 1.5)) {
-        q = vec2(r.x - 1.0, -r.y);
-        sxz = vec2(-1.0, 1.0);
-    } else {
-        q = vec2(r.x - 2.0, r.y);
-        sxz = vec2(-1.0, -1.0);
-    }
-    vec2 p = vec2(q.x + q.y - 1.0, q.x - q.y);
-    float ax = abs(p.x);
-    float ay = abs(p.y);
-    return normalize(vec3(
-        sxz.x * (1.0 - ay),
-        -(ax + ay - 1.0),
-        sxz.y * (1.0 - ax)
-    ));
+// Deterministic equal-weight spherical quadrature for DDA/Raycast probe rays.
+// A Fibonacci lattice is nearly equal-area and has zero first moment, so
+// directional light is not biased toward the sunlit part of the floor.
+vec3 giUniformProbeDirection(int index, int count) {
+    float y = 1.0 - (2.0 * float(index) + 1.0) / float(count);
+    float radius = sqrt(max(0.0, 1.0 - y * y));
+    float phi = float(index) * 2.399963229728653;
+    return vec3(radius * cos(phi), y, radius * sin(phi));
 }
 
 float giChebyshevVisibility(vec2 moments, float dist) {

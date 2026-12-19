@@ -143,9 +143,9 @@ void main() {
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
     // I/IX shoot along the orthographic impostor view directions so every
-    // crossed cube has an exactly matching view. DDA and Raycast use one
-    // ray per octahedral visibility texel, so every moment bin is updated
-    // directly and the depth distribution is not blurred across neighbours.
+    // crossed cube has an exactly matching view. DDA and Raycast use an
+    // equal-weight Fibonacci sphere quadrature so all probes are sampled
+    // isotropically, then splat hits into the visibility moment bins.
     bool uniformReference = traceType == 1 || traceType == 3;
     int visRayCount = GI_VIS_W * GI_VIS_H;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
@@ -157,9 +157,7 @@ void main() {
         vec2 destJitter = vec2(0.0);
         vec3 rayOrigin = probePos;
         if (uniformReference) {
-            dir = giVisibilityDirection(
-                ivec2(r % GI_VIS_W, r / GI_VIS_W)
-            );
+            dir = giUniformProbeDirection(r, visRayCount);
             weight = 12.566370614359172 / float(visRayCount);
         } else {
             vec3 view_dir = u.view_n[r].xyz;
