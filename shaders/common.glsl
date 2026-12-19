@@ -246,7 +246,7 @@ float giChebyshevVisibility(vec2 moments, float dist) {
 float giProbeVisibility(ivec3 cell, vec3 point) {
     vec3 delta = point - (vec3(cell) + 0.5);
     float dist = length(delta);
-    if (dist < 1.0) return 1.0;
+    if (dist < 1e-4) return 1.0;
     vec2 uv = giVisibilityUV(delta / dist);
     vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
     ivec2 lo = ivec2(floor(texel));
