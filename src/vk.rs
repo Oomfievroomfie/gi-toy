@@ -404,8 +404,6 @@ struct VkCore {
     command_pool: vk::CommandPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     sampler: vk::Sampler,
-    pipeline_cache: vk::PipelineCache,
-    pipeline_cache_path: PathBuf,
     device_name: String,
     ray_query_supported: bool,
 }
@@ -644,23 +642,6 @@ impl VkCore {
                 .max_lod(0.0)
                 .border_color(vk::BorderColor::FLOAT_OPAQUE_BLACK);
             let sampler = vk_try!(device.create_sampler(&sampler_info, None), "create sampler");
-            let props = instance.get_physical_device_properties(physical_device);
-            let uuid: String = props
-                .pipeline_cache_uuid
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            let pipeline_cache_path =
-                std::env::temp_dir().join(format!("gitoy_pipeline_cache_{uuid}.bin"));
-            let cache_data = std::fs::read(&pipeline_cache_path).unwrap_or_default();
-            let cache_info = vk::PipelineCacheCreateInfo::default().initial_data(&cache_data);
-            let pipeline_cache = match device.create_pipeline_cache(&cache_info, None) {
-                Ok(cache) => cache,
-                Err(_) => vk_try!(
-                    device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None),
-                    "create pipeline cache"
-                ),
-            };
 
             Ok(Self {
                 _entry: entry,
@@ -675,8 +656,6 @@ impl VkCore {
                 command_pool,
                 mem_props,
                 sampler,
-                pipeline_cache,
-                pipeline_cache_path,
                 device_name,
                 ray_query_supported,
             })
@@ -870,11 +849,6 @@ impl Drop for VkCore {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            if let Ok(data) = self.device.get_pipeline_cache_data(self.pipeline_cache) {
-                let _ = std::fs::write(&self.pipeline_cache_path, data);
-            }
-            self.device
-                .destroy_pipeline_cache(self.pipeline_cache, None);
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
@@ -1511,7 +1485,6 @@ unsafe fn create_shader_module(device: &Device, bytes: &[u8]) -> Result<vk::Shad
 
 unsafe fn create_compute_pipeline(
     device: &Device,
-    pipeline_cache: vk::PipelineCache,
     bytes: &[u8],
     layout: vk::PipelineLayout,
 ) -> Result<vk::Pipeline, String> {
@@ -1523,7 +1496,7 @@ unsafe fn create_compute_pipeline(
     let info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout);
-    let result = device.create_compute_pipelines(pipeline_cache, &[info], None);
+    let result = device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
     device.destroy_shader_module(module, None);
     match result {
         Ok(pipelines) => Ok(pipelines[0]),
@@ -1545,15 +1518,13 @@ struct GraphicsPipelineDesc<'a> {
 
 unsafe fn create_graphics_pipeline(
     device: &Device,
-    pipeline_cache: vk::PipelineCache,
     desc: &GraphicsPipelineDesc,
 ) -> Result<vk::Pipeline, String> {
-    create_graphics_pipeline_depth_write(device, pipeline_cache, desc, desc.depth_test)
+    create_graphics_pipeline_depth_write(device, desc, desc.depth_test)
 }
 
 unsafe fn create_graphics_pipeline_depth_write(
     device: &Device,
-    pipeline_cache: vk::PipelineCache,
     desc: &GraphicsPipelineDesc,
     depth_write: bool,
 ) -> Result<vk::Pipeline, String> {
@@ -1641,7 +1612,8 @@ unsafe fn create_graphics_pipeline_depth_write(
         .layout(desc.layout)
         .push_next(&mut rendering_info);
 
-    let result = device.create_graphics_pipelines(pipeline_cache, &[pipeline_info], None);
+    let result =
+        device.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None);
     device.destroy_shader_module(vert_module, None);
     device.destroy_shader_module(frag_module, None);
     match result {
@@ -2419,7 +2391,6 @@ unsafe fn create_impostor_resources(
     ];
     let impostor_pipeline = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/impostor_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/impostor_frag.spv")),
@@ -2434,7 +2405,6 @@ unsafe fn create_impostor_resources(
     )?;
     let compress_pipeline = create_compute_pipeline(
         &core.device,
-        core.pipeline_cache,
         include_bytes!(concat!(env!("OUT_DIR"), "/compress_comp.spv")),
         compress_pipeline_layout,
     )?;
@@ -3142,20 +3112,17 @@ unsafe fn create_gi_resources(
     );
     let copy_pipeline = create_compute_pipeline(
         &core.device,
-        core.pipeline_cache,
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_copy_comp.spv")),
         pipeline_layout,
     )?;
     let update_pipeline = create_compute_pipeline(
         &core.device,
-        core.pipeline_cache,
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp.spv")),
         pipeline_layout,
     )?;
     let update_pipeline_ray = if core.ray_query_supported {
         Some(create_compute_pipeline(
             &core.device,
-            core.pipeline_cache,
             include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp_ray.spv")),
             pipeline_layout,
         )?)
@@ -3358,7 +3325,6 @@ unsafe fn create_graphics_resources(
     let water_color_formats = [HDR_SCENE_FORMAT, vk::Format::R32_SFLOAT];
     let tonemap_pipeline = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_frag.spv")),
@@ -3374,7 +3340,6 @@ unsafe fn create_graphics_resources(
     let tonemap_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
-            core.pipeline_cache,
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
                 frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_frag_ray.spv")),
@@ -3392,7 +3357,6 @@ unsafe fn create_graphics_resources(
     };
     let sky_pipeline = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/sky_frag.spv")),
@@ -3439,7 +3403,6 @@ unsafe fn create_graphics_resources(
     ];
     let world_pipeline = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque.spv")),
@@ -3454,7 +3417,6 @@ unsafe fn create_graphics_resources(
     )?;
     let world_water = create_graphics_pipeline_depth_write(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water.spv")),
@@ -3471,7 +3433,6 @@ unsafe fn create_graphics_resources(
     let world_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
-            core.pipeline_cache,
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
                 frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque_ray.spv")),
@@ -3490,7 +3451,6 @@ unsafe fn create_graphics_resources(
     let world_water_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline_depth_write(
             &core.device,
-            core.pipeline_cache,
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
                 frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ray.spv")),
@@ -3509,7 +3469,6 @@ unsafe fn create_graphics_resources(
     };
     let world_opaque_ix = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque_ix.spv")),
@@ -3524,7 +3483,6 @@ unsafe fn create_graphics_resources(
     )?;
     let world_water_ix = create_graphics_pipeline_depth_write(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ix.spv")),
@@ -3540,7 +3498,6 @@ unsafe fn create_graphics_resources(
     )?;
     let world_opaque_ix_fast = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque_ix_fast.spv")),
@@ -3555,7 +3512,6 @@ unsafe fn create_graphics_resources(
     )?;
     let world_water_ix_fast = create_graphics_pipeline_depth_write(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ix_fast.spv")),
@@ -3597,7 +3553,6 @@ unsafe fn create_graphics_resources(
     ];
     let billboard_pipeline = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_frag.spv")),
@@ -3613,7 +3568,6 @@ unsafe fn create_graphics_resources(
     let billboard_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
-            core.pipeline_cache,
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_vert.spv")),
                 frag: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_frag_ray.spv")),
@@ -3632,7 +3586,6 @@ unsafe fn create_graphics_resources(
 
     let impostor_trace_pipeline = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/impostor_trace_frag.spv")),
@@ -3648,7 +3601,6 @@ unsafe fn create_graphics_resources(
     let impostor_trace_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
-            core.pipeline_cache,
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
                 frag: include_bytes!(concat!(env!("OUT_DIR"), "/impostor_trace_frag_ray.spv")),
@@ -3686,7 +3638,6 @@ unsafe fn create_graphics_resources(
     ];
     let hud_pipeline = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/hud_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/hud_frag.spv")),
@@ -3701,7 +3652,6 @@ unsafe fn create_graphics_resources(
     )?;
     let shadow_pipeline = create_graphics_pipeline(
         &core.device,
-        core.pipeline_cache,
         &GraphicsPipelineDesc {
             vert: include_bytes!(concat!(env!("OUT_DIR"), "/shadow_vert.spv")),
             frag: include_bytes!(concat!(env!("OUT_DIR"), "/shadow_frag.spv")),
