@@ -22,7 +22,7 @@ pub struct TrimeshData {
     pub world_mesh: Vec<WorldVertex>,
     pub impostor_mesh: Vec<ImpostorVertex>,
     pub ranges: Vec<ImpostorRange>,
-    pub gi_cuts: Vec<f32>,
+    pub gi_cuts: Vec<u8>,
     pub water_volume: WaterVolume,
     pub triangles: usize,
     pub tori: usize,
@@ -132,9 +132,9 @@ fn probe_blocker_cut(a: Vec3, b: Vec3, blocker: &ProbeBlocker) -> f32 {
 /// corner node to the other seven corner nodes. Zero means no cut; otherwise
 /// it is the fraction from the first node toward the second where a blocker
 /// is hit.
-fn build_probe_interpolation_cuts(blockers: &[ProbeBlocker]) -> Vec<f32> {
+fn build_probe_interpolation_cuts(blockers: &[ProbeBlocker]) -> Vec<u8> {
     let cells = (WX * WY * WZ) as usize;
-    let mut cuts = vec![0.0f32; cells * 64];
+    let mut cuts = vec![0u8; cells * 64];
     for blocker in blockers {
         let extent = blocker.u.abs() * blocker.half_u + blocker.v.abs() * blocker.half_v;
         let min = blocker.center - extent;
@@ -166,8 +166,9 @@ fn build_probe_interpolation_cuts(blockers: &[ProbeBlocker]) -> Vec<f32> {
                             let cut = probe_blocker_cut(pa, node_pos(corner), blocker);
                             if cut > 0.0 {
                                 let index = cell_index * 64 + node * 8 + corner;
-                                if cuts[index] == 0.0 || cut < cuts[index] {
-                                    cuts[index] = cut;
+                                let encoded = ((cut * 255.0).round() as u8).max(1);
+                                if cuts[index] == 0 || encoded < cuts[index] {
+                                    cuts[index] = encoded;
                                 }
                             }
                         }
