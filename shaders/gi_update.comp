@@ -19,6 +19,8 @@ layout(set = 0, binding = 8, rgba16f) uniform image3D dst2;
 layout(set = 0, binding = 9, rgba16f) uniform image3D dst3;
 layout(set = 0, binding = 21, rgba16f) uniform image3D dst4;
 layout(set = 0, binding = 22, rgba16f) uniform image3D dst5;
+layout(set = 0, binding = 25, rgba16f) uniform image3D dst6;
+layout(set = 0, binding = 26, rgba16f) uniform image3D dst7;
 
 layout(push_constant) uniform Push {
     ivec4 range; // x = first z slice, y = slice count
@@ -141,8 +143,15 @@ void main() {
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float ndlSun = 0.0;
 
-    vec3 lobes[6];
-    for (int i = 0; i < 6; i++) lobes[i] = vec3(0.0);
+    vec3 c0 = vec3(0.0);
+    vec3 c1 = vec3(0.0);
+    vec3 c2 = vec3(0.0);
+    vec3 c3 = vec3(0.0);
+    vec3 c4 = vec3(0.0);
+    vec3 c5 = vec3(0.0);
+    vec3 c6 = vec3(0.0);
+    vec3 c7 = vec3(0.0);
+    vec3 c8 = vec3(0.0);
     float visDepthSum[32];
     float visDepth2Sum[32];
     float visWeight[32];
@@ -244,13 +253,18 @@ void main() {
             }
             radiance = h.albedo * (direct + indirect);
         }
-        float rayWeight = weight / 3.141592653589793;
-        lobes[0] += radiance * (max(dir.x, 0.0) * rayWeight);
-        lobes[1] += radiance * (max(-dir.x, 0.0) * rayWeight);
-        lobes[2] += radiance * (max(dir.y, 0.0) * rayWeight);
-        lobes[3] += radiance * (max(-dir.y, 0.0) * rayWeight);
-        lobes[4] += radiance * (max(dir.z, 0.0) * rayWeight);
-        lobes[5] += radiance * (max(-dir.z, 0.0) * rayWeight);
+        float dx = dir.x;
+        float dy = dir.y;
+        float dz = dir.z;
+        c0 += radiance * (SH_C0 * weight);
+        c1 += radiance * (SH_C1 * dx * weight);
+        c2 += radiance * (SH_C1 * dy * weight);
+        c3 += radiance * (SH_C1 * dz * weight);
+        c4 += radiance * (1.09254843 * dx * dy * weight);
+        c5 += radiance * (1.09254843 * dy * dz * weight);
+        c6 += radiance * (0.315391565 * (3.0 * dz * dz - 1.0) * weight);
+        c7 += radiance * (1.09254843 * dx * dz * weight);
+        c8 += radiance * (0.546274215 * (dx * dx - dy * dy) * weight);
         if (rayHit) {
             // Bilinear/triangle-weighted splat over the four neighboring
             // texels. Route seam-crossing taps to the matching texel of the
@@ -282,9 +296,12 @@ void main() {
     vec4 o3 = imageLoad(gi3, c);
     vec4 o4 = imageLoad(gi4, c);
     vec4 o5 = imageLoad(gi5, c);
+    vec4 o6 = imageLoad(gi6, c);
+    vec4 o7 = imageLoad(gi7, c);
 
     float countNew = min(o0.a + 1.0, MAX_HISTORY);
     float alpha = 1.0 / countNew;
+    vec3 oldC8 = vec3(o2.a, o3.a, o4.a);
     // Continuous observation confidence: the fraction of primary rays that
     // survived back-face rejection, averaged with the same history as SH.
     // It lives in gi1.a, which is otherwise unused, and only discounts how
@@ -295,12 +312,15 @@ void main() {
         alpha
     );
 
-    vec3 r0 = mix(o0.rgb, lobes[0], alpha);
-    vec3 r1 = mix(o1.rgb, lobes[1], alpha);
-    vec3 r2 = mix(o2.rgb, lobes[2], alpha);
-    vec3 r3 = mix(o3.rgb, lobes[3], alpha);
-    vec3 r4 = mix(o4.rgb, lobes[4], alpha);
-    vec3 r5 = mix(o5.rgb, lobes[5], alpha);
+    vec3 r0 = mix(o0.rgb, c0, alpha);
+    vec3 r1 = mix(o1.rgb, c1, alpha);
+    vec3 r2 = mix(o2.rgb, c2, alpha);
+    vec3 r3 = mix(o3.rgb, c3, alpha);
+    vec3 r4 = mix(o4.rgb, c4, alpha);
+    vec3 r5 = mix(o5.rgb, c5, alpha);
+    vec3 r6 = mix(o6.rgb, c6, alpha);
+    vec3 r7 = mix(o7.rgb, c7, alpha);
+    vec3 r8 = mix(oldC8, c8, alpha);
     vec2 frameMoments[32];
     for (int b = 0; b < visBins; b++) {
         frameMoments[b] = visWeight[b] > 1e-5
@@ -325,8 +345,10 @@ void main() {
     }
     imageStore(dst0, c, vec4(r0, countNew));
     imageStore(dst1, c, vec4(r1, coverageConfidence));
-    imageStore(dst2, c, vec4(r2, 0.0));
-    imageStore(dst3, c, vec4(r3, 0.0));
-    imageStore(dst4, c, vec4(r4, 0.0));
+    imageStore(dst2, c, vec4(r2, r8.r));
+    imageStore(dst3, c, vec4(r3, r8.g));
+    imageStore(dst4, c, vec4(r4, r8.b));
     imageStore(dst5, c, vec4(r5, 0.0));
+    imageStore(dst6, c, vec4(r6, 0.0));
+    imageStore(dst7, c, vec4(r7, 0.0));
 }

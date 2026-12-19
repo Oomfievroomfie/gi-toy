@@ -2990,7 +2990,7 @@ struct GiImage {
 }
 
 struct GiResources {
-    images: [[GiImage; 6]; 2],
+    images: [[GiImage; 8]; 2],
     moments: [GiImage; 2],
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
@@ -3013,14 +3013,14 @@ unsafe fn create_gi_resources(
     scene: &SceneResources,
     impostor: &ImpostorResources,
 ) -> Result<GiResources, String> {
-    let mut images = [[GI_EMPTY; 6]; 2];
+    let mut images = [[GI_EMPTY; 8]; 2];
     let extent = vk::Extent3D {
         width: WX as u32,
         height: WY as u32,
         depth: WZ as u32,
     };
     for set in 0..2 {
-        for i in 0..6 {
+        for i in 0..8 {
             let (image, memory) = core.create_image(
                 vk::ImageType::TYPE_3D,
                 GI_FORMAT,
@@ -3251,18 +3251,20 @@ unsafe fn create_gi_resources(
                     vk::ImageLayout::GENERAL,
                 );
             }
-            for i in 4..6 {
+            let read_bindings = [19u32, 20, 23, 24];
+            let write_bindings = [21u32, 22, 25, 26];
+            for i in 4..8 {
                 write_storage_image_descriptor(
                     &core.device,
                     set,
-                    15 + i as u32,
+                    read_bindings[i - 4],
                     images[front][i].view,
                     vk::ImageLayout::GENERAL,
                 );
                 write_storage_image_descriptor(
                     &core.device,
                     set,
-                    17 + i as u32,
+                    write_bindings[i - 4],
                     images[1 - front][i].view,
                     vk::ImageLayout::GENERAL,
                 );
@@ -3903,6 +3905,20 @@ unsafe fn create_graphics_resources(
             write_storage_image_descriptor(
                 &core.device,
                 set,
+                23,
+                gi.images[front][6].view,
+                vk::ImageLayout::GENERAL,
+            );
+            write_storage_image_descriptor(
+                &core.device,
+                set,
+                24,
+                gi.images[front][7].view,
+                vk::ImageLayout::GENERAL,
+            );
+            write_storage_image_descriptor(
+                &core.device,
+                set,
                 17,
                 gi.moments[front].view,
                 vk::ImageLayout::GENERAL,
@@ -4023,6 +4039,8 @@ unsafe fn create_gfx_set_layout(
     bindings.push(binding(17, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(19, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(20, vk::DescriptorType::STORAGE_IMAGE, frag));
+    bindings.push(binding(23, vk::DescriptorType::STORAGE_IMAGE, frag));
+    bindings.push(binding(24, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(18, vk::DescriptorType::STORAGE_BUFFER, frag));
     bindings.push(binding(
         15,
@@ -4065,7 +4083,7 @@ unsafe fn create_compute_set_layout(
     bindings.push(binding(10, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(15, vk::DescriptorType::STORAGE_IMAGE, compute));
     bindings.push(binding(16, vk::DescriptorType::STORAGE_IMAGE, compute));
-    for b in 19..23 {
+    for b in 19..27 {
         bindings.push(binding(b, vk::DescriptorType::STORAGE_IMAGE, compute));
     }
     bindings.push(binding(18, vk::DescriptorType::STORAGE_BUFFER, compute));
@@ -4387,10 +4405,10 @@ unsafe fn create_render_assets(
         water.normal_view,
         water.depth_view,
     );
-    let gi_mib = (2.0 * 6.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
+    let gi_mib = (2.0 * 8.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
     let vis_mib = (2.0 * 32.0 * WX as f64 * WY as f64 * WZ as f64 * 4.0) / (1024.0 * 1024.0);
     println!(
-        "GI: {} probes per directional image, 2 ping-pong history sets (6 images each, {:.1} MiB), 8x4 2:1-packed octahedral visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
+        "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 packed images each, {:.1} MiB), 8x4 2:1-packed octahedral visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
         WX * WY * WZ, gi_mib, vis_mib, GI_SLICES_PER_FRAME
     );
     Ok(RenderAssets {

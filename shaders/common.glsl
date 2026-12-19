@@ -42,6 +42,8 @@
 #define SH3_BINDING 5
 #define SH4_BINDING 19
 #define SH5_BINDING 20
+#define SH6_BINDING 23
+#define SH7_BINDING 24
 #endif
 #ifndef GI_VIS_BINDING
 #define GI_VIS_BINDING 17
@@ -157,15 +159,16 @@ layout(std430, set = 0, binding = RAY_VERTEX_BINDING) readonly buffer RayVertexF
 layout(set = 0, binding = NORMAL_ATLAS_BINDING) uniform sampler2DArray u_bcN;
 #endif
 
-// Six octahedral-vertex directional irradiance samples:
-// +X, -X, +Y, -Y, +Z, -Z. gi0.a is the history count and gi1.a is the
-// accumulated ray-coverage confidence.
+// Nine L2 radiance SH coefficients packed across eight RGBA16F probe images.
+// gi0.a is the history count and gi1.a is ray-coverage confidence.
 layout(set = 0, binding = SH0_BINDING, rgba16f) uniform image3D gi0;
 layout(set = 0, binding = SH1_BINDING, rgba16f) uniform image3D gi1;
 layout(set = 0, binding = SH2_BINDING, rgba16f) uniform image3D gi2;
 layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
 layout(set = 0, binding = SH4_BINDING, rgba16f) uniform image3D gi4;
 layout(set = 0, binding = SH5_BINDING, rgba16f) uniform image3D gi5;
+layout(set = 0, binding = SH6_BINDING, rgba16f) uniform image3D gi6;
+layout(set = 0, binding = SH7_BINDING, rgba16f) uniform image3D gi7;
 
 // Per-probe directional visibility moments on an 8x4 2:1-packed octahedral
 // map. The positive and negative hemispheres each occupy one 4x4 square, with
@@ -984,12 +987,15 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     ivec3 dims = u.dims.xyz;
     vec3 surfacePoint = p - n * 0.75;
 
-    vec3 lobe0 = vec3(0.0);
-    vec3 lobe1 = vec3(0.0);
-    vec3 lobe2 = vec3(0.0);
-    vec3 lobe3 = vec3(0.0);
-    vec3 lobe4 = vec3(0.0);
-    vec3 lobe5 = vec3(0.0);
+    vec3 c0 = vec3(0.0);
+    vec3 c1 = vec3(0.0);
+    vec3 c2 = vec3(0.0);
+    vec3 c3 = vec3(0.0);
+    vec3 c4 = vec3(0.0);
+    vec3 c5 = vec3(0.0);
+    vec3 c6 = vec3(0.0);
+    vec3 c7 = vec3(0.0);
+    vec3 c8 = vec3(0.0);
     float wsum = 0.0;
 
     // Trilinear DDGI probe interpolation over all eight surrounding probes.
@@ -1052,27 +1058,36 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 continue;
             }
         }
-        lobe0 += g0.rgb * w;
-        lobe1 += imageLoad(gi1, cell).rgb * w;
-        lobe2 += imageLoad(gi2, cell).rgb * w;
-        lobe3 += imageLoad(gi3, cell).rgb * w;
-        lobe4 += imageLoad(gi4, cell).rgb * w;
-        lobe5 += imageLoad(gi5, cell).rgb * w;
+        vec4 g1 = imageLoad(gi1, cell);
+        vec4 g2 = imageLoad(gi2, cell);
+        vec4 g3 = imageLoad(gi3, cell);
+        vec4 g4 = imageLoad(gi4, cell);
+        c0 += g0.rgb * w;
+        c1 += g1.rgb * w;
+        c2 += g2.rgb * w;
+        c3 += g3.rgb * w;
+        c4 += g4.rgb * w;
+        c5 += imageLoad(gi5, cell).rgb * w;
+        c6 += imageLoad(gi6, cell).rgb * w;
+        c7 += imageLoad(gi7, cell).rgb * w;
+        c8 += vec3(g2.a, g3.a, g4.a) * w;
         wsum += w;
     }
     if (wsum <= 1e-6) {
         return hemisphereAmbient(n);
     }
-    vec3 L[6] = { lobe0, lobe1, lobe2, lobe3, lobe4, lobe5 };
-    for (int i = 0; i < 6; i++) {
-        L[i] /= wsum;
-    }
-    vec3 n2 = n * n;
-    vec3 irradiance = vec3(0.0);
-    irradiance += (n.x >= 0.0 ? L[0] : L[1]) * n2.x;
-    irradiance += (n.y >= 0.0 ? L[2] : L[3]) * n2.y;
-    irradiance += (n.z >= 0.0 ? L[4] : L[5]) * n2.z;
-    return irradiance;
+    c0 /= wsum; c1 /= wsum; c2 /= wsum; c3 /= wsum; c4 /= wsum;
+    c5 /= wsum; c6 /= wsum; c7 /= wsum; c8 /= wsum;
+    float x = n.x;
+    float y = n.y;
+    float z = n.z;
+    vec3 result = c0 * SH_C0 + (c1 * x + c2 * y + c3 * z) * SH_IRR1;
+    vec3 l2 = c4 * (1.09254843 * x * y)
+            + c5 * (1.09254843 * y * z)
+            + c6 * (0.315391565 * (3.0 * z * z - 1.0))
+            + c7 * (1.09254843 * x * z)
+            + c8 * (0.546274215 * (x * x - y * y));
+    return result + l2 * 0.25;
 }
 
 vec3 sampleGiBounce(vec3 p, vec3 n) {
