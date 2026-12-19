@@ -224,15 +224,11 @@ void main() {
             destJitter,
             h
         );
-        if (rayHit && traceType == 3 && h.backface) {
-            // An unculled ray query from an interior probe exits solid
-            // geometry through a back face. Reject this ray's radiance and
-            // depth sample: do not turn the exit surface into a sunlit
-            // emitter. Other rays still integrate normally, and the
-            // visibility-weighted transfers handle any surviving bias.
-            continue;
-        }
-        acceptedRays++;
+        // A back face is not a sunlit surface: never add direct sunlight or a
+        // visibility-depth sample there. Its indirect bounce radiance is still
+        // valid transport and fills occluded canopy gaps without wall leakage.
+        bool rejectedBackface = rayHit && traceType == 3 && h.backface;
+        if (!rejectedBackface) acceptedRays++;
         if (!rayHit) {
             radiance = skyRadiance(dir);
         } else {
@@ -243,6 +239,7 @@ void main() {
             }
             vec3 n = h.normal;
             ndlSun = max(dot(n, sunDir), 0.0);
+            if (rejectedBackface) ndlSun = 0.0;
             float visibility = 1.0;
             if (ndlSun > 0.0) {
                 Hit shadowHit;
@@ -278,7 +275,7 @@ void main() {
         c6 += radiance * (0.315391565 * (3.0 * dz * dz - 1.0) * weight);
         c7 += radiance * (1.09254843 * dx * dz * weight);
         c8 += radiance * (0.546274215 * (dx * dx - dy * dy) * weight);
-        if (rayHit) {
+        if (rayHit && !rejectedBackface) {
             // Bilinear/triangle-weighted splat over the four neighboring
             // texels. Route seam-crossing taps to the matching texel of the
             // other hemisphere instead of clamping them onto a different
