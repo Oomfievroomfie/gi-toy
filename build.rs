@@ -88,6 +88,46 @@ fn main() {
         }
     }
 
+    for (src, prefix) in [
+        ("gi_update.comp", "gi_update_t"),
+        ("tonemap.frag", "tonemap_t"),
+    ] {
+        let input = shader_dir.join(src);
+        for trace_type in 0..=2 {
+            let output = out_dir.join(format!("{prefix}{trace_type}.spv"));
+            let status = Command::new(&glslc)
+                .arg("--target-env=vulkan1.3")
+                .arg("-O")
+                .arg(format!("-DFIXED_TRACE_TYPE={trace_type}"))
+                .arg("-I")
+                .arg(&shader_dir)
+                .arg(&input)
+                .arg("-o")
+                .arg(&output)
+                .status()
+                .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+            if !status.success() {
+                panic!("glslc failed to compile {prefix}{trace_type}");
+            }
+        }
+        let output = out_dir.join(format!("{prefix}3.spv"));
+        let status = Command::new(&glslc)
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg("-DRAY_QUERY=1")
+            .arg("-DFIXED_TRACE_TYPE=3")
+            .arg("-I")
+            .arg(&shader_dir)
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+        if !status.success() {
+            panic!("glslc failed to compile {prefix}3");
+        }
+    }
+
     for (dst, extra) in [("billboard_frag_unlit.spv", "BILLBOARD_UNLIT")] {
         let input = shader_dir.join("billboard.frag");
         let output = out_dir.join(dst);

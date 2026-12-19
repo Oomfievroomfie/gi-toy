@@ -2991,7 +2991,7 @@ struct GiResources {
     images: [[GiImage; 4]; 2],
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
-    update_pipeline: vk::Pipeline,
+    update_pipelines: [vk::Pipeline; 3],
     update_pipeline_ray: Option<vk::Pipeline>,
     /// Indexed [frame slot][history set currently used as readable input].
     compute_sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
@@ -3119,15 +3119,27 @@ unsafe fn create_gi_resources(
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_copy_comp.spv")),
         pipeline_layout,
     )?;
-    let update_pipeline = create_compute_pipeline(
-        &core.device,
-        include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp.spv")),
-        pipeline_layout,
-    )?;
+    let update_pipelines = [
+        create_compute_pipeline(
+            &core.device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_t0.spv")),
+            pipeline_layout,
+        )?,
+        create_compute_pipeline(
+            &core.device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_t1.spv")),
+            pipeline_layout,
+        )?,
+        create_compute_pipeline(
+            &core.device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_t2.spv")),
+            pipeline_layout,
+        )?,
+    ];
     let update_pipeline_ray = if core.ray_query_supported {
         Some(create_compute_pipeline(
             &core.device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp_ray.spv")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_t3.spv")),
             pipeline_layout,
         )?)
     } else {
@@ -3215,7 +3227,7 @@ unsafe fn create_gi_resources(
         images,
         pipeline_layout,
         copy_pipeline,
-        update_pipeline,
+        update_pipelines,
         update_pipeline_ray,
         compute_sets,
     })
@@ -3296,7 +3308,7 @@ struct GraphicsResources {
     /// Depth-only world pass for the cascaded shadow map.
     shadow_pipeline: vk::Pipeline,
     /// Linear HDR scene -> tonemapped/gamma-encoded presentation target.
-    tonemap_pipeline: vk::Pipeline,
+    tonemap_pipelines: [vk::Pipeline; 3],
     tonemap_pipeline_ray: Option<vk::Pipeline>,
     /// Indexed [frame slot][GI history set to read].
     sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
@@ -3328,26 +3340,56 @@ unsafe fn create_graphics_resources(
 
     let color_formats = [swapchain_format];
     let water_color_formats = [HDR_SCENE_FORMAT, vk::Format::R32_SFLOAT];
-    let tonemap_pipeline = create_graphics_pipeline(
-        &core.device,
-        &GraphicsPipelineDesc {
-            vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
-            frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_frag.spv")),
-            vertex_bindings: &[],
-            vertex_attributes: &[],
-            color_formats: &color_formats,
-            depth_format: vk::Format::UNDEFINED,
-            depth_test: false,
-            blend: false,
-            layout: pipeline_layout,
-        },
-    )?;
+    let tonemap_pipelines = [
+        create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_t0.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &color_formats,
+                depth_format: vk::Format::UNDEFINED,
+                depth_test: false,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?,
+        create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_t1.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &color_formats,
+                depth_format: vk::Format::UNDEFINED,
+                depth_test: false,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?,
+        create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_t2.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &color_formats,
+                depth_format: vk::Format::UNDEFINED,
+                depth_test: false,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?,
+    ];
     let tonemap_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
-                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_frag_ray.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_t3.spv")),
                 vertex_bindings: &[],
                 vertex_attributes: &[],
                 color_formats: &color_formats,
@@ -3789,7 +3831,7 @@ unsafe fn create_graphics_resources(
         impostor_trace_pipeline_ray,
         hud_pipeline,
         shadow_pipeline,
-        tonemap_pipeline,
+        tonemap_pipelines,
         tonemap_pipeline_ray,
         sets,
     })
@@ -5278,12 +5320,12 @@ impl Renderer {
         );
 
         // Update the selected probe slices from the old history.
-        let update_pipeline = if self.trace_mode == TraceMode::Raycast {
-            self.gi
-                .update_pipeline_ray
-                .unwrap_or(self.gi.update_pipeline)
-        } else {
-            self.gi.update_pipeline
+    let update_pipeline = if self.trace_mode == TraceMode::Raycast {
+        self.gi
+            .update_pipeline_ray
+            .unwrap_or(self.gi.update_pipelines[2])
+    } else {
+        self.gi.update_pipelines[self.trace_mode.code() as usize]
         };
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, update_pipeline);
         dev.cmd_bind_descriptor_sets(
@@ -5761,12 +5803,12 @@ impl Renderer {
         dev.cmd_begin_rendering(cb, &final_rendering_info);
         dev.cmd_set_viewport(cb, 0, &[viewport]);
         dev.cmd_set_scissor(cb, 0, &[scissor]);
-        let tonemap_pipeline = if self.trace_mode == TraceMode::Raycast {
-            self.gfx
-                .tonemap_pipeline_ray
-                .unwrap_or(self.gfx.tonemap_pipeline)
-        } else {
-            self.gfx.tonemap_pipeline
+    let tonemap_pipeline = if self.trace_mode == TraceMode::Raycast {
+        self.gfx
+            .tonemap_pipeline_ray
+            .unwrap_or(self.gfx.tonemap_pipelines[2])
+    } else {
+        self.gfx.tonemap_pipelines[self.trace_mode.code() as usize]
         };
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, tonemap_pipeline);
         dev.cmd_bind_descriptor_sets(
@@ -6516,7 +6558,9 @@ impl Drop for Renderer {
             }
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
-            dev.destroy_pipeline(self.gfx.tonemap_pipeline, None);
+            for pipeline in self.gfx.tonemap_pipelines {
+                dev.destroy_pipeline(pipeline, None);
+            }
             if let Some(pipeline) = self.gfx.tonemap_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
@@ -6533,7 +6577,9 @@ impl Drop for Renderer {
             }
 
             dev.destroy_pipeline(self.gi.copy_pipeline, None);
-            dev.destroy_pipeline(self.gi.update_pipeline, None);
+            for pipeline in self.gi.update_pipelines {
+                dev.destroy_pipeline(pipeline, None);
+            }
             if let Some(pipeline) = self.gi.update_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
