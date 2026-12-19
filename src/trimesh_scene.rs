@@ -22,7 +22,7 @@ pub struct TrimeshData {
     pub world_mesh: Vec<WorldVertex>,
     pub impostor_mesh: Vec<ImpostorVertex>,
     pub ranges: Vec<ImpostorRange>,
-    pub gi_masks: Vec<u32>,
+    pub gi_cuts: Vec<f32>,
     pub water_volume: WaterVolume,
     pub triangles: usize,
     pub tori: usize,
@@ -108,29 +108,33 @@ fn add_box_probe_blocker(blockers: &mut Vec<ProbeBlocker>, center: Vec3, half: V
     }
 }
 
-fn segment_blocked_by_probe_blocker(sample: Vec3, probe: Vec3, blocker: &ProbeBlocker) -> bool {
+fn probe_blocker_cut(sample: Vec3, probe: Vec3, blocker: &ProbeBlocker) -> f32 {
     let ds = (sample - blocker.center).dot(blocker.normal);
     let dp = (probe - blocker.center).dot(blocker.normal);
     if (ds >= 0.0) == (dp >= 0.0) {
-        return false;
+        return 0.0;
     }
     let t = ds / (ds - dp);
     if t <= 0.0 || t >= 1.0 {
-        return false;
+        return 0.0;
     }
     let hit = sample.lerp(probe, t) - blocker.center;
-    hit.dot(blocker.u).abs() <= blocker.half_u + 1e-4
+    if hit.dot(blocker.u).abs() <= blocker.half_u + 1e-4
         && hit.dot(blocker.v).abs() <= blocker.half_v + 1e-4
+    {
+        t
+    } else {
+        0.0
+    }
 }
 
-/// One directional mask byte per octant of each GI interpolation cell. Each
-/// byte says which of that octant's eight corner probes may contribute; a
-/// blocker rectangle clears the corners whose sample-to-probe segment passes
-/// through it. The shader applies this mask while trilinearly gathering the
-/// probe field, so interpolation never crosses the blocker plane.
-fn build_probe_interpolation_masks(blockers: &[ProbeBlocker]) -> Vec<u32> {
+/// One scalar cut position per octant corner of each GI interpolation cell.
+/// Zero means no cut. Otherwise the value is the fraction, from the octant's
+/// sample toward the corner probe, at which a blocker intersects the segment;
+/// the shader stops that corner's contribution at this point.
+fn build_probe_interpolation_cuts(blockers: &[ProbeBlocker]) -> Vec<f32> {
     let cells = (WX * WY * WZ) as usize;
-    let mut masks = vec![u32::MAX; cells * 2];
+    let mut cuts = vec![0.0f32; cells * 64];
     for blocker in blockers {
         let extent = blocker.u.abs() * blocker.half_u + blocker.v.abs() * blocker.half_v;
         let min = blocker.center - extent;
@@ -160,9 +164,12 @@ fn build_probe_interpolation_masks(blockers: &[ProbeBlocker]) -> Vec<u32> {
                                     (((corner >> 1) & 1) as f32) + 0.5,
                                     (((corner >> 2) & 1) as f32) + 0.5,
                                 );
-                            if segment_blocked_by_probe_blocker(sample, probe, blocker) {
-                                let word = cell_index * 2 + (octant >> 2);
-                                masks[word] &= !(1u32 << (((octant & 3) * 8) + corner));
+                            let cut = probe_blocker_cut(sample, probe, blocker);
+                            if cut > 0.0 {
+                                let index = cell_index * 64 + octant * 8 + corner;
+                                if cuts[index] == 0.0 || cut < cuts[index] {
+                                    cuts[index] = cut;
+                                }
                             }
                         }
                     }
@@ -170,7 +177,7 @@ fn build_probe_interpolation_masks(blockers: &[ProbeBlocker]) -> Vec<u32> {
             }
         }
     }
-    masks
+    cuts
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -2590,7 +2597,7 @@ pub fn generate(seed: u64) -> TrimeshData {
         }
     }
 
-    let gi_masks = build_probe_interpolation_masks(&blockers);
+    let gi_cuts = build_probe_interpolation_cuts(&blockers);
 
     let mut impostor_mesh = Vec::new();
     let mut ranges = Vec::with_capacity(CUBE_COUNT);
@@ -2633,7 +2640,7 @@ pub fn generate(seed: u64) -> TrimeshData {
         world_mesh,
         impostor_mesh,
         ranges,
-        gi_masks,
+        gi_cuts,
         water_volume: WaterVolume {
             cells: water_volume_cells,
         },

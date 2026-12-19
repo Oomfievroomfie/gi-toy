@@ -175,20 +175,20 @@ int chunkNonEmpty(ivec3 c) {
     return int(u_voxels.voxel_words[base + index] & 1u);
 }
 
-// Per-interpolation-cell directional masks are appended after the chunk flags
-// in the voxel SSBO: two u32 words per cell, each byte one of the eight sample
-// octants. A set bit means that corner probe may contribute for that octant.
-bool probeMaskAllowed(ivec3 base, int octant, int corner) {
+// Per-interpolation-cell directional cuts are appended after the chunk flags
+// in the voxel SSBO as f32 bit patterns: 8 octants x 8 corner probes per cell.
+// Zero means no cut; otherwise the value is the fraction from the octant
+// sample toward the corner probe where its contribution stops interpolating.
+float probeInterpolationCut(ivec3 base, int octant, int corner) {
     ivec3 dims = u.dims.xyz;
     if (any(lessThan(base, ivec3(0))) || any(greaterThanEqual(base, dims))) {
-        return true;
+        return 0.0;
     }
     uint cellIndex = uint(base.x + dims.x * (base.y + dims.y * base.z));
-    uint maskBase = uint(dims.x * dims.y * dims.z) >> 2;
-    maskBase += uint(u.cube_dims.x * u.cube_dims.y * u.cube_dims.z);
-    uint word = u_voxels.voxel_words[maskBase + cellIndex * 2u + uint(octant >> 2)];
-    uint mask = (word >> uint((octant & 3) * 8)) & 255u;
-    return (mask & (1u << uint(corner))) != 0u;
+    uint cutBase = uint(dims.x * dims.y * dims.z) >> 2;
+    cutBase += uint(u.cube_dims.x * u.cube_dims.y * u.cube_dims.z);
+    uint index = cutBase + cellIndex * 64u + uint(octant * 8 + corner);
+    return uintBitsToFloat(u_voxels.voxel_words[index]);
 }
 
 // Texture array layer for a block and face index (+X,-X,+Y,-Y,+Z,-Z).
@@ -882,11 +882,12 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
                     continue;
                 }
                 int corner = dx | (dy << 1) | (dz << 2);
-                if (!probeMaskAllowed(base, octant, corner)) {
-                    continue;
-                }
                 vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
                 float w = wv.x * wv.y * wv.z;
+                float cut = probeInterpolationCut(base, octant, corner);
+                if (cut > 0.0) {
+                    w *= clamp(cut, 0.0, 1.0);
+                }
                 if (w <= 0.0) {
                     continue;
                 }

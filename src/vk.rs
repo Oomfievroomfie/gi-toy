@@ -1654,7 +1654,7 @@ unsafe fn create_scene_resources(
     world: &World,
     atlas: &[u8],
     world_mesh: &[WorldVertex],
-    gi_masks: &[u32],
+    gi_cuts: &[f32],
 ) -> Result<SceneResources, String> {
     let ubo_size = size_of::<SceneUbo>() as u64;
     let mut scene_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
@@ -1791,14 +1791,14 @@ unsafe fn create_scene_resources(
         }
     }
     voxel_words.extend_from_slice(&chunk_flags);
-    if gi_masks.len() != (WX * WY * WZ) as usize * 2 {
+    if gi_cuts.len() != (WX * WY * WZ) as usize * 64 {
         return Err(format!(
-            "GI interpolation mask buffer has {} words, expected {}",
-            gi_masks.len(),
-            (WX * WY * WZ) as usize * 2
+            "GI interpolation cut buffer has {} scalars, expected {}",
+            gi_cuts.len(),
+            (WX * WY * WZ) as usize * 64
         ));
     }
-    voxel_words.extend_from_slice(gi_masks);
+    voxel_words.extend(gi_cuts.iter().map(|cut| cut.to_bits()));
     let (voxel_buffer, voxel_memory) = core.upload_buffer(
         bytemuck::cast_slice(&voxel_words),
         vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -3860,7 +3860,7 @@ struct WorldData {
     world_mesh: Vec<WorldVertex>,
     impostor_mesh: Vec<ImpostorVertex>,
     ranges: Vec<ImpostorRange>,
-    gi_masks: Vec<u32>,
+    gi_cuts: Vec<f32>,
     water_volume: Option<trimesh_scene::WaterVolume>,
 }
 
@@ -3921,7 +3921,7 @@ fn generate_world_data() -> WorldData {
         world_mesh,
         impostor_mesh,
         ranges,
-        gi_masks: vec![u32::MAX; (WX * WY * WZ) as usize * 2],
+        gi_cuts: vec![0.0; (WX * WY * WZ) as usize * 64],
         water_volume: None,
     }
 }
@@ -3948,7 +3948,7 @@ fn generate_trimesh_data() -> WorldData {
         world_mesh: scene.world_mesh,
         impostor_mesh: scene.impostor_mesh,
         ranges: scene.ranges,
-        gi_masks: scene.gi_masks,
+        gi_cuts: scene.gi_cuts,
         water_volume: Some(scene.water_volume),
     }
 }
@@ -4128,7 +4128,7 @@ unsafe fn create_render_assets(
         &data.world,
         &data.atlas,
         &data.world_mesh,
-        &data.gi_masks,
+        &data.gi_cuts,
     )?;
     let shadow = create_shadow_resources(core)?;
     let impostor = create_impostor_resources(

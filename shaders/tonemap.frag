@@ -145,11 +145,12 @@ vec3 sampleGiS0(vec3 p) {
                     continue;
                 }
                 int corner = dx | (dy << 1) | (dz << 2);
-                if (!probeMaskAllowed(base, octant, corner)) {
-                    continue;
-                }
                 vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
                 float w = wv.x * wv.y * wv.z;
+                float cut = probeInterpolationCut(base, octant, corner);
+                if (cut > 0.0) {
+                    w *= clamp(cut, 0.0, 1.0);
+                }
                 if (w <= 0.0) {
                     continue;
                 }
