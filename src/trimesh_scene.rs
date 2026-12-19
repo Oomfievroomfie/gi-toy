@@ -2,14 +2,16 @@
 //! without voxel geometry.
 //!
 //! The visible world is a dense heightfield with a settlement of hollow
-//! houses, watchtowers, trees, rocks, fences, a gatehouse wall, an over-ground
+//! houses (plus an outlying thick-walled variant), watchtowers, trees, rocks,
+//! fences, a gatehouse wall, an over-ground
 //! tunnel, a painted market canopy, a blue cistern, colored banners and a
 //! quarry pond, plus a few abstract tori.
 //! Every source triangle is clipped against the 8x8x8 metacube bounds it
 //! overlaps; those clipped pieces become the impostor source geometry,
 //! ordered by cube. A coarse voxel occupancy grid is built only to tell GI
-//! which probe cells are solid and to provide the per-metacube empty
-//! quick-out flag.
+//! which probe cells are solid. Metacube existence is separate chunk-lattice
+//! metadata, true when a chunk contains voxels or any non-empty impostor
+//! sheet.
 
 use crate::blocks::{self, block_layer};
 use crate::mesh::{ImpostorRange, ImpostorVertex, WorldVertex};
@@ -1411,6 +1413,8 @@ fn push_cone(
     }
 }
 
+const HOUSE_WALL_THICKNESS: f32 = 0.26;
+
 fn push_house(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
@@ -1424,41 +1428,53 @@ fn push_house(
     yaw: f32,
     roof_layer: u32,
     wall_layer: u32,
+    wall_thickness: f32,
 ) {
     let stone = block_layer(blocks::STONE, 0).unwrap();
     let log = block_layer(blocks::LOG, 0).unwrap();
     let window = block_layer(blocks::SNOW, 2).unwrap();
     let center = Vec3::new(cx, 0.0, cz);
     let base = ground + 0.25;
-    // Foundation and walls.
+    // Keep the original interior cavity. Extra wall thickness grows only
+    // outward: the inner wall faces stay where the thin-walled house puts
+    // them, while the exterior footprint, foundation and roof grow to cover
+    // the thicker shell.
+    let inner_half_x = width * 0.5 - HOUSE_WALL_THICKNESS;
+    let inner_half_z = depth * 0.5 - HOUSE_WALL_THICKNESS;
+    let half_t = wall_thickness * 0.5;
+    let outer_half_x = inner_half_x + wall_thickness;
+    let outer_half_z = inner_half_z + wall_thickness;
+    // Thick outlying walls may sit on sloping terrain, so deepen their
+    // foundation downward without moving the interior floor.
+    let foundation_drop = (wall_thickness - HOUSE_WALL_THICKNESS).max(0.0) * 0.85;
+    let foundation_half_y = 0.25 + foundation_drop * 0.5;
+    let foundation_center_y = ground + 0.1 - foundation_drop * 0.5;
     push_box(
         world_mesh,
         cube_verts,
-        Vec3::new(cx, ground + 0.1, cz),
-        Vec3::new(width * 0.5 + 0.2, 0.25, depth * 0.5 + 0.2),
+        Vec3::new(cx, foundation_center_y, cz),
+        Vec3::new(outer_half_x + 0.2, foundation_half_y, outer_half_z + 0.2),
         yaw,
         stone,
         stone,
     );
     // Hollow walls. The front wall is split around an open doorway so the
     // houses have real interiors that GI and shadows can reach and occlude.
-    let thickness = 0.26;
-    let half_t = thickness * 0.5;
     let wall_center_y = base + wall_h * 0.5;
-    let wall_half = Vec3::new(width * 0.5, wall_h * 0.5, half_t);
-    let side_half = Vec3::new(half_t, wall_h * 0.5, depth * 0.5);
-    let back_front = depth * 0.5 - half_t;
+    let wall_half = Vec3::new(outer_half_x, wall_h * 0.5, half_t);
+    let side_half = Vec3::new(half_t, wall_h * 0.5, outer_half_z);
+    let back_front = outer_half_z - half_t;
     for (lx, lz, half) in [
         (0.0, -back_front, wall_half),
-        (-(width * 0.5 - half_t), 0.0, side_half),
-        (width * 0.5 - half_t, 0.0, side_half),
+        (-(outer_half_x - half_t), 0.0, side_half),
+        (outer_half_x - half_t, 0.0, side_half),
     ] {
         let p = center + rot_y(Vec3::new(lx, wall_center_y, lz), yaw);
         push_box(world_mesh, cube_verts, p, half, yaw, wall_layer, wall_layer);
     }
     let door_w = 1.15f32;
     let door_h = 1.9f32.min(wall_h - 0.55);
-    let side_half_x = (width - door_w) * 0.25;
+    let side_half_x = (outer_half_x * 2.0 - door_w) * 0.25;
     let side_center_x = -(door_w * 0.5 + side_half_x);
     for lx in [side_center_x, -side_center_x] {
         let p = center + rot_y(Vec3::new(lx, wall_center_y, back_front), yaw);
@@ -1490,7 +1506,7 @@ fn push_house(
         for sz in [-1.0f32, 1.0] {
             let p = center
                 + rot_y(
-                    Vec3::new(sx * width * 0.5, base + wall_h * 0.5, sz * depth * 0.5),
+                    Vec3::new(sx * outer_half_x, base + wall_h * 0.5, sz * outer_half_z),
                     yaw,
                 );
             push_box(
@@ -1505,7 +1521,7 @@ fn push_house(
         }
     }
     // Two front windows and a timber lintel over the open doorway.
-    let front_z = depth * 0.5 + 0.04;
+    let front_z = outer_half_z + 0.04;
     for (lx, ly, hx, hy, layer) in [
         (-width * 0.27, base + wall_h * 0.58, 0.38, 0.36, window),
         (width * 0.27, base + wall_h * 0.58, 0.38, 0.36, window),
@@ -1523,7 +1539,7 @@ fn push_house(
     }
     let lintel = center
         + rot_y(
-            Vec3::new(0.0, base + door_h + 0.08, depth * 0.5 + 0.02),
+            Vec3::new(0.0, base + door_h + 0.08, outer_half_z + 0.02),
             yaw,
         );
     push_box(
@@ -1542,8 +1558,8 @@ fn push_house(
         cube_verts,
         center,
         roof_base,
-        width * 0.5 + 0.32,
-        depth * 0.5 + 0.32,
+        outer_half_x + 0.32,
+        outer_half_z + 0.32,
         roof_h,
         yaw,
         roof_layer,
@@ -1766,6 +1782,13 @@ pub fn generate(seed: u64) -> TrimeshData {
     let cream_layer = block_layer(blocks::CREAM, 0).unwrap();
     let terracotta_layer = block_layer(blocks::TERRACOTTA, 0).unwrap();
 
+    // The outlying thick-walled house variant is placed on open ground north
+    // of the clearing. Its door points along the renderer's sun azimuth.
+    const THICK_HOUSE_WALL_THICKNESS: f32 = 1.15;
+    let thick_house = (80.0f32, 108.0f32);
+    let thick_sun = Vec3::new(0.45, 0.0, 0.35).normalize();
+    let thick_door_yaw = 0.45f32.atan2(0.35);
+
     let houses: [(f32, f32); 8] = [
         (48.0, 62.0),
         (46.0, 74.0),
@@ -1802,8 +1825,31 @@ pub fn generate(seed: u64) -> TrimeshData {
             yaw,
             roof_layer,
             wall_layer,
+            HOUSE_WALL_THICKNESS,
         );
     }
+
+    // An outlying thick-walled variant near the northern edge of the world.
+    // The extra thickness grows entirely outward from the same interior
+    // dimensions as the regular houses. Its doorway faces the sun azimuth
+    // (+X, +Z), and the site is on open, gently descending ground in that
+    // direction, so direct sun reaches the door without village obstruction.
+    push_house(
+        &mut world_mesh,
+        &mut cube_verts,
+        thick_house.0,
+        thick_house.1,
+        height_at(thick_house.0, thick_house.1),
+        5.0,
+        4.3,
+        3.0,
+        1.7,
+        thick_door_yaw,
+        terracotta_layer,
+        stone_layer,
+        THICK_HOUSE_WALL_THICKNESS,
+    );
+    let house_count = houses.len() + 1;
 
     // Fortified wall with a walk-through gatehouse and crenellated parapet.
     let gate_z = 55.0f32;
@@ -2280,6 +2326,20 @@ pub fn generate(seed: u64) -> TrimeshData {
         }
     }
 
+    // Keep the thick-walled outlying house and its sunward approach clear of
+    // scattered forest, boulders and floating rings so the sun reaches the
+    // doorway unobstructed.
+    let thick_house_clear = |x: f32, z: f32| {
+        let dx = x - thick_house.0;
+        let dz = z - thick_house.1;
+        if dx.hypot(dz) < 7.0 {
+            return true;
+        }
+        let along = dx * thick_sun.x + dz * thick_sun.z;
+        let across = (dx * thick_sun.z - dz * thick_sun.x).abs();
+        along >= 0.0 && along <= 16.0 && across <= 7.0
+    };
+
     // Forest outside the clearing.
     let tree_count = 420usize;
     let mut trees = 0usize;
@@ -2288,6 +2348,9 @@ pub fn generate(seed: u64) -> TrimeshData {
         let x = 4.0 + ((r & 0xffff) as f32 / 65535.0) * (WX as f32 - 8.0);
         let z = 4.0 + (((r >> 16) & 0xffff) as f32 / 65535.0) * (WZ as f32 - 8.0);
         if (x - 64.0).hypot(z - 70.0) < 20.0 {
+            continue;
+        }
+        if thick_house_clear(x, z) {
             continue;
         }
         let g = height_at(x, z);
@@ -2309,6 +2372,9 @@ pub fn generate(seed: u64) -> TrimeshData {
         let x = 4.0 + ((r & 0xffff) as f32 / 65535.0) * (WX as f32 - 8.0);
         let z = 4.0 + (((r >> 16) & 0xffff) as f32 / 65535.0) * (WZ as f32 - 8.0);
         if (x - 64.0).hypot(z - 70.0) < 21.0 {
+            continue;
+        }
+        if thick_house_clear(x, z) {
             continue;
         }
         let g = height_at(x, z);
@@ -2337,6 +2403,9 @@ pub fn generate(seed: u64) -> TrimeshData {
         let x = 10.0 + ((r & 0xffff) as f32 / 65535.0) * (WX as f32 - 20.0);
         let z = 10.0 + (((r >> 16) & 0xffff) as f32 / 65535.0) * (WZ as f32 - 20.0);
         if (x - 64.0).hypot(z - 70.0) < 28.0 {
+            continue;
+        }
+        if thick_house_clear(x, z) {
             continue;
         }
         if tori >= torus_count {
@@ -2432,7 +2501,7 @@ pub fn generate(seed: u64) -> TrimeshData {
         },
         triangles,
         tori,
-        houses: houses.len(),
+        houses: house_count,
         trees,
         rocks,
         props,
