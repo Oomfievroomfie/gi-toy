@@ -41,7 +41,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `G` | Cycle lighting: **GI** → **no GI, no shadows** → **no GI, DDA shadows** → GI. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
 | `R` | Reset GI history |
 | `V` | Cycle view: **mesh → impostor billboard debug → lit impostor billboard debug** (rendered normals + current sun shadows) |
-| `N` | Toggle the active impostor view set: **classic 26 views ↔ tilted 34 views**. Resets GI accumulation |
+| `N` | Cycle the active impostor view set: **tilted 34 -> classic 26 -> Tammes 16 -> tilted 34**. Resets GI accumulation |
 | `B` | Cycle GI/sun-shadow trace type: **DDA → Raycast → I (hybrid, default) → IX (all impostors)** → DDA. Raycast is skipped when the GPU/driver lacks ray-query support. Clears GI history |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
 | `M` | Toggle cascaded shadow maps for final direct-sun visibility |
@@ -78,6 +78,7 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--impostor-debug` | Draw the billboard debug view |
 | `--impostor-lit-debug` | Billboard debug view using rendered impostor normals and current sun shadows |
 | `--views26` | Use the classic 26-view impostor set (default is the tilted 34-view set) |
+| `--views16` | Use the Tammes 16-view impostor set |
 | `--trimesh` | Use a generated 849,348-triangle game-world scene instead of the voxel world in either windowed or headless mode (defaults to IX plus CSM; combine with `--raycast` for ray-query tracing) |
 | `--dda-debug` | GI trace type DDA: exact voxel traversal for GI and sun-shadow rays (debug/reference) |
 | `--ix` | GI trace type IX: use impostor views for every cube, including intra-cell raytracing |
@@ -128,12 +129,12 @@ The remaining cracks between neighboring billboards are inherent to this coarse 
 
 For every metacube with geometry:
 
-- 34 orthographic views (`src/views.rs`): the 18 cube directions with a nonzero Y component, plus the 8 horizontal face/edge directions each split into up/down 15°-tilted directions. They are tiled 17 × 2 in the left 544 × 64 half-layer. The classic 26-view set is packed into the right half; each set's GI view-direction weights are approximate spherical Voronoi solid angles normalized to sum to 4π. At runtime `N` / `--views26` switches the active half and resets GI.
-- This experiment keeps worst-case nearest-view coverage at about 27.4° (sampled against the previous 27.6° 26-view set) while adding horizontal-view redundancy.
+- Three view sets are packed side by side in one 1632 x 64 layer per metacube: the tilted 34-view set (left 544 x 64 panel), the classic 26-view set (middle 544 x 64 panel), and the Tammes 16-view set (right 544 x 64 panel, first 16 32 x 32 tiles used). Each set's GI view-direction weights are approximate spherical Voronoi solid angles normalized to sum to 4pi. Press `N` to cycle 34 -> 26 -> 16 -> 34 and reset GI; `--views26` / `--views16` start with that set.
+- The 16-view panel uses the numerically optimized Tammes 16-point packing on the sphere.
 - A graphics pipeline rasterizes the cube's exposed voxel faces into an `R8G8B8A8_UNORM` color target and an `R32_SFLOAT` depth target with a `D32_SFLOAT` hardware depth buffer. The projection accounts for Vulkan's top-left framebuffer / y-down NDC.
 - A compute shader (`shaders/compress.comp`) encodes each 4 × 4 block into a BC1 color block and a BC4 depth block in storage buffers. Empty color texels use BC1's transparent cutout (alpha 0); mixed/empty blocks therefore use BC1's 3-color + transparent mode.
 - Empty depth texels are not encoded as depth 0. Each is filled from the nearest valid texel in the whole 32 × 32 view tile using a shared-memory jump flood (one 8 × 8-invocation workgroup covers one tile), then BC4-encoded; the shaders use the BC1 alpha cutout to decide whether a depth is real. This keeps BC4's endpoints and 3-bit levels confined to actual surface depths instead of wasting range on zeros.
-- The buffers are copied into three texture arrays (`BC1_RGBA_UNORM_BLOCK` color, `BC4_UNORM_BLOCK` depth, `BC1_RGBA_UNORM_BLOCK` normals), one 1088 × 64 layer per metacube (about 51 MiB per array for both view sets). Empty metacube color layers are initialized to transparent cutout blocks (c0 == c1 with all indices 3), not zero BC1 blocks, since an all-zero BC1 block decodes as opaque; empty depth layers are zero.
+- The buffers are copied into three texture arrays (`BC1_RGBA_UNORM_BLOCK` color, `BC4_UNORM_BLOCK` depth, `BC1_RGBA_UNORM_BLOCK` normals), one 1632 × 64 layer per metacube (about 76.5 MiB per array for all three view sets). Empty metacube color layers are initialized to transparent cutout blocks (c0 == c1 with all indices 3), not zero BC1 blocks, since an all-zero BC1 block decodes as opaque; empty depth layers are zero.
 - The same raster pass also writes world-space vertex normals (`n*0.5+0.5`, RGBA8); the compression shader encodes them with BC1 into their own texture array. This atlas is sampled only by the lit billboard debug mode.
 
 Impostor generation is incremental during regular rendering: after filling every atlas layer with transparent defaults, each frame rasterizes and compresses at most 32 non-empty metacubes in a one-shot GPU submission. The HUD shows `GI WAIT` and `IMP ... completed/total` during this phase. GI history and slice updates stay disabled until the final batch finishes; the source vertex buffer remains resident for the process lifetime. All of the above happens at runtime on the GPU.

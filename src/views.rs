@@ -15,12 +15,14 @@ use std::f32::consts::TAU;
 pub const VIEW_COUNT: usize = 34;
 /// Number of views in the original cube-direction set (also stored at runtime).
 pub const CLASSIC_VIEW_COUNT: usize = 26;
-/// Each view set is tiled 17 by 2 in a 544 x 64 half-layer. The classic and
-/// 34-view sets live side by side in one 1088 x 64 layer per cube.
+/// Number of views in the Tammes 16-point orientation set.
+pub const TAMMES_VIEW_COUNT: usize = 16;
+/// Each view set is tiled 17 by 2 in a 544 x 64 panel. The 34-view, classic
+/// 26-view, and Tammes 16-view sets live side by side in one 1632 x 64 layer.
 pub const VIEW_COLS: usize = 17;
 pub const VIEW_ROWS: usize = 2;
 pub const VIEW_RES: u32 = 32;
-pub const ATLAS_W: u32 = VIEW_COLS as u32 * VIEW_RES * 2;
+pub const ATLAS_W: u32 = VIEW_COLS as u32 * VIEW_RES * 3;
 pub const ATLAS_H: u32 = VIEW_ROWS as u32 * VIEW_RES;
 /// Half the diagonal of an 8x8x8 cube. Every point of the cube projects into
 /// [-R, R] along any unit direction.
@@ -80,6 +82,62 @@ pub fn view_bases_26() -> [ViewBasis; VIEW_COUNT] {
     }
     debug_assert_eq!(dirs.len(), CLASSIC_VIEW_COUNT);
     build_views(dirs)
+}
+
+/// Returns the 16-point Tammes packing as orientation bases, stored in the
+/// first 16 slots of the shared view array.
+pub fn view_bases_16() -> [ViewBasis; VIEW_COUNT] {
+    let dirs = [
+        [-0.23060326872465742, 0.6620277974300613, 0.7131208368035569],
+        [0.9456321914229032, 0.07152107545585346, 0.31727668415809535],
+        [0.5004989022619666, 0.8284387018996222, 0.2513765423213458],
+        [
+            0.8296103806983675,
+            -0.28925225205915195,
+            -0.4775769581085532,
+        ],
+        [0.5399090317005211, -0.6935203303695875, 0.47699873045141744],
+        [
+            0.2348306476127611,
+            -0.9186259082001602,
+            -0.31777508984374797,
+        ],
+        [-0.315008998234722, -0.8745764858573959, 0.3686262353882115],
+        [-0.6115364389029385, 0.29796650287763193, -0.732965993110722],
+        [
+            0.1420851403290255,
+            -0.08037492912227061,
+            -0.9865858724238206,
+        ],
+        [
+            -0.9414048125347995,
+            -0.32811918622595226,
+            0.07806906280171333,
+        ],
+        [
+            -0.5047262811500701,
+            -0.5718405911295233,
+            -0.6467222892811548,
+        ],
+        [
+            -0.5258728265463524,
+            -0.15846474602766636,
+            0.8356714034634292,
+        ],
+        [
+            -0.15612134548319428,
+            0.9323600055195254,
+            -0.32608426149102604,
+        ],
+        [-0.8338377595864712, 0.5458503628292509, 0.08223121114874413],
+        [0.5975002337487693, 0.5540185735196228, -0.5797041408041247],
+        [0.3290452033888906, 0.02259140946014155, 0.9440438985266352],
+    ];
+    build_views(
+        dirs.iter()
+            .map(|d| Vec3::from_array(*d).normalize())
+            .collect(),
+    )
 }
 
 fn build_views(dirs: Vec<Vec3>) -> [ViewBasis; VIEW_COUNT] {
@@ -204,24 +262,32 @@ mod tests {
     }
 
     #[test]
-    fn both_view_sets_have_weights_and_opposites() {
+    fn all_view_sets_have_weights_and_opposites() {
         for (views, count) in [
             (view_bases(), VIEW_COUNT),
             (view_bases_26(), CLASSIC_VIEW_COUNT),
+            (view_bases_16(), TAMMES_VIEW_COUNT),
         ] {
             let active = &views[..count];
             let mut total = 0.0f32;
             for (i, v) in active.iter().enumerate() {
+                let (weight_min, weight_max) = if count == TAMMES_VIEW_COUNT {
+                    (0.5, 1.2)
+                } else {
+                    (0.25, 0.7)
+                };
                 assert!(
-                    v.weight > 0.25 && v.weight < 0.7,
+                    v.weight > weight_min && v.weight < weight_max,
                     "bad weight {i}: {}",
                     v.weight
                 );
                 total += v.weight;
-                assert!(
-                    active.iter().any(|w| (v.n + w.n).length() < 1e-5),
-                    "view {i} has no opposite"
-                );
+                if count != TAMMES_VIEW_COUNT {
+                    assert!(
+                        active.iter().any(|w| (v.n + w.n).length() < 1e-5),
+                        "view {i} has no opposite"
+                    );
+                }
                 assert!(views[count..].iter().all(|w| w.weight == 0.0));
             }
             assert!((total - 2.0 * TAU).abs() < 1e-4, "weights sum to {total}");

@@ -7,7 +7,7 @@
 mod app;
 mod vk;
 
-use gitoy::views::{CLASSIC_VIEW_COUNT, VIEW_COUNT};
+use gitoy::views::{CLASSIC_VIEW_COUNT, TAMMES_VIEW_COUNT, VIEW_COUNT};
 use glam::Vec3;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -37,6 +37,7 @@ HEADLESS OPTIONS:
   --csm                     Replace direct-sun shadow casting with cascaded shadow maps
   --reflection-dda-debug    Water reflection debug reference: brute-force non-aligned voxel DDA
   --views26                  Use the classic 26-view impostor atlas instead of the 34-view tilted set
+  --views16                  Use the Tammes 16-view impostor atlas
   -h, --help                Show this help
 
 SCENE OPTION:
@@ -51,7 +52,7 @@ WINDOW CONTROLS:
   G                   Cycle lighting: GI -> no GI, no shadows -> no GI, DDA shadows
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug
-  N                   Toggle classic 26 <-> tilted 34 impostor view sets (resets GI)
+  N                   Cycle 34 tilted -> 26 classic -> 16 Tammes impostor view sets (resets GI)
   B                   Cycle GI trace type: DDA -> I (hybrid) -> IX (all impostor), clears GI history
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Toggle cascaded shadow maps for direct sun
@@ -80,6 +81,7 @@ struct HeadlessOptions {
     csm: bool,
     reflection_dda_debug: bool,
     views26: bool,
+    views16: bool,
     trimesh: bool,
 }
 
@@ -121,6 +123,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut csm = false;
     let mut reflection_dda_debug = false;
     let mut views26 = false;
+    let mut views16 = false;
     let mut trimesh = false;
     let mut saw_headless_only_option = false;
 
@@ -201,6 +204,10 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 views26 = true;
                 saw_headless_only_option = true;
             }
+            "--views16" => {
+                views16 = true;
+                saw_headless_only_option = true;
+            }
             "--trimesh" => {
                 trimesh = true;
             }
@@ -237,6 +244,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             csm,
             reflection_dda_debug,
             views26,
+            views16,
             trimesh,
         }))
     } else {
@@ -286,7 +294,9 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     let csm_enabled = opts.csm || opts.trimesh;
     renderer.set_csm_enabled(csm_enabled);
     renderer.set_reflection_dda_debug(opts.reflection_dda_debug);
-    renderer.set_impostor_view_count(if opts.views26 {
+    renderer.set_impostor_view_count(if opts.views16 {
+        TAMMES_VIEW_COUNT
+    } else if opts.views26 {
         CLASSIC_VIEW_COUNT
     } else {
         VIEW_COUNT
@@ -315,7 +325,9 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     if opts.reflection_dda_debug {
         modes.push("water reflection DDA debug reference");
     }
-    modes.push(if opts.views26 {
+    modes.push(if opts.views16 {
+        "Tammes 16 impostor views"
+    } else if opts.views26 {
         "classic 26 impostor views"
     } else {
         "tilted 34 impostor views"

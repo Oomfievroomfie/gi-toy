@@ -1,8 +1,8 @@
 //! Raw Vulkan 1.3 renderer.
 //!
 //! Pipeline overview:
-//! 1. At start-up the 34-view and classic 26-view impostor sets of every 8^3
-//!    GI metacube are rasterized into a 1088x64 RGBA8 target, an R32F depth
+//! 1. At start-up the 34-view, classic 26-view and Tammes 16-view impostor
+//!    sets of every 8^3 GI metacube are rasterized into a 1632x64 RGBA8 target, an R32F depth
 //!    target and an RGBA8 normal target. A compute shader immediately encodes
 //!    them as BC1 color, BC4 depth and BC1 normal blocks in staging buffers.
 //! 2. Those buffers are copied into three texture arrays (BC1 color, BC4 depth,
@@ -23,7 +23,8 @@ use gitoy::mesh::{
 };
 use gitoy::trimesh_scene;
 use gitoy::views::{
-    self, ATLAS_H, ATLAS_W, BOUND_RADIUS, CLASSIC_VIEW_COUNT, VIEW_COLS, VIEW_COUNT, VIEW_RES,
+    self, ATLAS_H, ATLAS_W, BOUND_RADIUS, CLASSIC_VIEW_COUNT, TAMMES_VIEW_COUNT, VIEW_COLS,
+    VIEW_COUNT, VIEW_RES,
 };
 use gitoy::world::{self, World, CUBE, CUBE_COUNT, NCX, NCY, NCZ, WX, WY, WZ};
 use glam::{Mat4, Vec3};
@@ -48,7 +49,7 @@ const GI_FRAMES_PER_SWEEP: u32 = WZ as u32 / GI_SLICES_PER_FRAME as u32;
 /// Fixed GI update budget. After this many complete sweeps, stop updating.
 const GI_SWEEP_COUNT: u32 = 16;
 const _: () = assert!((WZ as u32) % (GI_SLICES_PER_FRAME as u32) == 0);
-const WORDS_PER_BC_LAYER: u32 = (ATLAS_W / 4) * (ATLAS_H / 4) * 2; // 1664 BC blocks, 2 uints each
+const WORDS_PER_BC_LAYER: u32 = (ATLAS_W / 4) * (ATLAS_H / 4) * 2; // 6528 BC blocks, 2 uints each
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 const TARGET_COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const TARGET_DEPTH_FORMAT: vk::Format = vk::Format::R32_SFLOAT;
@@ -258,6 +259,9 @@ impl SceneUbo {
         let view_lut = if views.len() == VIEW_COUNT {
             static LUT_34: std::sync::OnceLock<[u32; 1536]> = std::sync::OnceLock::new();
             LUT_34.get_or_init(|| build_view_lut(views))
+        } else if views.len() == TAMMES_VIEW_COUNT {
+            static LUT_16: std::sync::OnceLock<[u32; 1536]> = std::sync::OnceLock::new();
+            LUT_16.get_or_init(|| build_view_lut(views))
         } else {
             static LUT_26: std::sync::OnceLock<[u32; 1536]> = std::sync::OnceLock::new();
             LUT_26.get_or_init(|| build_view_lut(views))
@@ -2471,7 +2475,7 @@ unsafe fn create_impostor_resources(
         .map(|(index, _)| index as u32)
         .collect();
     let nonempty_cubes = nonempty_layers.len();
-    let total_view_draws = nonempty_cubes * (VIEW_COUNT + CLASSIC_VIEW_COUNT);
+    let total_view_draws = nonempty_cubes * (VIEW_COUNT + CLASSIC_VIEW_COUNT + TAMMES_VIEW_COUNT);
 
     core.one_time(|device, cb| {
         // Start with every layer at the transparent default. Non-empty cubes
@@ -2581,10 +2585,11 @@ unsafe fn create_impostor_resources(
     })?;
 
     println!(
-        "impostors: {} cubes x ({} + {} views) queued for incremental rasterization ({:.1} MiB per format)",
+        "impostors: {} cubes x ({} + {} + {} views) queued for incremental rasterization ({:.1} MiB per format)",
         nonempty_cubes,
         VIEW_COUNT,
         CLASSIC_VIEW_COUNT,
+        TAMMES_VIEW_COUNT,
         (CUBE_COUNT as f64 * (ATLAS_W * ATLAS_H) as f64 / 2.0) / (1024.0 * 1024.0)
     );
 
@@ -2642,6 +2647,7 @@ unsafe fn record_impostor_batch(
     impostor: &mut ImpostorResources,
     views34: &[views::ViewBasis; VIEW_COUNT],
     views26: &[views::ViewBasis; VIEW_COUNT],
+    views16: &[views::ViewBasis; VIEW_COUNT],
 ) {
     const MAX_CUBES_PER_BATCH: usize = 32;
     if impostor.done {
@@ -2753,6 +2759,7 @@ unsafe fn record_impostor_batch(
         for (mode, view_set, view_count) in [
             (0usize, &views34, VIEW_COUNT),
             (1usize, &views26, CLASSIC_VIEW_COUNT),
+            (2usize, &views16, TAMMES_VIEW_COUNT),
         ] {
             for (view_idx, basis) in view_set.iter().take(view_count).enumerate() {
                 let col = (view_idx % VIEW_COLS) as u32 + (mode * VIEW_COLS) as u32;
@@ -4581,6 +4588,7 @@ pub struct Renderer {
     camera_underwater: bool,
     views_34: [views::ViewBasis; VIEW_COUNT],
     views_26: [views::ViewBasis; VIEW_COUNT],
+    views_16: [views::ViewBasis; VIEW_COUNT],
     impostor_view_count: usize,
 
     frame: usize,
@@ -4669,6 +4677,7 @@ impl Renderer {
                 camera_underwater: false,
                 views_34: views::view_bases(),
                 views_26: views::view_bases_26(),
+                views_16: views::view_bases_16(),
                 impostor_view_count: VIEW_COUNT,
                 frame: 0,
                 image_available,
@@ -4831,6 +4840,7 @@ impl Renderer {
                 camera_underwater: false,
                 views_34: views::view_bases(),
                 views_26: views::view_bases_26(),
+                views_16: views::view_bases_16(),
                 impostor_view_count: VIEW_COUNT,
                 frame: 0,
                 image_available,
@@ -4920,16 +4930,18 @@ impl Renderer {
     fn active_views(&self) -> &[views::ViewBasis] {
         if self.impostor_view_count == CLASSIC_VIEW_COUNT {
             &self.views_26[..CLASSIC_VIEW_COUNT]
+        } else if self.impostor_view_count == TAMMES_VIEW_COUNT {
+            &self.views_16[..TAMMES_VIEW_COUNT]
         } else {
             &self.views_34[..]
         }
     }
 
-    /// Switch between the classic 26-view set and the 34-view tilted set.
-    /// Both atlases are resident; GI is reset because ray directions change.
+    /// Switch between the 34-view tilted, classic 26-view, and Tammes 16-view
+    /// sets. All atlases are resident; GI is reset because ray directions change.
     pub fn set_impostor_view_count(&mut self, count: usize) {
-        let count = if count == CLASSIC_VIEW_COUNT {
-            CLASSIC_VIEW_COUNT
+        let count = if count == CLASSIC_VIEW_COUNT || count == TAMMES_VIEW_COUNT {
+            count
         } else {
             VIEW_COUNT
         };
@@ -4943,10 +4955,12 @@ impl Renderer {
     }
 
     pub fn cycle_impostor_view_count(&mut self) -> usize {
-        let next = if self.impostor_view_count == CLASSIC_VIEW_COUNT {
-            VIEW_COUNT
-        } else {
+        let next = if self.impostor_view_count == VIEW_COUNT {
             CLASSIC_VIEW_COUNT
+        } else if self.impostor_view_count == CLASSIC_VIEW_COUNT {
+            TAMMES_VIEW_COUNT
+        } else {
+            VIEW_COUNT
         };
         self.set_impostor_view_count(next);
         next
@@ -5064,8 +5078,11 @@ impl Renderer {
         let core = &self.core;
         let views34 = &self.views_34;
         let views26 = &self.views_26;
+        let views16 = &self.views_16;
         let impostor = &mut self.impostor;
-        core.one_time(|device, cb| record_impostor_batch(device, cb, impostor, views34, views26))
+        core.one_time(|device, cb| {
+            record_impostor_batch(device, cb, impostor, views34, views26, views16)
+        })
     }
 
     /// Schedules a PNG dump of the next rendered frame. In windowed mode this
