@@ -155,34 +155,32 @@ layout(set = 0, binding = SH1_BINDING, rgba16f) uniform image3D gi1;
 layout(set = 0, binding = SH2_BINDING, rgba16f) uniform image3D gi2;
 layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
 
-// Per-probe directional visibility moments. Each probe owns a 4x4 octahedral
-// map packed into the XY dimensions of the 3D image. RG holds mean distance
-// and mean squared hit distance for that direction bin.
-const int GI_VIS_RES = 4;
+// Per-probe directional visibility moments on an 8x4 equirectangular map.
+// Longitude wraps horizontally; latitude clamps at the poles.
+const int GI_VIS_W = 8;
+const int GI_VIS_H = 4;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
 #ifdef GI_VIS_DST_BINDING
 layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;
 #endif
 
-ivec2 giOctEncode(vec3 dir) {
-    vec3 d = dir / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
-    if (d.z < 0.0) {
-        d.xy = (1.0 - abs(d.yx)) * sign(d.xy);
-    }
-    return clamp(
-        ivec2((d.xy * 0.5 + 0.5) * float(GI_VIS_RES)),
-        ivec2(0),
-        ivec2(GI_VIS_RES - 1)
-    );
+vec2 giVisibilityUV(vec3 dir) {
+    float u = atan(dir.z, dir.x) * 0.15915494309189535 + 0.5;
+    float v = acos(clamp(dir.y, -1.0, 1.0)) * 0.3183098861837907;
+    return vec2(u, v);
 }
 
-vec3 giOctDecode(vec2 uv) {
-    vec2 p = uv * 2.0 - 1.0;
-    vec3 n = vec3(p, 1.0 - abs(p.x) - abs(p.y));
-    if (n.z < 0.0) {
-        n.xy = (1.0 - abs(n.yx)) * sign(n.xy);
-    }
-    return normalize(n);
+vec3 giVisibilityDecode(ivec2 tile) {
+    float u = (float(tile.x) + 0.5) / float(GI_VIS_W);
+    float v = (float(tile.y) + 0.5) / float(GI_VIS_H);
+    float theta = (u - 0.5) * 6.283185307179586;
+    float phi = v * 3.141592653589793;
+    float s = sin(phi);
+    return vec3(s * cos(theta), cos(phi), s * sin(theta));
+}
+
+int giVisibilityWrapX(int x) {
+    return (x % GI_VIS_W + GI_VIS_W) % GI_VIS_W;
 }
 
 float giProbeVisibility(ivec3 cell, vec3 point) {
@@ -191,22 +189,19 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     if (dist < 1e-4) {
         return 1.0;
     }
-    vec3 dir = delta / dist;
-    vec3 d = dir / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
-    if (d.z < 0.0) {
-        d.xy = (1.0 - abs(d.yx)) * sign(d.xy);
-    }
-    vec2 texel = (d.xy * 0.5 + 0.5) * float(GI_VIS_RES) - 0.5;
+    vec2 uv = giVisibilityUV(delta / dist);
+    vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
     ivec2 lo = ivec2(floor(texel));
     vec2 blend = texel - vec2(lo);
-    ivec2 hi = lo + ivec2(1);
-    lo = clamp(lo, ivec2(0), ivec2(GI_VIS_RES - 1));
-    hi = clamp(hi, ivec2(0), ivec2(GI_VIS_RES - 1));
-    ivec3 origin = ivec3(cell.x * GI_VIS_RES, cell.y * GI_VIS_RES, cell.z);
-    vec2 m00 = imageLoad(giVis, origin + ivec3(lo.x, lo.y, 0)).rg;
-    vec2 m10 = imageLoad(giVis, origin + ivec3(hi.x, lo.y, 0)).rg;
-    vec2 m01 = imageLoad(giVis, origin + ivec3(lo.x, hi.y, 0)).rg;
-    vec2 m11 = imageLoad(giVis, origin + ivec3(hi.x, hi.y, 0)).rg;
+    int x0 = giVisibilityWrapX(lo.x);
+    int x1 = giVisibilityWrapX(lo.x + 1);
+    int y0 = clamp(lo.y, 0, GI_VIS_H - 1);
+    int y1 = clamp(lo.y + 1, 0, GI_VIS_H - 1);
+    ivec3 origin = ivec3(cell.x * GI_VIS_W, cell.y * GI_VIS_H, cell.z);
+    vec2 m00 = imageLoad(giVis, origin + ivec3(x0, y0, 0)).rg;
+    vec2 m10 = imageLoad(giVis, origin + ivec3(x1, y0, 0)).rg;
+    vec2 m01 = imageLoad(giVis, origin + ivec3(x0, y1, 0)).rg;
+    vec2 m11 = imageLoad(giVis, origin + ivec3(x1, y1, 0)).rg;
     vec2 moments = mix(mix(m00, m10, blend.x), mix(m01, m11, blend.x), blend.y);
     float mean = moments.x;
     if (mean <= 0.0) {
