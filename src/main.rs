@@ -31,11 +31,10 @@ HEADLESS OPTIONS:
   --impostor-debug          Billboards showing each metacube's selected impostor view (debug view)
   --impostor-lit-debug      Billboards with impostor normals and current sun-shadow mode
   --impostor-trace-debug    Fullscreen water-style non-aligned impostor/GI trace debug view
-  --dda-debug               GI trace type DDA: pure voxel tracing for GI and sun shadows
+  --dda-debug               GI trace type DDA: pure voxel tracing for GI rays
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
   --raycast                 GI trace type Raycast: hardware ray queries over the opaque world mesh
-  --dda-shadows             No GI: DDA-shadowed sun plus hemisphere ambient
-  --csm                     Replace direct-sun shadow casting with cascaded shadow maps
+  --csm                     Enable cascaded shadow maps for direct-sun shadows
   --reflection-dda-debug    Water reflection debug reference: brute-force non-aligned voxel DDA
   --views26                  Use the classic 26-view impostor atlas instead of the 34-view tilted set
   --views16                  Use the Tammes 16-view impostor atlas
@@ -51,7 +50,7 @@ WINDOW CONTROLS:
   W A S D             Fly relative to the view
   Space / Shift       Fly up / down
   Ctrl                Speed boost
-  G                   Cycle lighting: GI -> no GI, no shadows -> no GI, DDA shadows
+  G                   Cycle lighting: GI -> no GI, no shadows
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug -> impostor trace debug
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
@@ -77,7 +76,6 @@ struct HeadlessOptions {
     out: PathBuf,
     camera: Option<CameraSpec>,
     gi: bool,
-    dda_shadows: bool,
     billboard_mode: vk::BillboardMode,
     trace_mode: vk::TraceMode,
     csm: bool,
@@ -120,10 +118,9 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut out = PathBuf::from("gitoy_headless.png");
     let mut camera = None;
     let mut gi = true;
-    let mut dda_shadows = false;
     let mut billboard_mode = vk::BillboardMode::Normal;
     let mut trace_mode = vk::TraceMode::Hybrid;
-    let mut csm = false;
+    let mut csm = true;
     let mut reflection_dda_debug = false;
     let mut views26 = false;
     let mut views16 = false;
@@ -192,10 +189,6 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 billboard_mode = vk::BillboardMode::ImpostorTrace;
                 saw_headless_only_option = true;
             }
-            "--dda-shadows" => {
-                dda_shadows = true;
-                saw_headless_only_option = true;
-            }
             "--dda-debug" => {
                 trace_mode = vk::TraceMode::Dda;
                 saw_headless_only_option = true;
@@ -250,7 +243,6 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             out,
             camera,
             gi,
-            dda_shadows,
             billboard_mode,
             trace_mode,
             csm,
@@ -283,9 +275,7 @@ fn run_window(trimesh: bool) {
 
 fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     let mut renderer = vk::Renderer::new_headless(opts.width, opts.height, opts.trimesh)?;
-    let mode = if opts.dda_shadows {
-        vk::LightingMode::NoGiDdaShadows
-    } else if opts.gi {
+    let mode = if opts.gi {
         vk::LightingMode::Gi
     } else {
         vk::LightingMode::NoGiNoShadows

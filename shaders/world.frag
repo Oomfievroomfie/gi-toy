@@ -89,63 +89,6 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
     return 1.0 / (1.0 + lambdaL + lambdaV) / (4.0 * NdotV);
 }
 
-// Shades a secondary reflection hit like an ordinary opaque surface: the
-// current lighting mode picks GI/fallback indirect light and shadow method.
-// forceDda is used only by the brute-force reflection debug reference.
-vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
-    vec3 rn = normalize(rh.normal);
-    int traceType = TRACE_TYPE;
-    bool exactTrace = forceDda || traceType == 1 || traceType == 3;
-    // In impostor ray space the estimated hit normal is less reliable than
-    // the incoming reflection ray direction. Bias toward the medium the ray
-    // came from for the sun/GI lookups, and push reflected-hit shadow rays
-    // toward the sun past impostor self-occlusion. Pure DDA and the forced
-    // debug reference keep the normal-based reference bias.
-    vec3 biasDir = exactTrace ? rn : -normalize(rayDir);
-    vec3 sunDir = normalize(u.sun_dir.xyz);
-    float lighting_mode = LIGHTING_MODE;
-    bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
-    bool dda_sun_shadows = lighting_mode > 1.5;
-    bool impostorTrace = traceType == 0 || traceType == 2;
-    int sunViewHint = (gi_enabled && !exactTrace && !USE_CSM && impostorTrace)
-        ? viewLookup(sunDir)
-        : -1;
-    float ndl = max(dot(rn, sunDir), 0.0);
-    float visibility = 1.0;
-    float sunBias = exactTrace ? 0.0 : 1.2;
-    if ((forceDda || gi_enabled || dda_sun_shadows) && ndl > 0.0) {
-        if (!forceDda && USE_CSM) {
-            visibility = sampleCsm(rh.pos + sunDir * sunBias, rn, ndl);
-        } else {
-            Hit shadowHit;
-            bool blocked;
-            if (forceDda || dda_sun_shadows) {
-                blocked = ddaWorld(rh.pos + biasDir * 0.6, sunDir, 300.0, shadowHit);
-            } else {
-                blocked = traceSceneHint(
-                    rh.pos + biasDir * 0.6 + sunDir * sunBias,
-                    sunDir,
-                    300.0,
-                    sunViewHint,
-                    false,
-                    shadowHit
-                );
-            }
-            if (blocked) {
-                visibility = 0.0;
-            }
-        }
-    }
-    vec3 direct = u.sun_color.rgb * (ndl * visibility);
-    vec3 indirect = vec3(0.0);
-    if (gi_enabled) {
-        indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
-    } else {
-        indirect = hemisphereAmbient(rn);
-    }
-    return rh.albedo * (direct + indirect);
-}
-
 void main() {
     bool isWater = int(v_layer + 0.5) == 10; // blocks::WATER_LAYER
 #ifdef WATER_ONLY
@@ -168,42 +111,15 @@ void main() {
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = LIGHTING_MODE;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
-    bool dda_sun_shadows = lighting_mode > 1.5;
-    int traceType = TRACE_TYPE;
-    bool impostorTrace = traceType == 0 || traceType == 2;
-    int sunViewHint = (gi_enabled && !USE_CSM && impostorTrace)
-        ? viewLookup(sunDir)
-        : -1;
 
-    // Direct sunlight. GI mode traces shadows through the impostor scene;
-    // no-GI DDA-shadows mode traces them through exact voxels; no-GI
-    // unshadowed mode leaves visibility at 1. On water this visibility is
+    // Direct sunlight uses CSM when enabled; otherwise GI direct sun is
+    // unshadowed. On water this visibility is
     // used only by the sun's specular glint below; the water body and world
     // reflections are not shadowed by the water surface's own visibility.
     float ndl = max(dot(n, sunDir), 0.0);
     float visibility = 1.0;
-    if ((gi_enabled || dda_sun_shadows) && ndl > 0.0) {
-        if (USE_CSM) {
-            visibility = sampleCsm(v_pos, n, ndl);
-        } else {
-            Hit shadowHit;
-            // The 0.6-world-unit normal bias prevents false grazing hits from
-            // impostor texels in the first neighboring cells at cube boundaries.
-            bool blocked;
-            if (gi_enabled) {
-                blocked = traceSceneHint(
-                    v_pos + n * 0.6,
-                    sunDir,
-                    300.0,
-                    sunViewHint,
-                    false,
-                    shadowHit
-                );
-            } else {
-                blocked = ddaWorld(v_pos + n * 0.6, sunDir, 300.0, shadowHit);
-            }
-            if (blocked) visibility = 0.0;
-        }
+    if (gi_enabled && ndl > 0.0 && USE_CSM) {
+        visibility = sampleCsm(v_pos, n, ndl);
     }
     vec3 direct = u.sun_color.rgb * (ndl * visibility);
 

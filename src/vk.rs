@@ -66,7 +66,6 @@ const SHADOW_FAR: f32 = 240.0;
 pub enum LightingMode {
     Gi,
     NoGiNoShadows,
-    NoGiDdaShadows,
 }
 
 impl LightingMode {
@@ -74,7 +73,6 @@ impl LightingMode {
         match self {
             LightingMode::Gi => "GI",
             LightingMode::NoGiNoShadows => "no GI, no shadows",
-            LightingMode::NoGiDdaShadows => "no GI, DDA shadows",
         }
     }
 }
@@ -213,7 +211,6 @@ impl SceneUbo {
         views: &[views::ViewBasis],
         gi_enabled: bool,
         trace_mode: TraceMode,
-        non_gi_dda_shadows: bool,
         cascades: &CsmCascades,
         csm_enabled: bool,
     ) -> Self {
@@ -246,13 +243,7 @@ impl SceneUbo {
         ubo.sky_ground = [0.10, 0.11, 0.13, 0.0];
         ubo.gi_params = [
             1.0,
-            if gi_enabled {
-                1.0
-            } else if non_gi_dda_shadows {
-                2.0
-            } else {
-                0.0
-            },
+            if gi_enabled { 1.0 } else { 0.0 },
             trace_mode.code(),
             0.0,
         ];
@@ -4618,10 +4609,6 @@ fn hud_lines(
             "GI OFF  SUN UNSHADOWED  VIEW {}  VSYNC {}  CSM {}",
             view, vsync_label, csm_label
         ),
-        LightingMode::NoGiDdaShadows => format!(
-            "GI OFF  SUN DDA SHADOWS  VIEW {}  VSYNC {}  CSM {}",
-            view, vsync_label, csm_label
-        ),
     };
     line2.push_str(&format!("  FPS {:.0}", fps));
     if impostor_completed < impostor_total {
@@ -4710,8 +4697,6 @@ pub struct Renderer {
     requested_height: u32,
     swapchain_dirty: bool,
     gi_enabled: bool,
-    /// Non-GI mode where direct sun is shadowed with exact voxel DDA.
-    non_gi_dda_shadows: bool,
     gi_front: usize,
     gi_slice: i32,
     gi_frame: u32,
@@ -4798,7 +4783,6 @@ impl Renderer {
                 requested_height,
                 swapchain_dirty: false,
                 gi_enabled: true,
-                non_gi_dda_shadows: false,
                 trace_mode: TraceMode::Hybrid,
                 vsync: true,
                 csm_enabled: false,
@@ -4962,7 +4946,6 @@ impl Renderer {
                 requested_height: height,
                 swapchain_dirty: false,
                 gi_enabled: true,
-                non_gi_dda_shadows: false,
                 trace_mode: TraceMode::Hybrid,
                 vsync: true,
                 csm_enabled: false,
@@ -4996,8 +4979,6 @@ impl Renderer {
     pub fn lighting_mode(&self) -> LightingMode {
         if self.gi_enabled {
             LightingMode::Gi
-        } else if self.non_gi_dda_shadows {
-            LightingMode::NoGiDdaShadows
         } else {
             LightingMode::NoGiNoShadows
         }
@@ -5015,14 +4996,12 @@ impl Renderer {
             self.gi_converged = false;
         }
         self.gi_enabled = gi_enabled;
-        self.non_gi_dda_shadows = mode == LightingMode::NoGiDdaShadows;
     }
 
     pub fn cycle_lighting_mode(&mut self) -> LightingMode {
         let next = match self.lighting_mode() {
             LightingMode::Gi => LightingMode::NoGiNoShadows,
-            LightingMode::NoGiNoShadows => LightingMode::NoGiDdaShadows,
-            LightingMode::NoGiDdaShadows => LightingMode::Gi,
+            LightingMode::NoGiNoShadows => LightingMode::Gi,
         };
         self.set_lighting_mode(next);
         next
@@ -6011,7 +5990,6 @@ impl Renderer {
             self.active_views(),
             gi_active,
             self.trace_mode,
-            self.non_gi_dda_shadows,
             &cascades,
             self.csm_enabled,
         );
@@ -6325,7 +6303,6 @@ impl Renderer {
             self.active_views(),
             gi_active,
             self.trace_mode,
-            self.non_gi_dda_shadows,
             &cascades,
             self.csm_enabled,
         );

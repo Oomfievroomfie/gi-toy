@@ -66,7 +66,7 @@ struct Scene {
     vec4 sky_zenith;
     vec4 sky_horizon;
     vec4 sky_ground;
-vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI, 2 noGI+DDA shadows), z = trace type (0 I, 1 DDA, 2 IX, 3 Raycast), w = water-reflection DDA debug
+vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI), z = trace type (0 I, 1 DDA, 2 IX, 3 Raycast), w = water-reflection DDA debug
     ivec4 dims;       // world width, height, depth
     ivec4 cube_dims;  // metacube counts x/y/z, cube size
     vec4 view_n[VIEW_COUNT];

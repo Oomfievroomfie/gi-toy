@@ -88,36 +88,11 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = LIGHTING_MODE;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
-    bool dda_sun_shadows = lighting_mode > 1.5;
-    bool impostorTrace = traceType == 0 || traceType == 2;
-    int sunViewHint = (gi_enabled && !exactTrace && !USE_CSM && impostorTrace)
-        ? viewLookup(sunDir)
-        : -1;
     float ndl = max(dot(rn, sunDir), 0.0);
     float visibility = 1.0;
     float sunBias = exactTrace ? 0.0 : 1.2;
-    if ((forceDda || gi_enabled || dda_sun_shadows) && ndl > 0.0) {
-        if (!forceDda && USE_CSM) {
-            visibility = sampleCsm(rh.pos + sunDir * sunBias, rn, ndl);
-        } else {
-            Hit shadowHit;
-            bool blocked;
-            if (forceDda || dda_sun_shadows) {
-                blocked = ddaWorld(rh.pos + biasDir * 0.6, sunDir, 300.0, shadowHit);
-            } else {
-                blocked = traceSceneHint(
-                    rh.pos + biasDir * 0.6 + sunDir * sunBias,
-                    sunDir,
-                    300.0,
-                    sunViewHint,
-                    false,
-                    shadowHit
-                );
-            }
-            if (blocked) {
-                visibility = 0.0;
-            }
-        }
+    if ((forceDda || gi_enabled) && ndl > 0.0 && USE_CSM) {
+        visibility = sampleCsm(rh.pos + sunDir * sunBias, rn, ndl);
     }
     vec3 direct = u.sun_color.rgb * (ndl * visibility);
     vec3 indirect = vec3(0.0);
@@ -235,37 +210,13 @@ void main() {
             vec3 sunDir = normalize(u.sun_dir.xyz);
             float lighting_mode = LIGHTING_MODE;
             bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
-            bool dda_sun_shadows = lighting_mode > 1.5;
-    int traceType = TRACE_TYPE;
+            int traceType = TRACE_TYPE;
             bool impostorTrace = traceType == 0 || traceType == 2;
-            int sunViewHint = (gi_enabled && !USE_CSM && impostorTrace)
-                ? viewLookup(sunDir)
-                : -1;
 
             float ndl = max(dot(n, sunDir), 0.0);
             float visibility = 1.0;
-            if ((gi_enabled || dda_sun_shadows) && ndl > 0.0) {
-                if (USE_CSM) {
-                    visibility = sampleCsm(v_pos, n, ndl);
-                } else {
-                    Hit shadowHit;
-                    bool blocked;
-                    if (gi_enabled) {
-                        blocked = traceSceneHint(
-                            v_pos + n * 0.6,
-                            sunDir,
-                            300.0,
-                            sunViewHint,
-                            false,
-                            shadowHit
-                        );
-                    } else {
-                        blocked = ddaWorld(v_pos + n * 0.6, sunDir, 300.0, shadowHit);
-                    }
-                    if (blocked) {
-                        visibility = 0.0;
-                    }
-                }
+            if (gi_enabled && ndl > 0.0 && USE_CSM) {
+                visibility = sampleCsm(v_pos, n, ndl);
             }
             vec3 direct = u.sun_color.rgb * (ndl * visibility);
             vec3 indirect = vec3(0.0);

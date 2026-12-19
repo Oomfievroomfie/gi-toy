@@ -91,7 +91,6 @@ impl AppState {
         };
         let trace = match lighting {
             LightingMode::Gi => self.renderer.trace_mode().label(),
-            LightingMode::NoGiDdaShadows => "DDA SHADOWS",
             LightingMode::NoGiNoShadows => "UNSHADOWED",
         };
         let vsync = if self.renderer.vsync_enabled() {
@@ -233,9 +232,9 @@ impl ApplicationHandler for App {
         };
         if self.trimesh {
             renderer.set_trace_mode(TraceMode::ImpostorAll);
-            renderer.set_csm_enabled(true);
         }
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows / no GI DDA shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
+        renderer.set_csm_enabled(true);
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (DDA / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
         let now = Instant::now();

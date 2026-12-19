@@ -38,11 +38,11 @@ Click the window to capture the mouse for first-person noclip flight.
 | `W` `A` `S` `D` | Fly relative to the view |
 | `Space` / `Shift` | Fly up / down |
 | `Ctrl` | Speed boost |
-| `G` | Cycle lighting: **GI** → **no GI, no shadows** → **no GI, DDA shadows** → GI. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
+| `G` | Cycle lighting: **GI -> no GI, no shadows -> GI**. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
 | `R` | Reset GI history |
 | `V` | Cycle view: **mesh -> impostor billboard debug -> lit impostor billboard debug -> impostor trace debug** (water-style non-aligned GI trace) |
 | `N` | Cycle the active impostor view set: **tilted 34 -> Tammes 32 -> classic 26 -> Tammes 16 -> tilted 34**. Resets GI accumulation |
-| `B` | Cycle GI/sun-shadow trace type: **DDA → Raycast → I (hybrid, default) → IX (all impostors)** → DDA. Raycast is skipped when the GPU/driver lacks ray-query support. Clears GI history |
+| `B` | Cycle GI trace type: **DDA -> Raycast -> I (hybrid, default) -> IX (all impostors)** -> DDA. Raycast is skipped when the GPU/driver lacks ray-query support. Clears GI history |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
 | `M` | Toggle cascaded shadow maps for final direct-sun visibility |
 | `T` | Toggle water reflection: GI probe-field approximation ↔ brute-force non-aligned DDA debug reference |
@@ -51,7 +51,7 @@ Click the window to capture the mouse for first-person noclip flight.
 
 The demo starts in the air above the forest. If the executable is launched without an attached terminal, its console window is hidden at startup; launching it from a terminal keeps the logs visible.
 
-The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / GI OFF unshadowed / GI OFF DDA shadows), trace type (DDA / RAYCAST / I / IX), view (mesh/billboards), vsync state, CSM on/off and a frame-rate readout refreshed four times per second. `F12` screenshots include the HUD; headless renders omit it.
+The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / no GI unshadowed), trace type (DDA / RAYCAST / I / IX), view (mesh/billboards), vsync state, CSM on/off and a frame-time readout.
 
 ### Headless mode (offscreen, no window)
 
@@ -82,11 +82,10 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--views16` | Use the Tammes 16-view impostor set |
 | `--views32` | Use the Tammes 32-view impostor set |
 | `--trimesh` | Use a generated 849,348-triangle game-world scene instead of the voxel world in either windowed or headless mode (defaults to IX plus CSM; combine with `--raycast` for ray-query tracing) |
-| `--dda-debug` | GI trace type DDA: exact voxel traversal for GI and sun-shadow rays (debug/reference) |
+| `--dda-debug` | GI trace type DDA: exact voxel traversal for GI rays (debug/reference) |
 | `--ix` | GI trace type IX: use impostor views for every cube, including intra-cell raytracing |
 | `--raycast` | GI trace type Raycast: hardware ray-query traversal of the opaque world mesh (error if unsupported) |
-| `--dda-shadows` | No GI: direct sun is shadowed by exact voxel DDA, with the same hemisphere ambient gradient |
-| `--csm` | Replace direct-sun shadow visibility with 4-cascade shadow maps |
+| `--csm` | Enable cascaded shadow maps for final direct-sun visibility (enabled by default) |
 | `--reflection-dda-debug` | Water reflection debug reference: trace the arbitrary reflection direction with exact voxel DDA |
 | `-h`, `--help` | Show usage |
 
@@ -144,7 +143,7 @@ Impostor generation is incremental during regular rendering: after filling every
 
 ### 3. Software ray tracing through impostors
 
-`shaders/common.glsl` implements the shared raytracer used by GI and sun shadows. `B` cycles four trace types when hardware ray queries are available (and switching clears GI history so the field is rebuilt):
+`shaders/common.glsl` implements the shared raytracer used by GI rays. `B` cycles four trace types when hardware ray queries are available (and switching clears GI history so the field is rebuilt):
 
 - **DDA**: exact voxel DDA through the whole world for GI, sun-shadow and water-reflection rays; ground-truth/debug reference (`--dda-debug` headless). Empty 8³ metacubes carry an occupancy quick-out flag used by pure DDA and by the impostor tracer (which skips view selection and atlas lookups for empty cubes). As a conventional DDA GI reference it shoots 16 uniformly random probe-ray directions per update, not the active view-aligned directions used by I/IX.
 - **Raycast**: DDA's analogue using hardware ray queries. The opaque world triangle mesh is built at startup into a BLAS + single-instance TLAS with `VK_KHR_acceleration_structure`; `VK_KHR_ray_query` shaders trace it through `traceScene` for GI, shadows, and water reflections. GI uses the same 16 uniform random probe-ray directions and Monte Carlo weights as DDA. Ray-query variants of `world.frag`, `billboard.frag`, and `gi_update.comp` are compiled separately. If the selected GPU/driver lacks the needed extension/features, these pipelines are never created and the cycle skips Raycast.
@@ -172,7 +171,7 @@ No ray-tracing hardware or RT extensions are used.
 
 - Optional 4-cascade `D32_SFLOAT` shadow maps, 2048 × 2048 per cascade, rendered depth-only from the static terrain mesh with orthographic light views fitted to isotropic spheres around the camera. The shadow maps are per-frame-slot double buffered.
 - Cascades are selected by radial distance from the camera, and their light-view fits depend only on camera position and sun direction — camera yaw, pitch and aspect do not affect them.
-- When enabled, final direct-sun visibility in GI mode and no-GI DDA-shadows mode samples the CSM with a hardware linear depth-comparison sampler (one lookup = hardware 2×2 PCF), plus normal offset and depth bias, instead of casting shadow rays through `traceScene` or `ddaWorld`. It does nothing in the no-GI unshadowed mode. Depth bias is derived from each cascade's texel world size and orthographic depth range, so extending the light-space near/far range to include distant casters does not inflate peter-panning.
+- Final direct-sun visibility uses CSM when enabled; CSM is not used inside GI probe computation. GI probe primary rays and their real-sun-direction visibility rays still use the selected trace type.
 - GI probe primary rays and their real-sun-direction visibility rays use the selected trace type. CSM only replaces the final direct-sun visibility.
 
 ### 4. GI accumulation
@@ -191,8 +190,8 @@ No ray-tracing hardware or RT extensions are used.
   - After blending, the L1 coefficients are constrained to keep the reconstructed radiance nonnegative: `|L1| <= L0 * Y0 / Y1`. An unconstrained L1 projection of a bright, localized patch develops a negative lobe (SH ringing), which shows up as a black ring around the patch and grows as the GI converges.
 - GI runs for a fixed **16 sweeps** (16 frames per sweep at 8 slices per frame). After the sixteenth sweep completes, the history copy and slice-update dispatches are skipped entirely. There is no convergence threshold or probe-statistics readback. A reset, lighting-mode change, or trace-type change restarts accumulation and updates.
 - While any impostor/billboard debug view (`V` / `--impostor-debug` / `--impostor-lit-debug` / `--impostor-trace-debug`) is active, GI updates are paused. The plain debug mode also skips the CSM shadow pass; the lit and trace debug modes run the CSM shadow pass when CSM is enabled so their rendered normals receive the current sun shadows. GI state/history is frozen and resumes when the debug view is left.
-- With GI on, terrain fragments add direct sun (ray-traced shadow, or CSM when `M`/`--csm` is enabled) plus the trilinearly interpolated indirect SH field. If the lookup has no valid in-bounds air probes (faces on or outside the world boundary), it falls back to the same hemisphere ambient gradient instead of black. Visible only after a few frames as the ping-pong sweeps through the world; `R` clears history.
-- With GI off there are two fallback modes. Both use a hemisphere ambient gradient (cool sky ambient on upward faces blending to warm ground bounce on downward faces) and skip GI lookups. **No GI, no shadows** (`--gi-off`, or `G` once from GI) leaves direct sun unshadowed. **No GI, DDA shadows** (`--dda-shadows`, or `G` again) shadows direct sun with exact voxel DDA instead of impostors. Leaving GI clears both ping-pong history sets, so returning to GI restarts accumulation from zero; the GI history stays cleared while cycling through the two no-GI modes.
+- With GI on, terrain fragments add direct sun (CSM when enabled; otherwise unshadowed) plus the trilinearly interpolated indirect SH field. If the lookup has no valid in-bounds air probes (faces on or outside the world boundary), it falls back to the same hemisphere ambient gradient instead of black.
+- With GI off there is one fallback mode. It uses a hemisphere ambient gradient (cool sky ambient on upward faces blending to warm ground bounce on downward faces), skips GI lookups, and leaves direct sun unshadowed (with `--gi-off` / unshadowed mode). Leaving GI clears both ping-pong history sets.
 
 The GI field is progressive and temporally accumulated (DDGI-style probe grid with L1 radiance), not a per-frame direct solve.
 
