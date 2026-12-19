@@ -1444,11 +1444,12 @@ fn push_house(
     let half_t = wall_thickness * 0.5;
     let outer_half_x = inner_half_x + wall_thickness;
     let outer_half_z = inner_half_z + wall_thickness;
-    // Thick outlying walls may sit on sloping terrain, so deepen their
-    // foundation downward without moving the interior floor.
-    let foundation_drop = (wall_thickness - HOUSE_WALL_THICKNESS).max(0.0) * 0.85;
-    let foundation_half_y = 0.25 + foundation_drop * 0.5;
-    let foundation_center_y = ground + 0.1 - foundation_drop * 0.5;
+    // The thick-house floor is also a thick slab. Its top stays at the
+    // original interior floor height, so the added floor thickness grows
+    // outward (downward) and deeper into sloped terrain.
+    let floor_thickness = 0.5f32.max(wall_thickness);
+    let foundation_half_y = floor_thickness * 0.5;
+    let foundation_center_y = ground + 0.35 - foundation_half_y;
     push_box(
         world_mesh,
         cube_verts,
@@ -1551,15 +1552,36 @@ fn push_house(
         log,
         log,
     );
-    // Gabled roof with overhang and a stone chimney.
+    // Gabled roof with overhang and a stone chimney. The thick variant adds
+    // a solid eave slab underneath the outer gable. Its vertical thickness
+    // is wall_thickness / cos(slope), so even the normal thickness of the
+    // shallow roof is at least the required probe-diagonal thickness.
     let roof_base = base + wall_h;
+    let roof_half_x = outer_half_x + 0.32;
+    let roof_half_z = outer_half_z + 0.32;
+    let roof_base_outer = if wall_thickness > HOUSE_WALL_THICKNESS + 1e-4 {
+        let slope_len = (roof_half_x * roof_half_x + roof_h * roof_h).sqrt();
+        let roof_lift = wall_thickness * slope_len / roof_half_x;
+        push_box(
+            world_mesh,
+            cube_verts,
+            Vec3::new(cx, roof_base + roof_lift * 0.5, cz),
+            Vec3::new(roof_half_x, roof_lift * 0.5, roof_half_z),
+            yaw,
+            roof_layer,
+            roof_layer,
+        );
+        roof_base + roof_lift
+    } else {
+        roof_base
+    };
     push_gable_roof(
         world_mesh,
         cube_verts,
         center,
-        roof_base,
-        outer_half_x + 0.32,
-        outer_half_z + 0.32,
+        roof_base_outer,
+        roof_half_x,
+        roof_half_z,
         roof_h,
         yaw,
         roof_layer,
@@ -1567,7 +1589,7 @@ fn push_house(
     );
     let chimney = center
         + rot_y(
-            Vec3::new(width * 0.24, roof_base + roof_h * 0.45, depth * 0.18),
+            Vec3::new(width * 0.24, roof_base_outer + roof_h * 0.45, depth * 0.18),
             yaw,
         );
     push_box(
@@ -1784,7 +1806,11 @@ pub fn generate(seed: u64) -> TrimeshData {
 
     // The outlying thick-walled house variant is placed on open ground north
     // of the clearing. Its door points along the renderer's sun azimuth.
-    const THICK_HOUSE_WALL_THICKNESS: f32 = 1.15;
+    // One GI probe per voxel gives an axial probe spacing of one world unit.
+    // Use 1.5 * sqrt(3) spacings: 1.5 times the probe-diagonal thickness so
+    // the wall, roof and floor all exceed the requested minimum.
+    const GI_AXIAL_PROBE_DISTANCE: f32 = 1.0;
+    const THICK_HOUSE_WALL_THICKNESS: f32 = 1.5 * 1.7320508075688772 * GI_AXIAL_PROBE_DISTANCE;
     let thick_house = (80.0f32, 108.0f32);
     let thick_sun = Vec3::new(0.45, 0.0, 0.35).normalize();
     let thick_door_yaw = 0.45f32.atan2(0.35);
@@ -2332,7 +2358,7 @@ pub fn generate(seed: u64) -> TrimeshData {
     let thick_house_clear = |x: f32, z: f32| {
         let dx = x - thick_house.0;
         let dz = z - thick_house.1;
-        if dx.hypot(dz) < 7.0 {
+        if dx.hypot(dz) < 11.0 {
             return true;
         }
         let along = dx * thick_sun.x + dz * thick_sun.z;
