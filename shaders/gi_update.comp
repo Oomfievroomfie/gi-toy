@@ -150,6 +150,7 @@ void main() {
     int visRayCount = GI_VIS_W * GI_VIS_H;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
+    int acceptedRays = 0;
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
         float weight;
@@ -192,6 +193,7 @@ void main() {
             // visibility-weighted transfers handle any surviving bias.
             continue;
         }
+        acceptedRays++;
         if (!rayHit) {
             radiance = skyRadiance(dir);
         } else {
@@ -261,6 +263,15 @@ void main() {
 
     float countNew = min(o0.a + 1.0, MAX_HISTORY);
     float alpha = 1.0 / countNew;
+    // Continuous observation confidence: the fraction of primary rays that
+    // survived back-face rejection, averaged with the same history as SH.
+    // It lives in gi1.a, which is otherwise unused, and only discounts how
+    // far an under-sampled probe may occlude; it is not a validity flag.
+    float coverageConfidence = mix(
+        o1.a,
+        float(acceptedRays) / float(rayCount),
+        alpha
+    );
 
     vec3 r0 = mix(o0.rgb, s0, alpha);
     vec3 r1 = mix(o1.rgb, sx, alpha);
@@ -301,7 +312,7 @@ void main() {
     r3 *= shrink;
 
     imageStore(dst0, c, vec4(r0, countNew));
-    imageStore(dst1, c, vec4(r1, 0.0));
+    imageStore(dst1, c, vec4(r1, coverageConfidence));
     imageStore(dst2, c, vec4(r2, 0.0));
     imageStore(dst3, c, vec4(r3, 0.0));
 }

@@ -239,3 +239,4 @@ docs/              README screenshots
 - World seed is fixed. Framebuffer images use manual gamma; the swapchain format is chosen as UNORM.
 - The window path currently uses a Win32 surface (with `raw-window-handle`); Linux/macOS window support would need the corresponding surface extensions.
 - The default headless frame count covers incremental impostor generation plus the fixed 16-sweep GI budget.
+- The alpha channel of the first SH history image stores a continuous ray-coverage confidence: the running fraction of a probe's primary rays not rejected as back faces. `giProbeVisibility` uses it to shrink the Chebyshev visibility toward 1 when the moment map is under-sampled. This is not a probe-validity flag: no probe is skipped or reclassified, and a fully covered probe keeps the unmodified Chebyshev weight.
