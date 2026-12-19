@@ -150,7 +150,6 @@ void main() {
     int visRayCount = GI_VIS_W * GI_VIS_H;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
-    int acceptedRays = 0;
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
         float weight;
@@ -193,7 +192,6 @@ void main() {
             // visibility-weighted transfers handle any surviving bias.
             continue;
         }
-        acceptedRays++;
         if (!rayHit) {
             radiance = skyRadiance(dir);
         } else {
@@ -255,9 +253,6 @@ void main() {
                 }
             }
         }
-    }
-    if (acceptedRays * 2 <= rayCount) {
-        return;
     }
 
     vec4 o1 = imageLoad(gi1, c);
