@@ -186,9 +186,11 @@ layout(set = 0, binding = SH6_BINDING, rgba16f) uniform image3D gi6;
 layout(set = 0, binding = SH7_BINDING, rgba16f) uniform image3D gi7;
 
 // Per-probe directional visibility moments on a 16x8 2:1-packed octahedral
-// map. The positive and negative hemispheres each occupy one 8x8 square, with
-// their poles at the square centres and the equator on the square perimeter.
-// The shared edge of the two squares is the +X/+Z equator arc.
+// map. This 16x8 resolution exists EXCLUSIVELY for the low-density half grid;
+// never use it with the full-density grid, which stays at 8x4.
+// The positive and negative hemispheres each occupy one 8x8 square, with their
+// poles at the square centres and the equator on the square perimeter. The
+// shared edge of the two squares is the +X/+Z equator arc.
 const int GI_VIS_W = 16;
 const int GI_VIS_H = 8;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;

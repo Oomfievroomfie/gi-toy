@@ -46,8 +46,10 @@ const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const GI_WX: i32 = WX / 2;
 const GI_WY: i32 = WY / 2;
 const GI_WZ: i32 = WZ / 2;
-/// Directional visibility moments per probe: 16x8 gives four times the
-/// 8x4 half-grid experiment's texel count. Each pole has an 8x8 hemisphere.
+/// Directional visibility moments per probe. 16x8 exists EXCLUSIVELY for the
+/// low-density half-grid experiment (GI_WX/GI_WY/GI_WZ below). Do not reuse it
+/// for the full-density grid, which stays at 8x4. This is four times the
+/// half-grid's previous texel count; each hemisphere is an 8x8 square.
 const GI_VIS_W: i32 = 16;
 const GI_VIS_H: i32 = 8;
 /// Number of z slices written per frame while building the next generation.
