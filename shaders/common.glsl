@@ -38,6 +38,9 @@
 #define SH2_BINDING 4
 #define SH3_BINDING 5
 #endif
+#ifndef GI_VIS_BINDING
+#define GI_VIS_BINDING 17
+#endif
 
 #ifdef FIXED_TRACE_TYPE
 #define TRACE_TYPE int(FIXED_TRACE_TYPE)
@@ -151,6 +154,59 @@ layout(set = 0, binding = SH0_BINDING, rgba16f) uniform image3D gi0;
 layout(set = 0, binding = SH1_BINDING, rgba16f) uniform image3D gi1;
 layout(set = 0, binding = SH2_BINDING, rgba16f) uniform image3D gi2;
 layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
+
+// Per-probe directional visibility moments. Each probe owns a 4x4 octahedral
+// map packed into the XY dimensions of the 3D image. RG holds mean distance
+// and mean squared hit distance for that direction bin.
+const int GI_VIS_RES = 4;
+layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
+
+ivec2 giOctEncode(vec3 dir) {
+    vec3 d = dir / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
+    if (d.z < 0.0) {
+        d.xy = (1.0 - abs(d.yx)) * sign(d.xy);
+    }
+    return clamp(
+        ivec2((d.xy * 0.5 + 0.5) * float(GI_VIS_RES)),
+        ivec2(0),
+        ivec2(GI_VIS_RES - 1)
+    );
+}
+
+float giProbeVisibility(ivec3 cell, vec3 point) {
+    vec3 delta = point - (vec3(cell) + 0.5);
+    float dist = length(delta);
+    if (dist < 1e-4) {
+        return 1.0;
+    }
+    vec3 dir = delta / dist;
+    vec3 d = dir / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
+    if (d.z < 0.0) {
+        d.xy = (1.0 - abs(d.yx)) * sign(d.xy);
+    }
+    vec2 texel = (d.xy * 0.5 + 0.5) * float(GI_VIS_RES) - 0.5;
+    ivec2 lo = ivec2(floor(texel));
+    vec2 blend = texel - vec2(lo);
+    ivec2 hi = lo + ivec2(1);
+    lo = clamp(lo, ivec2(0), ivec2(GI_VIS_RES - 1));
+    hi = clamp(hi, ivec2(0), ivec2(GI_VIS_RES - 1));
+    ivec3 origin = ivec3(cell.x * GI_VIS_RES, cell.y * GI_VIS_RES, cell.z);
+    vec2 m00 = imageLoad(giVis, origin + ivec3(lo.x, lo.y, 0)).rg;
+    vec2 m10 = imageLoad(giVis, origin + ivec3(hi.x, lo.y, 0)).rg;
+    vec2 m01 = imageLoad(giVis, origin + ivec3(lo.x, hi.y, 0)).rg;
+    vec2 m11 = imageLoad(giVis, origin + ivec3(hi.x, hi.y, 0)).rg;
+    vec2 moments = mix(mix(m00, m10, blend.x), mix(m01, m11, blend.x), blend.y);
+    float mean = moments.x;
+    if (mean <= 0.0) {
+        return 1.0;
+    }
+    float variance = max(moments.y - mean * mean, 1e-4);
+    float deltaDepth = dist - mean;
+    if (deltaDepth <= 0.0) {
+        return 1.0;
+    }
+    return variance / (variance + deltaDepth * deltaDepth);
+}
 
 struct Hit {
     vec3 pos;
@@ -855,7 +911,7 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 // Trilinear lookup of the incident-radiance SH probe field. Solid probe cells
 // are skipped; the remaining air probes are renormalized.
 // ---------------------------------------------------------------------------
-vec3 sampleGiBounce(vec3 p, vec3 n) {
+vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     vec3 q = p - 0.5;
     ivec3 base = ivec3(floor(q));
     vec3 f = q - vec3(base);
@@ -926,6 +982,12 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
             fallbackAy = imageLoad(gi2, cell).rgb;
             fallbackAz = imageLoad(gi3, cell).rgb;
         }
+        if (useVisibility) {
+            w *= giProbeVisibility(cell, p);
+            if (w <= 0.0) {
+                continue;
+            }
+        }
         a0 += imageLoad(gi0, cell).rgb * w;
         ax += imageLoad(gi1, cell).rgb * w;
         ay += imageLoad(gi2, cell).rgb * w;
@@ -944,4 +1006,8 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
     ay /= wsum;
     az /= wsum;
     return a0 * SH_C0 + (ax * n.x + ay * n.y + az * n.z) * SH_IRR1;
+}
+
+vec3 sampleGiBounce(vec3 p, vec3 n) {
+    return sampleGiBounceInternal(p, n, true);
 }

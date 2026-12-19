@@ -167,6 +167,10 @@ vec3 sampleGiS0(vec3 p) {
             fallbackW = w;
             fallbackA0 = imageLoad(gi0, cell).rgb;
         }
+        w *= giProbeVisibility(cell, p);
+        if (w <= 0.0) {
+            continue;
+        }
         a0 += imageLoad(gi0, cell).rgb * w;
         wsum += w;
     }
