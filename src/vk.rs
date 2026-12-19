@@ -3286,6 +3286,7 @@ struct GraphicsResources {
     world_water_ray: Option<vk::Pipeline>,
     /// Rasterized impostor billboards (debug view).
     billboard_pipeline: vk::Pipeline,
+    billboard_pipeline_unlit: vk::Pipeline,
     billboard_pipeline_ray: Option<vk::Pipeline>,
     /// Fullscreen non-aligned impostor trace (debug view, water-style rays).
     impostor_trace_pipeline: vk::Pipeline,
@@ -3569,6 +3570,20 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
+    let billboard_pipeline_unlit = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_frag_unlit.spv")),
+            vertex_bindings: &billboard_bindings,
+            vertex_attributes: &billboard_attributes,
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: false,
+            layout: pipeline_layout,
+        },
+    )?;
     let billboard_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
@@ -3768,6 +3783,7 @@ unsafe fn create_graphics_resources(
         world_pipeline_ray,
         world_water_ray,
         billboard_pipeline,
+        billboard_pipeline_unlit,
         billboard_pipeline_ray,
         impostor_trace_pipeline,
         impostor_trace_pipeline_ray,
@@ -5542,12 +5558,16 @@ impl Renderer {
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.gfx.sky_pipeline);
         dev.cmd_draw(cb, 3, 1, 0, 0);
 
-        let billboard_pipeline = if self.trace_mode == TraceMode::Raycast {
+        let billboard_pipeline = if billboard_mode == BillboardMode::ImpostorLit
+            && self.trace_mode == TraceMode::Raycast
+        {
             self.gfx
                 .billboard_pipeline_ray
                 .unwrap_or(self.gfx.billboard_pipeline)
-        } else {
+        } else if billboard_mode == BillboardMode::ImpostorLit {
             self.gfx.billboard_pipeline
+        } else {
+            self.gfx.billboard_pipeline_unlit
         };
         let water_vertex_count = self.scene.world_vertex_count - self.scene.shadow_vertex_count;
         let mut drew_water_gbuffer = false;
@@ -6480,6 +6500,7 @@ impl Drop for Renderer {
             dev.destroy_pipeline(self.gfx.world_opaque_ix_fast, None);
             dev.destroy_pipeline(self.gfx.world_water_ix_fast, None);
             dev.destroy_pipeline(self.gfx.billboard_pipeline, None);
+            dev.destroy_pipeline(self.gfx.billboard_pipeline_unlit, None);
             if let Some(pipeline) = self.gfx.world_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }

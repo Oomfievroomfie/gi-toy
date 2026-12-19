@@ -88,6 +88,25 @@ fn main() {
         }
     }
 
+    for (dst, extra) in [("billboard_frag_unlit.spv", "BILLBOARD_UNLIT")] {
+        let input = shader_dir.join("billboard.frag");
+        let output = out_dir.join(dst);
+        let status = Command::new(&glslc)
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg(format!("-D{extra}"))
+            .arg("-I")
+            .arg(&shader_dir)
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+        if !status.success() {
+            panic!("glslc failed to compile {dst}");
+        }
+    }
+
     // Generic opaque/water variants share one non-specialized trace-mode
     // pipeline layout. Splitting the two draws lets the water pass read the
     // opaque scene depth without writing over it.

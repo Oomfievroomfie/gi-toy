@@ -108,7 +108,11 @@ void main() {
     // world normals plus the current direct-sun shadow method. Neither mode
     // uses GI.
     vec3 sunDir = normalize(u.sun_dir.xyz);
+#ifdef BILLBOARD_UNLIT
+    bool litDebug = false;
+#else
     bool litDebug = u.shadow_params.z > 0.5;
+#endif
     vec3 shadingN = N;
     float visibility = 1.0;
     if (litDebug) {
