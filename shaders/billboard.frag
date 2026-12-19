@@ -36,7 +36,7 @@ float viewAlpha(int view, int layer, vec2 normUV) {
 float sampleCsm(vec3 pos, vec3 n, float ndl) {
     float viewDepth = distance(pos, u.camera_pos.xyz);
     int cascade = SHADOW_CASCADES - 1;
-    for (int i = 0; i < SHADOW_CASCADES; i++) {
+    for (int i = 0; i < int(u.cube_dims.w) / 2; i++) {
         if (viewDepth <= u.shadow_splits[i]) {
             cascade = i;
             break;
@@ -123,7 +123,7 @@ void main() {
         float lighting_mode = u.gi_params.y;
         bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
         bool dda_sun_shadows = lighting_mode > 1.5;
-        int traceType = int(u.gi_params.z + 0.5);
+        int traceType = TRACE_TYPE;
         bool impostorTrace = traceType == 0 || traceType == 2;
         int sunViewHint = (gi_enabled && u.shadow_params.x <= 0.5 && impostorTrace)
             ? viewLookup(sunDir)

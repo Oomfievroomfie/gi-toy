@@ -39,6 +39,12 @@
 #define SH3_BINDING 5
 #endif
 
+#ifdef FIXED_TRACE_TYPE
+#define TRACE_TYPE int(FIXED_TRACE_TYPE)
+#else
+#define TRACE_TYPE int(u.gi_params.z + 0.5)
+#endif
+
 const int CUBE_SIZE = 8;
 const int VIEW_COUNT = 34;   // cube faces + edges + vertices, horizontal views split +/-15 deg
 const int VIEW_COLS = 17;    // 34 views tiled 17 x 2
@@ -209,7 +215,7 @@ bool probeInterpolationPlaneAtNode(ivec3 base, int node, out vec4 plane) {
     mat3 normalMatrix = mat3(0.0);
     vec3 rhs = vec3(0.0);
     int count = 0;
-    for (int corner = 0; corner < 8; corner++) {
+    for (int corner = 0; corner < int(u.cube_dims.w); corner++) {
         float cut = probeInterpolationCut(base, node, corner);
         if (cut > 0.0 && cut < 1.0) {
             vec3 direction = probeInterpolationNode(base, corner) - nearNode;
@@ -242,15 +248,26 @@ bool probeInterpolationSameSide(
     return pointSide == cornerSide;
 }
 
-bool probeInterpolationAllowed(
+struct ProbeCutData {
+    vec4 plane;
+    bool hasPlane;
+};
+
+ProbeCutData probeInterpolationCutData(ivec3 base, int octant) {
+    ProbeCutData data;
+    data.hasPlane = probeInterpolationPlane(base, octant, data.plane);
+    return data;
+}
+
+bool probeInterpolationAllowedWithData(
+    ProbeCutData data,
     vec3 p,
     ivec3 base,
     int octant,
     int corner
 ) {
-    vec4 plane;
-    if (probeInterpolationPlane(base, octant, plane)) {
-        if (!probeInterpolationSameSide(plane, p, base, corner)) {
+    if (data.hasPlane) {
+        if (!probeInterpolationSameSide(data.plane, p, base, corner)) {
             return false;
         }
         float cut = probeInterpolationCut(base, octant, corner);
@@ -262,7 +279,7 @@ bool probeInterpolationAllowed(
         vec3 path = cornerNode - nearCorner;
         vec3 delta = p - nearCorner;
         float progress = 1.0;
-        for (int axis = 0; axis < 3; axis++) {
+        for (int axis = 0; axis < int(u.cube_dims.w) - 5; axis++) {
             if (abs(path[axis]) > 1e-5) {
                 progress = min(progress, delta[axis] / path[axis]);
             }
@@ -271,6 +288,21 @@ bool probeInterpolationAllowed(
     }
     // Not enough cuts to identify a plane: keep the conservative binary gate.
     return probeInterpolationCut(base, octant, corner) <= 0.0;
+}
+
+bool probeInterpolationAllowed(
+    vec3 p,
+    ivec3 base,
+    int octant,
+    int corner
+) {
+    return probeInterpolationAllowedWithData(
+        probeInterpolationCutData(base, octant),
+        p,
+        base,
+        octant,
+        corner
+    );
 }
 
 // Texture array layer for a block and face index (+X,-X,+Y,-Y,+Z,-Z).
@@ -326,7 +358,7 @@ bool ddaVoxels(ivec3 cube, float tStart, float tEnd, vec3 origin, vec3 dir, out 
 
     vec3 tMax;
     vec3 tDelta;
-    for (int a = 0; a < 3; a++) {
+    for (int a = 0; a < int(u.cube_dims.w) - 5; a++) {
         if (abs(dir[a]) > 1e-7) {
             float boundary = float(v[a] + (stepv[a] > 0 ? 1 : 0));
             tMax[a] = (boundary - origin[a]) / dir[a];
@@ -654,7 +686,7 @@ bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     ivec3 stepv = ivec3(sign(dir));
     vec3 tMax;
     vec3 tDelta;
-    for (int a = 0; a < 3; a++) {
+    for (int a = 0; a < int(u.cube_dims.w) - 5; a++) {
         if (abs(dir[a]) > 1e-7) {
             float boundary = float(v[a] + (stepv[a] > 0 ? 1 : 0));
             tMax[a] = (boundary - origin[a]) / dir[a];
@@ -675,7 +707,7 @@ bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
             // of visiting every empty voxel along the way.
             int skipAxis = 0;
             float tSkip = 1e30;
-            for (int a = 0; a < 3; a++) {
+            for (int a = 0; a < int(u.cube_dims.w) - 5; a++) {
                 float boundary;
                 if (stepv[a] > 0) {
                     boundary = float((chunk[a] + 1) * CUBE_SIZE);
@@ -698,7 +730,7 @@ bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
                 return false;
             }
             tCur = tSkip;
-            for (int a = 0; a < 3; a++) {
+            for (int a = 0; a < int(u.cube_dims.w) - 5; a++) {
                 if (abs(dir[a]) > 1e-7) {
                     float boundary = float(v[a] + (stepv[a] > 0 ? 1 : 0));
                     tMax[a] = (boundary - origin[a]) / dir[a];
@@ -847,7 +879,7 @@ bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, bool ali
     hit.albedo = vec3(0.0);
     hit.t = 0.0;
 
-    int traceType = int(u.gi_params.z + 0.5);
+    int traceType = TRACE_TYPE;
 #ifdef RAY_QUERY
     if (traceType == 3) {
         return raycastWorld(origin, dir, maxDist, hit);
@@ -870,7 +902,7 @@ bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, bool ali
     ivec3 stepc = ivec3(sign(dir));
     vec3 tMaxC;
     vec3 tDeltaC;
-    for (int a = 0; a < 3; a++) {
+    for (int a = 0; a < int(u.cube_dims.w) - 5; a++) {
         if (abs(dir[a]) > 1e-7) {
             int boundary = (c[a] + (stepc[a] > 0 ? 1 : 0)) * CUBE_SIZE;
             tMaxC[a] = (float(boundary) - origin[a]) / dir[a];
@@ -946,6 +978,7 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
     int octant = (f.x >= 0.5 ? 1 : 0)
         | (f.y >= 0.5 ? 2 : 0)
         | (f.z >= 0.5 ? 4 : 0);
+    ProbeCutData cutData = probeInterpolationCutData(base, octant);
 
     vec3 a0 = vec3(0.0);
     vec3 ax = vec3(0.0);
@@ -958,10 +991,11 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
     vec3 fallbackAy = vec3(0.0);
     vec3 fallbackAz = vec3(0.0);
 
-    for (int dz = 0; dz < 2; dz++) {
-        for (int dy = 0; dy < 2; dy++) {
-            for (int dx = 0; dx < 2; dx++) {
-                ivec3 cell = base + ivec3(dx, dy, dz);
+    for (int ci = 0; ci < int(u.cube_dims.w); ci++) {
+        int dx = ci & 1;
+        int dy = (ci >> 1) & 1;
+        int dz = (ci >> 2) & 1;
+        ivec3 cell = base + ivec3(dx, dy, dz);
                 if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
                     continue;
                 }
@@ -981,7 +1015,13 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
                     fallbackAy = imageLoad(gi2, cell).rgb;
                     fallbackAz = imageLoad(gi3, cell).rgb;
                 }
-                if (!probeInterpolationAllowed(p, base, octant, corner)) {
+                if (!probeInterpolationAllowedWithData(
+                    cutData,
+                    p,
+                    base,
+                    octant,
+                    corner
+                )) {
                     continue;
                 }
                 a0 += imageLoad(gi0, cell).rgb * w;
@@ -989,9 +1029,7 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
                 ay += imageLoad(gi2, cell).rgb * w;
                 az += imageLoad(gi3, cell).rgb * w;
                 wsum += w;
-            }
         }
-    }
     if (wsum <= 1e-6) {
         if (fallbackW >= 0.0) {
             return fallbackA0 * SH_C0

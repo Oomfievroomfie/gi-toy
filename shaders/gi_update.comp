@@ -101,7 +101,7 @@ void main() {
     // crossed cube has an exactly matching view. DDA and Raycast are the
     // exact references and instead use uniform random directions with
     // Monte Carlo 4*pi/N weights; neither needs view-aligned rays.
-    int traceType = int(u.gi_params.z + 0.5);
+    int traceType = TRACE_TYPE;
     bool uniformReference = traceType == 1 || traceType == 3;
     int rayCount = uniformReference ? DDA_RAY_COUNT : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);

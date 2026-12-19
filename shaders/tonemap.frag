@@ -9,8 +9,16 @@
 #define NORMAL_ATLAS_BINDING 10
 #include "common.glsl"
 
+#ifdef FIXED_CSM
+#define USE_CSM (FIXED_CSM > 0)
+#else
 #define USE_CSM (u.shadow_params.x > 0.5)
+#endif
+#ifdef FIXED_LIGHTING_MODE
+#define LIGHTING_MODE float(FIXED_LIGHTING_MODE)
+#else
 #define LIGHTING_MODE u.gi_params.y
+#endif
 
 layout(set = 0, binding = 9) uniform sampler2DArrayShadow u_shadow;
 layout(set = 0, binding = 11) uniform sampler2D u_world_color;
@@ -23,7 +31,7 @@ layout(location = 0) out vec4 out_color;
 float sampleCsm(vec3 pos, vec3 n, float ndl) {
     float viewDepth = distance(pos, u.camera_pos.xyz);
     int cascade = SHADOW_CASCADES - 1;
-    for (int i = 0; i < SHADOW_CASCADES; i++) {
+    for (int i = 0; i < int(u.cube_dims.w) / 2; i++) {
         if (viewDepth <= u.shadow_splits[i]) {
             cascade = i;
             break;
@@ -74,7 +82,7 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
 
 vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
-    int traceType = int(u.gi_params.z + 0.5);
+    int traceType = TRACE_TYPE;
     bool exactTrace = forceDda || traceType == 1 || traceType == 3;
     vec3 biasDir = exactTrace ? rn : -normalize(rayDir);
     vec3 sunDir = normalize(u.sun_dir.xyz);
@@ -132,14 +140,16 @@ vec3 sampleGiS0(vec3 p) {
     int octant = (f.x >= 0.5 ? 1 : 0)
         | (f.y >= 0.5 ? 2 : 0)
         | (f.z >= 0.5 ? 4 : 0);
+    ProbeCutData cutData = probeInterpolationCutData(base, octant);
     vec3 a0 = vec3(0.0);
     float wsum = 0.0;
     float fallbackW = -1.0;
     vec3 fallbackA0 = vec3(0.0);
-    for (int dz = 0; dz < 2; dz++) {
-        for (int dy = 0; dy < 2; dy++) {
-            for (int dx = 0; dx < 2; dx++) {
-                ivec3 cell = base + ivec3(dx, dy, dz);
+    for (int ci = 0; ci < int(u.cube_dims.w); ci++) {
+        int dx = ci & 1;
+        int dy = (ci >> 1) & 1;
+        int dz = (ci >> 2) & 1;
+        ivec3 cell = base + ivec3(dx, dy, dz);
                 if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
                     continue;
                 }
@@ -156,14 +166,18 @@ vec3 sampleGiS0(vec3 p) {
                     fallbackW = w;
                     fallbackA0 = imageLoad(gi0, cell).rgb;
                 }
-                if (!probeInterpolationAllowed(p, base, octant, corner)) {
+                if (!probeInterpolationAllowedWithData(
+                    cutData,
+                    p,
+                    base,
+                    octant,
+                    corner
+                )) {
                     continue;
                 }
                 a0 += imageLoad(gi0, cell).rgb * w;
                 wsum += w;
-            }
         }
-    }
     if (wsum <= 1e-6) {
         if (fallbackW >= 0.0) {
             return fallbackA0 * SH_C0;
@@ -175,16 +189,16 @@ vec3 sampleGiS0(vec3 p) {
 
 void waterFogMarch(vec3 start, vec3 dir, float dist, out float transmit, out vec3 inScatter) {
     const float DENSITY = 0.11;
-    const int STEPS = 6;
+    int steps = int(u.cube_dims.w) - 2;
     transmit = exp(-DENSITY * dist);
     inScatter = vec3(0.0);
     if (dist <= 1e-5) {
         return;
     }
-    float stepLen = dist / float(STEPS);
+    float stepLen = dist / float(steps);
     float stepT = exp(-DENSITY * stepLen);
     float runningT = 1.0;
-    for (int i = 0; i < STEPS; i++) {
+    for (int i = 0; i < steps; i++) {
         float t = (float(i) + 0.5) * stepLen;
         vec3 giS0 = sampleGiS0(start + dir * t);
         vec3 scatter = vec3(0.055, 0.20, 0.30) * giS0 * u.gi_params.x;
@@ -222,7 +236,7 @@ void main() {
             float lighting_mode = LIGHTING_MODE;
             bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
             bool dda_sun_shadows = lighting_mode > 1.5;
-            int traceType = int(u.gi_params.z + 0.5);
+    int traceType = TRACE_TYPE;
             bool impostorTrace = traceType == 0 || traceType == 2;
             int sunViewHint = (gi_enabled && !USE_CSM && impostorTrace)
                 ? viewLookup(sunDir)

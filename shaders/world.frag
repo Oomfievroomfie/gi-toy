@@ -36,7 +36,7 @@ float sampleCsm(vec3 pos, vec3 n, float ndl) {
     // distance, not view direction, so camera rotation cannot change the fit.
     float viewDepth = distance(pos, u.camera_pos.xyz);
     int cascade = SHADOW_CASCADES - 1;
-    for (int i = 0; i < SHADOW_CASCADES; i++) {
+    for (int i = 0; i < int(u.cube_dims.w) / 2; i++) {
         if (viewDepth <= u.shadow_splits[i]) {
             cascade = i;
             break;
@@ -94,7 +94,7 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
 // forceDda is used only by the brute-force reflection debug reference.
 vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
-    int traceType = int(u.gi_params.z + 0.5);
+    int traceType = TRACE_TYPE;
     bool exactTrace = forceDda || traceType == 1 || traceType == 3;
     // In impostor ray space the estimated hit normal is less reliable than
     // the incoming reflection ray direction. Bias toward the medium the ray
@@ -169,7 +169,7 @@ void main() {
     float lighting_mode = LIGHTING_MODE;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
     bool dda_sun_shadows = lighting_mode > 1.5;
-    int traceType = int(u.gi_params.z + 0.5);
+    int traceType = TRACE_TYPE;
     bool impostorTrace = traceType == 0 || traceType == 2;
     int sunViewHint = (gi_enabled && !USE_CSM && impostorTrace)
         ? viewLookup(sunDir)
