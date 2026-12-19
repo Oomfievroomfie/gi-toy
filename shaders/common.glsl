@@ -979,6 +979,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     vec3 ay = vec3(0.0);
     vec3 az = vec3(0.0);
     float wsum = 0.0;
+    float baseWeightSum = 0.0;
     float fallbackW = -1.0;
     vec3 fallbackA0 = vec3(0.0);
     vec3 fallbackAx = vec3(0.0);
@@ -1021,6 +1022,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
             }
             float distanceWeight = 1.0 / max(probeDist * probeDist, 1e-4);
             w *= normalWeight * distanceWeight;
+            baseWeightSum += w;
             bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
 #ifdef RAY_QUERY
@@ -1058,13 +1060,22 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         az += imageLoad(gi3, cell).rgb * w;
         wsum += w;
     }
-    if (wsum <= 1e-6) {
+    float denominator = wsum;
+#ifndef GI_VIS_DST_BINDING
+    // In the final lookup visibility attenuates a probe's contribution; it
+    // must not also shrink the normalization. Otherwise an occluded probe's
+    // weight is redistributed onto the brightest surviving neighbour whenever
+    // its Chebyshev visibility drops. Probe-to-probe GI updates keep the
+    // visibility-weighted denominator above.
+    denominator = baseWeightSum;
+#endif
+    if (denominator <= 1e-6) {
         return hemisphereAmbient(n);
     }
-    a0 /= wsum;
-    ax /= wsum;
-    ay /= wsum;
-    az /= wsum;
+    a0 /= denominator;
+    ax /= denominator;
+    ay /= denominator;
+    az /= denominator;
     return a0 * SH_C0 + (ax * n.x + ay * n.y + az * n.z) * SH_IRR1;
 }
 
