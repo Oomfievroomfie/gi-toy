@@ -69,6 +69,21 @@ vec2 probeJitter(ivec3 probe, uint frame, uint ray) {
     return vec2(ux, uy);
 }
 
+vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
+    uint h = uint(probe.x) * 73856093u
+           ^ uint(probe.y) * 19349663u
+           ^ uint(probe.z) * 83492791u
+           ^ (frame + 71u) * 2654435761u
+           ^ (ray + 97u) * 1597334677u;
+    h = hashU(h);
+    float ux = float(h & 0xFFFFFFu) / 16777216.0;
+    h = hashU(h);
+    float uy = float(h & 0xFFFFFFu) / 16777216.0;
+    h = hashU(h);
+    float uz = float(h & 0xFFFFFFu) / 16777216.0;
+    return vec3(ux, uy, uz);
+}
+
 void main() {
     ivec3 c = ivec3(gl_GlobalInvocationID);
     c.z += pc.range.x;
@@ -113,6 +128,9 @@ void main() {
         if (uniformReference) {
             dir = randomDirection(c, pc.frame, uint(r));
             weight = 12.566370614359172 / float(DDA_RAY_COUNT);
+            // Integrate the cell instead of always shooting from its center:
+            // uniform origin jitter stays just inside the air voxel.
+            rayOrigin = probePos + (cellJitter(c, pc.frame, uint(r)) * 2.0 - 1.0) * 0.499;
         } else {
             vec3 view_dir = u.view_n[r].xyz;
             dir = -view_dir;
