@@ -9,6 +9,8 @@
 // The previous frame's probe field is bound as gi0..gi3 (see common.glsl); the
 // updated field is written to dst0..dst3.
 
+#define GI_VIS_BINDING 15
+#define GI_VIS_DST_BINDING 16
 #include "common.glsl"
 
 layout(set = 0, binding = 6, rgba16f) uniform image3D dst0;
@@ -128,15 +130,25 @@ void main() {
     vec3 sx = vec3(0.0);
     vec3 sy = vec3(0.0);
     vec3 sz = vec3(0.0);
+    float visDepthSum[32];
+    float visDepth2Sum[32];
+    float visWeight[32];
+    int visBins = int(u.cube_dims.w) << 2;
+    for (int b = 0; b < visBins; b++) {
+        visDepthSum[b] = 0.0;
+        visDepth2Sum[b] = 0.0;
+        visWeight[b] = 0.0;
+    }
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
     // I/IX shoot along the orthographic impostor view directions so every
-    // crossed cube has an exactly matching view. DDA and Raycast are the
-    // exact references and instead use uniform random directions with
-    // Monte Carlo 4*pi/N weights; neither needs view-aligned rays.
+    // crossed cube has an exactly matching view. DDA and Raycast use one
+    // ray per octahedral visibility texel, so every moment bin is updated
+    // directly and the depth distribution is not blurred across neighbours.
     bool uniformReference = traceType == 1 || traceType == 3;
-    int rayCount = uniformReference ? DDA_RAY_COUNT : activeViewCount();
+    int visRayCount = GI_VIS_W * GI_VIS_H;
+    int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
     for (int r = 0; r < rayCount; r++) {
         vec3 dir;
@@ -145,29 +157,10 @@ void main() {
         vec2 destJitter = vec2(0.0);
         vec3 rayOrigin = probePos;
         if (uniformReference) {
-            dir = randomDirection(c, pc.frame, uint(r));
-            weight = 12.566370614359172 / float(DDA_RAY_COUNT);
-            vec3 offset =
-                (cellJitter(c, pc.frame, uint(r)) * 2.0 - 1.0) * 0.499;
-#ifdef RAY_QUERY
-            if (traceType == 3) {
-                // Trimesh occupancy is not a voxel solidity field. Do not let
-                // jitter put a Raycast probe ray inside real geometry.
-                float offsetLen = length(offset);
-                if (offsetLen > 1e-4) {
-                    Hit reach;
-                    if (raycastWorld(
-                        probePos,
-                        offset / offsetLen,
-                        offsetLen,
-                        reach
-                    )) {
-                        offset = vec3(0.0);
-                    }
-                }
-            }
-#endif
-            rayOrigin = probePos + offset;
+            dir = giVisibilityDirection(
+                ivec2(r % GI_VIS_W, r / GI_VIS_W)
+            );
+            weight = 12.566370614359172 / float(visRayCount);
         } else {
             vec3 view_dir = u.view_n[r].xyz;
             dir = -view_dir;
@@ -182,7 +175,9 @@ void main() {
         }
         Hit h;
         vec3 radiance;
-        if (!traceSceneHintJitter(
+        float rayDepth = GI_MAX_DIST;
+        vec3 momentDir = dir;
+        bool rayHit = traceSceneHintJitter(
             rayOrigin,
             dir,
             GI_MAX_DIST,
@@ -190,9 +185,15 @@ void main() {
             viewHint >= 0,
             destJitter,
             h
-        )) {
+        );
+        if (!rayHit) {
             radiance = skyRadiance(dir);
         } else {
+            vec3 probeToHit = h.pos - probePos;
+            rayDepth = clamp(length(probeToHit), 0.0, GI_MAX_DIST);
+            if (rayDepth > 1e-5) {
+                momentDir = probeToHit / rayDepth;
+            }
             vec3 n = h.normal;
             ndlSun = max(dot(n, sunDir), 0.0);
             float visibility = 1.0;
@@ -222,6 +223,30 @@ void main() {
         sx += radiance * (SH_C1 * dir.x * weight);
         sy += radiance * (SH_C1 * dir.y * weight);
         sz += radiance * (SH_C1 * dir.z * weight);
+        if (rayHit) {
+            // Bilinear/triangle-weighted splat over the four neighboring
+            // texels. Route seam-crossing taps to the matching texel of the
+            // other hemisphere instead of clamping them onto a different
+            // equator arc.
+            vec2 uv = giVisibilityUV(momentDir);
+            vec2 tc = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
+            ivec2 lo = ivec2(floor(tc));
+            vec2 frac = tc - vec2(lo);
+            for (int oy = 0; oy < 2; oy++) {
+                float wy = oy == 0 ? 1.0 - frac.y : frac.y;
+                for (int ox = 0; ox < 2; ox++) {
+                    float wts = (ox == 0 ? 1.0 - frac.x : frac.x) * wy;
+                    if (wts <= 0.0) {
+                        continue;
+                    }
+                    ivec2 tile = giVisibilityWrap(lo + ivec2(ox, oy));
+                    int bin = tile.y * GI_VIS_W + tile.x;
+                    visDepthSum[bin] += rayDepth * wts;
+                    visDepth2Sum[bin] += rayDepth * rayDepth * wts;
+                    visWeight[bin] += wts;
+                }
+            }
+        }
     }
 
     vec4 o1 = imageLoad(gi1, c);
@@ -235,6 +260,28 @@ void main() {
     vec3 r1 = mix(o1.rgb, sx, alpha);
     vec3 r2 = mix(o2.rgb, sy, alpha);
     vec3 r3 = mix(o3.rgb, sz, alpha);
+    vec2 frameMoments[32];
+    for (int b = 0; b < visBins; b++) {
+        frameMoments[b] = visWeight[b] > 1e-5
+            ? vec2(visDepthSum[b], visDepth2Sum[b]) / visWeight[b]
+            : vec2(0.0);
+    }
+    for (int b = 0; b < visBins; b++) {
+        ivec2 tile = ivec2(b % GI_VIS_W, b / GI_VIS_W);
+        vec2 newMoments = frameMoments[b];
+        if (visWeight[b] <= 1e-5) {
+            continue;
+        }
+        ivec3 coord = ivec3(
+            c.x * GI_VIS_W + tile.x,
+            c.y * GI_VIS_H + tile.y,
+            c.z
+        );
+        vec2 oldMoments = imageLoad(giVis, coord).rg;
+        vec2 moments = mix(oldMoments, newMoments, alpha);
+        moments.y = max(moments.y, moments.x * moments.x);
+        imageStore(giVisDst, coord, vec4(moments, 0.0, 0.0));
+    }
     // L1 SH does not preserve nonnegativity: for radiance
     // L(d) = r0*Y0 + SH_C1*dot(r1,r2,r3,d), a large first-order lobe can make
     // L(d), and therefore irradiance on some normals, negative (SH ringing).

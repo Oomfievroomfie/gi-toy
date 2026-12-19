@@ -8,7 +8,6 @@
 #extension GL_EXT_ray_query : require
 #endif
 
-
 #ifndef UBO_BINDING
 #define UBO_BINDING 11
 #endif
@@ -39,6 +38,10 @@
 #define SH2_BINDING 4
 #define SH3_BINDING 5
 #endif
+#ifndef GI_VIS_BINDING
+#define GI_VIS_BINDING 17
+#endif
+
 #ifdef FIXED_TRACE_TYPE
 #define TRACE_TYPE int(FIXED_TRACE_TYPE)
 #else
@@ -151,6 +154,130 @@ layout(set = 0, binding = SH0_BINDING, rgba16f) uniform image3D gi0;
 layout(set = 0, binding = SH1_BINDING, rgba16f) uniform image3D gi1;
 layout(set = 0, binding = SH2_BINDING, rgba16f) uniform image3D gi2;
 layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
+
+// Per-probe directional visibility moments on an 8x4 2:1-packed octahedral
+// map. The positive and negative hemispheres each occupy one 4x4 square, with
+// their poles at the square centres and the equator on the square perimeter.
+// The shared edge of the two squares is the +X/+Z equator arc.
+const int GI_VIS_W = 8;
+const int GI_VIS_H = 4;
+layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
+#ifdef GI_VIS_DST_BINDING
+layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;
+#endif
+
+vec2 giVisibilityUV(vec3 dir) {
+    float invL1 = 1.0 / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
+    vec2 p = vec2(dir.x, dir.z) * invL1;
+    if (dir.y >= 0.0) {
+        // Upper hemisphere: its octahedral diamond rotated 45 degrees fills
+        // the first square.
+        vec2 q = vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
+        return vec2(q.x * 0.5, q.y);
+    }
+
+    // Lower hemisphere: fold to the four corners and rotate. Its four
+    // outside triangles are then packed into the second square (left, top,
+    // bottom and right quadrants respectively); their common apex is the
+    // negative pole.
+    vec2 signNotZero = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    p = (1.0 - abs(p.yx)) * signNotZero;
+    vec2 q = vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
+    vec2 r;
+    if (p.x >= 0.0 && p.y >= 0.0) {
+        r = q;
+    } else if (p.x >= 0.0) {
+        r = vec2(q.x + 1.0, 2.0 - q.y);
+    } else if (p.y >= 0.0) {
+        r = vec2(q.x + 1.0, -q.y);
+    } else {
+        r = vec2(q.x + 2.0, q.y);
+    }
+    return vec2(r.x * 0.5, r.y);
+}
+
+// Both hemisphere squares represent their equator on all four sides, with the
+// same parameter direction along each side. Across the top or bottom, the
+// other hemisphere is therefore the same x shifted by half the atlas width.
+// The outer left/right edges are one more copy of the same equator arc and
+// wrap periodically.
+ivec2 giVisibilityWrap(ivec2 t) {
+    if (t.x < 0) t.x += GI_VIS_W;
+    if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
+    if (t.y < 0) {
+        t.y = 0;
+        t.x += GI_VIS_W / 2;
+        if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
+    } else if (t.y >= GI_VIS_H) {
+        t.y = GI_VIS_H - 1;
+        t.x += GI_VIS_W / 2;
+        if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
+    }
+    return t;
+}
+
+// Direction at the centre of one texel of the 8x4 packed octahedral map.
+// This is the inverse of giVisibilityUV. The small x nudge breaks exact ties
+// on the lower-hemisphere triangle diagonals toward a unique branch.
+vec3 giVisibilityDirection(ivec2 tile) {
+    vec2 uv = (vec2(tile) + 0.5) / vec2(float(GI_VIS_W), float(GI_VIS_H));
+    if (uv.x < 0.5) {
+        vec2 q = vec2(uv.x * 2.0, uv.y);
+        vec2 p = vec2(q.x + q.y - 1.0, q.x - q.y);
+        return normalize(vec3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y));
+    }
+    vec2 r = vec2(uv.x * 2.0 + 1e-4, uv.y);
+    vec2 q;
+    vec2 sxz;
+    if (r.x <= 1.5 - abs(r.y - 0.5)) {
+        q = r;
+        sxz = vec2(1.0, 1.0);
+    } else if (r.y >= 0.5 + abs(r.x - 1.5)) {
+        q = vec2(r.x - 1.0, 2.0 - r.y);
+        sxz = vec2(1.0, -1.0);
+    } else if (r.y <= 0.5 - abs(r.x - 1.5)) {
+        q = vec2(r.x - 1.0, -r.y);
+        sxz = vec2(-1.0, 1.0);
+    } else {
+        q = vec2(r.x - 2.0, r.y);
+        sxz = vec2(-1.0, -1.0);
+    }
+    vec2 p = vec2(q.x + q.y - 1.0, q.x - q.y);
+    float ax = abs(p.x);
+    float ay = abs(p.y);
+    return normalize(vec3(
+        sxz.x * (1.0 - ay),
+        -(ax + ay - 1.0),
+        sxz.y * (1.0 - ax)
+    ));
+}
+
+float giChebyshevVisibility(vec2 moments, float dist) {
+    float mean = moments.x;
+    if (mean <= 0.0) return 1.0;
+    float variance = max(moments.y - mean * mean, 1e-4);
+    float deltaDepth = dist - mean;
+    if (deltaDepth <= 0.0) return 1.0;
+    float cheb = variance / (variance + deltaDepth * deltaDepth);
+    return cheb * cheb;
+}
+
+float giProbeVisibility(ivec3 cell, vec3 point) {
+    vec3 delta = point - (vec3(cell) + 0.5);
+    float dist = length(delta);
+    if (dist < 1e-4) return 1.0;
+    vec2 uv = giVisibilityUV(delta / dist);
+    vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
+    ivec2 lo = ivec2(floor(texel));
+    vec2 blend = texel - vec2(lo);
+    ivec3 origin = ivec3(cell.x * GI_VIS_W, cell.y * GI_VIS_H, cell.z);
+    vec2 m00 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo), 0)).rg;
+    vec2 m10 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rg;
+    vec2 m01 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rg;
+    vec2 m11 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rg;
+    vec2 moments = mix(mix(m00, m10, blend.x), mix(m01, m11, blend.x), blend.y);
+    return giChebyshevVisibility(moments, dist);
+}
 
 struct Hit {
     vec3 pos;
@@ -859,40 +986,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     ivec3 base = ivec3(floor(q));
     vec3 f = q - vec3(base);
     ivec3 dims = u.dims.xyz;
-    int octant = (f.x >= 0.5 ? 1 : 0)
-        | (f.y >= 0.5 ? 2 : 0)
-        | (f.z >= 0.5 ? 4 : 0);
-
-    int ax0;
-    int ax1;
-    int ax2;
-    vec3 sortedF;
-    if (f.x <= f.y) {
-        if (f.y <= f.z) {
-            ax0 = 0; ax1 = 1; ax2 = 2; sortedF = f.xyz;
-        } else if (f.x <= f.z) {
-            ax0 = 0; ax1 = 2; ax2 = 1; sortedF = f.xzy;
-        } else {
-            ax0 = 2; ax1 = 0; ax2 = 1; sortedF = f.zxy;
-        }
-    } else if (f.x <= f.z) {
-        ax0 = 1; ax1 = 0; ax2 = 2; sortedF = f.yxz;
-    } else if (f.y <= f.z) {
-        ax0 = 1; ax1 = 2; ax2 = 0; sortedF = f.yzx;
-    } else {
-        ax0 = 2; ax1 = 1; ax2 = 0; sortedF = f.zyx;
-    }
-
-    int corners[4];
-    float weights[4];
-    corners[0] = 0;
-    corners[1] = 1 << ax2;
-    corners[2] = corners[1] | (1 << ax1);
-    corners[3] = 7;
-    weights[0] = 1.0 - sortedF.z;
-    weights[1] = sortedF.z - sortedF.y;
-    weights[2] = sortedF.y - sortedF.x;
-    weights[3] = sortedF.x;
+    vec3 surfacePoint = p - n * 0.75;
 
     vec3 a0 = vec3(0.0);
     vec3 ax = vec3(0.0);
@@ -904,69 +998,66 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     vec3 fallbackAx = vec3(0.0);
     vec3 fallbackAy = vec3(0.0);
     vec3 fallbackAz = vec3(0.0);
-    vec3 facingA0 = vec3(0.0);
-    vec3 facingAx = vec3(0.0);
-    vec3 facingAy = vec3(0.0);
-    vec3 facingAz = vec3(0.0);
-    float facingW = 0.0;
 
-    for (int ti = 0; ti < int(u.cube_dims.w) >> 1; ti++) {
-        int corner = corners[ti];
-        float w = weights[ti];
-        if (w <= 0.0) {
+    // Trilinear DDGI probe interpolation over all eight surrounding probes.
+    // The weight of each probe combines the trilinear kernel, its facing of
+    // the surface, inverse-square proximity, and its depth-moment visibility.
+    for (int ci = 0; ci < int(u.cube_dims.w); ci++) {
+        ivec3 offset = ivec3(ci & 1, (ci >> 1) & 1, (ci >> 2) & 1);
+        ivec3 cell = base + offset;
+        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
             continue;
         }
-        ivec3 cell = base + ivec3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
-        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
+        vec3 wv = mix(vec3(1.0) - f, f, vec3(offset));
+        float kernel = wv.x * wv.y * wv.z;
+        if (kernel <= 0.0) {
             continue;
         }
         vec4 g0 = imageLoad(gi0, cell);
         if (g0.a <= 0.0) {
             continue;
         }
-        if (w > fallbackW) {
-            fallbackW = w;
+        if (kernel > fallbackW) {
+            fallbackW = kernel;
             fallbackA0 = g0.rgb;
             fallbackAx = imageLoad(gi1, cell).rgb;
             fallbackAy = imageLoad(gi2, cell).rgb;
             fallbackAz = imageLoad(gi3, cell).rgb;
         }
+        float w = kernel;
         if (useVisibility) {
-            // DDGI's orientation weight rejects probes on the far side of
-            // the surface. The lookup point above is biased out along the
-            // normal, so recover the surface point for that test.
-            vec3 surfacePoint = p - n * 0.75;
             vec3 toProbe = vec3(cell) + 0.5 - surfacePoint;
-            w *= max(dot(n, normalize(toProbe)), 0.0);
-            if (w <= 0.0) {
+            float probeDist = length(toProbe);
+            vec3 probeDir = toProbe / max(probeDist, 1e-4);
+            float normalWeight = max(dot(n, probeDir), 0.0);
+            if (normalWeight <= 0.0) {
                 continue;
             }
-            facingA0 += g0.rgb * w;
-            facingAx += imageLoad(gi1, cell).rgb * w;
-            facingAy += imageLoad(gi2, cell).rgb * w;
-            facingAz += imageLoad(gi3, cell).rgb * w;
-            facingW += w;
-
-            // Per-probe visibility from the actual surface to the probe. A
-            // depth-moment map only approximates this test: its Chebyshev
-            // bound is an upper bound, so silhouette bins with a near
-            // occluder and a far hit overestimate visibility and become
-            // bright wedges. Trace the line directly instead; this also
-            // follows the selected trace mode (ray query, DDA, or impostors).
+            float distanceWeight = 1.0 / max(probeDist * probeDist, 1e-4);
+            w *= normalWeight * distanceWeight;
+#ifdef GI_VIS_DST_BINDING
+            // Probe-update shading: the irradiance being accumulated into the
+            // probe field is tested against the actual geometry. Bounce light
+            // from a visible surface to an occluded probe is the source of the
+            // bright seams; depth moments are only the fast shading-time
+            // approximation, so use direct probe occlusion while baking.
             vec3 rayOrigin = surfacePoint + n * 0.05;
             vec3 toProbeRay = vec3(cell) + 0.5 - rayOrigin;
-            float probeDist = length(toProbeRay);
+            float rayLen = length(toProbeRay);
             Hit blocker;
             if (traceSceneHint(
                 rayOrigin,
-                toProbeRay / max(probeDist, 1e-5),
-                probeDist - 0.01,
+                toProbeRay / max(rayLen, 1e-5),
+                rayLen - 0.01,
                 -1,
                 false,
                 blocker
             )) {
-                w = 0.0;
+                continue;
             }
+#else
+            w *= giProbeVisibility(cell, p);
+#endif
             if (w <= 0.0) {
                 continue;
             }
@@ -978,18 +1069,6 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         wsum += w;
     }
     if (wsum <= 1e-6) {
-        if (facingW > 1e-6) {
-            facingA0 /= facingW;
-            facingAx /= facingW;
-            facingAy /= facingW;
-            facingAz /= facingW;
-            return facingA0 * SH_C0
-                + (facingAx * n.x + facingAy * n.y + facingAz * n.z) * SH_IRR1;
-        }
-        if (fallbackW >= 0.0) {
-            return fallbackA0 * SH_C0
-                + (fallbackAx * n.x + fallbackAy * n.y + fallbackAz * n.z) * SH_IRR1;
-        }
         return hemisphereAmbient(n);
     }
     a0 /= wsum;

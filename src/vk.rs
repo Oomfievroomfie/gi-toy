@@ -1347,7 +1347,7 @@ unsafe fn create_descriptor_pool(device: &Device) -> Result<vk::DescriptorPool, 
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_IMAGE,
-            descriptor_count: 48,
+            descriptor_count: 64,
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -2973,6 +2973,7 @@ struct GiImage {
 
 struct GiResources {
     images: [[GiImage; 4]; 2],
+    moments: [GiImage; 2],
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
     update_pipelines: [vk::Pipeline; 3],
@@ -3026,6 +3027,36 @@ unsafe fn create_gi_resources(
             };
         }
     }
+    let moment_extent = vk::Extent3D {
+        width: (WX * 8) as u32,
+        height: (WY * 4) as u32,
+        depth: WZ as u32,
+    };
+    let mut moments = [GI_EMPTY; 2];
+    for set in 0..2 {
+        let (image, memory) = core.create_image(
+            vk::ImageType::TYPE_3D,
+            vk::Format::R16G16_SFLOAT,
+            moment_extent,
+            1,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageTiling::OPTIMAL,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let view = core.create_image_view(
+            image,
+            vk::ImageViewType::TYPE_3D,
+            vk::Format::R16G16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+        )?;
+        moments[set] = GiImage {
+            image,
+            memory,
+            view,
+        };
+    }
 
     // Clear all probes (including the history counts in alpha) to zero.
     core.one_time(|device, cb| {
@@ -3055,6 +3086,20 @@ unsafe fn create_gi_resources(
                 );
             }
         }
+        for img in &moments {
+            barrier_image(
+                device,
+                cb,
+                img.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+        }
         for set in 0..2 {
             for img in &images[set] {
                 device.cmd_clear_color_image(
@@ -3065,6 +3110,15 @@ unsafe fn create_gi_resources(
                     &[range],
                 );
             }
+        }
+        for img in &moments {
+            device.cmd_clear_color_image(
+                cb,
+                img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &clear,
+                &[range],
+            );
         }
         for set in 0..2 {
             for img in &images[set] {
@@ -3082,6 +3136,20 @@ unsafe fn create_gi_resources(
                     vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
                 );
             }
+        }
+        for img in &moments {
+            barrier_image(
+                device,
+                cb,
+                img.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
         }
     })?;
 
@@ -3165,6 +3233,20 @@ unsafe fn create_gi_resources(
                     vk::ImageLayout::GENERAL,
                 );
             }
+            write_storage_image_descriptor(
+                &core.device,
+                set,
+                15,
+                moments[front].view,
+                vk::ImageLayout::GENERAL,
+            );
+            write_storage_image_descriptor(
+                &core.device,
+                set,
+                16,
+                moments[1 - front].view,
+                vk::ImageLayout::GENERAL,
+            );
             write_buffer_descriptor(
                 &core.device,
                 set,
@@ -3209,6 +3291,7 @@ unsafe fn create_gi_resources(
 
     Ok(GiResources {
         images,
+        moments,
         pipeline_layout,
         copy_pipeline,
         update_pipelines,
@@ -3217,7 +3300,7 @@ unsafe fn create_gi_resources(
     })
 }
 
-unsafe fn cmd_clear_gi_set(device: &Device, cb: vk::CommandBuffer, images: &[GiImage; 4]) {
+unsafe fn cmd_clear_gi_set(device: &Device, cb: vk::CommandBuffer, images: &[GiImage]) {
     let clear = vk::ClearColorValue {
         float32: [0.0, 0.0, 0.0, 0.0],
     };
@@ -3760,6 +3843,13 @@ unsafe fn create_graphics_resources(
                     vk::ImageLayout::GENERAL,
                 );
             }
+            write_storage_image_descriptor(
+                &core.device,
+                set,
+                17,
+                gi.moments[front].view,
+                vk::ImageLayout::GENERAL,
+            );
             write_sampler_descriptor(
                 &core.device,
                 set,
@@ -3864,6 +3954,7 @@ unsafe fn create_gfx_set_layout(
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         frag,
     ));
+    bindings.push(binding(17, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(
         15,
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -3903,6 +3994,8 @@ unsafe fn create_compute_set_layout(
         bindings.push(binding(b, vk::DescriptorType::STORAGE_IMAGE, compute));
     }
     bindings.push(binding(10, vk::DescriptorType::STORAGE_BUFFER, compute));
+    bindings.push(binding(15, vk::DescriptorType::STORAGE_IMAGE, compute));
+    bindings.push(binding(16, vk::DescriptorType::STORAGE_IMAGE, compute));
     bindings.push(binding(11, vk::DescriptorType::UNIFORM_BUFFER, compute));
     bindings.push(binding(
         12,
@@ -4216,9 +4309,10 @@ unsafe fn create_render_assets(
         water.depth_view,
     );
     let gi_mib = (2.0 * 4.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
+    let vis_mib = (2.0 * 32.0 * WX as f64 * WY as f64 * WZ as f64 * 4.0) / (1024.0 * 1024.0);
     println!(
-        "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), {} slices updated per frame, view-direction rays per probe per update",
-        WX * WY * WZ, gi_mib, GI_SLICES_PER_FRAME
+        "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), 8x4 2:1-packed octahedral visibility moments ({:.1} MiB), {} slices updated per frame, view-direction rays per probe per update",
+        WX * WY * WZ, gi_mib, vis_mib, GI_SLICES_PER_FRAME
     );
     Ok(RenderAssets {
         pool,
@@ -5277,6 +5371,7 @@ impl Renderer {
             // survive a GI off/on cycle or an explicit reset.
             cmd_clear_gi_set(dev, cb, &self.gi.images[0]);
             cmd_clear_gi_set(dev, cb, &self.gi.images[1]);
+            cmd_clear_gi_set(dev, cb, &self.gi.moments);
         }
         if !gi_enabled {
             return gi_front;
@@ -6576,6 +6671,9 @@ impl Drop for Renderer {
                 for img in &self.gi.images[set] {
                     destroy_image(dev, img.image, img.memory, img.view);
                 }
+            }
+            for img in &self.gi.moments {
+                destroy_image(dev, img.image, img.memory, img.view);
             }
             dev.destroy_pipeline(self.impostor.impostor_pipeline, None);
             dev.destroy_pipeline(self.impostor.compress_pipeline, None);
