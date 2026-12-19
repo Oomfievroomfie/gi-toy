@@ -116,6 +116,7 @@ pub enum BillboardMode {
     Normal,
     Impostor,
     ImpostorLit,
+    ImpostorTrace,
 }
 
 impl BillboardMode {
@@ -124,6 +125,7 @@ impl BillboardMode {
             BillboardMode::Normal => "MESH",
             BillboardMode::Impostor => "BILLBOARDS",
             BillboardMode::ImpostorLit => "BILLBOARDS LIT",
+            BillboardMode::ImpostorTrace => "IMPOSTOR TRACE",
         }
     }
 }
@@ -3281,6 +3283,9 @@ struct GraphicsResources {
     /// Rasterized impostor billboards (debug view).
     billboard_pipeline: vk::Pipeline,
     billboard_pipeline_ray: Option<vk::Pipeline>,
+    /// Fullscreen non-aligned impostor trace (debug view, water-style rays).
+    impostor_trace_pipeline: vk::Pipeline,
+    impostor_trace_pipeline_ray: Option<vk::Pipeline>,
     /// Top-left bitmap-font camera/state readout.
     hud_pipeline: vk::Pipeline,
     /// Depth-only world pass for the cascaded shadow map.
@@ -3579,6 +3584,39 @@ unsafe fn create_graphics_resources(
         None
     };
 
+    let impostor_trace_pipeline = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/impostor_trace_frag.spv")),
+            vertex_bindings: &[],
+            vertex_attributes: &[],
+            color_formats: &color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: false,
+            blend: false,
+            layout: pipeline_layout,
+        },
+    )?;
+    let impostor_trace_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/impostor_trace_frag_ray.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &color_formats,
+                depth_format: DEPTH_FORMAT,
+                depth_test: false,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
+
     let hud_bindings = [vk::VertexInputBindingDescription {
         binding: 0,
         stride: size_of::<HudVertex>() as u32,
@@ -3727,6 +3765,8 @@ unsafe fn create_graphics_resources(
         world_water_ray,
         billboard_pipeline,
         billboard_pipeline_ray,
+        impostor_trace_pipeline,
+        impostor_trace_pipeline_ray,
         hud_pipeline,
         shadow_pipeline,
         tonemap_pipeline,
@@ -4996,7 +5036,8 @@ impl Renderer {
         self.billboard_mode = match self.billboard_mode {
             BillboardMode::Normal => BillboardMode::Impostor,
             BillboardMode::Impostor => BillboardMode::ImpostorLit,
-            BillboardMode::ImpostorLit => BillboardMode::Normal,
+            BillboardMode::ImpostorLit => BillboardMode::ImpostorTrace,
+            BillboardMode::ImpostorTrace => BillboardMode::Normal,
         };
         self.billboard_mode
     }
@@ -5506,7 +5547,20 @@ impl Renderer {
         };
         let water_vertex_count = self.scene.world_vertex_count - self.scene.shadow_vertex_count;
         let mut drew_water_gbuffer = false;
-        if billboard_mode != BillboardMode::Normal {
+        if billboard_mode == BillboardMode::ImpostorTrace {
+            // Fullscreen debug trace with the same non-aligned view lookup,
+            // reprojection, and hit shading used by water reflections.
+            let trace_pipeline = if self.trace_mode == TraceMode::Raycast {
+                self.gfx
+                    .impostor_trace_pipeline_ray
+                    .unwrap_or(self.gfx.impostor_trace_pipeline)
+            } else {
+                self.gfx.impostor_trace_pipeline
+            };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, trace_pipeline);
+            dev.cmd_draw(cb, 3, 1, 0, 0);
+            dev.cmd_end_rendering(cb);
+        } else if billboard_mode != BillboardMode::Normal {
             // Debug view: draw each metacube's selected cube-direction view as
             // a billboard quad (color/depth from the BC1/BC4 atlases). No DDA,
             // no terrain vertex buffer, and no actual-world GI or shadows.
@@ -5912,7 +5966,10 @@ impl Renderer {
         ];
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.cascade_vps = cascades.vps;
-        if self.billboard_mode != BillboardMode::Normal {
+        if matches!(
+            self.billboard_mode,
+            BillboardMode::Impostor | BillboardMode::ImpostorLit
+        ) {
             self.update_billboards(eye, frame);
         }
         self.update_hud(frame, swapchain_extent, eye, yaw, pitch);
@@ -6223,7 +6280,10 @@ impl Renderer {
         ];
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.cascade_vps = cascades.vps;
-        if self.billboard_mode != BillboardMode::Normal {
+        if matches!(
+            self.billboard_mode,
+            BillboardMode::Impostor | BillboardMode::ImpostorLit
+        ) {
             self.update_billboards(eye, frame_slot);
         }
 
@@ -6423,6 +6483,10 @@ impl Drop for Renderer {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.billboard_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            dev.destroy_pipeline(self.gfx.impostor_trace_pipeline, None);
+            if let Some(pipeline) = self.gfx.impostor_trace_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);

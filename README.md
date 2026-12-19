@@ -40,7 +40,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `Ctrl` | Speed boost |
 | `G` | Cycle lighting: **GI** → **no GI, no shadows** → **no GI, DDA shadows** → GI. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
 | `R` | Reset GI history |
-| `V` | Cycle view: **mesh → impostor billboard debug → lit impostor billboard debug** (rendered normals + current sun shadows) |
+| `V` | Cycle view: **mesh -> impostor billboard debug -> lit impostor billboard debug -> impostor trace debug** (water-style non-aligned GI trace) |
 | `N` | Cycle the active impostor view set: **tilted 34 -> Tammes 32 -> classic 26 -> Tammes 16 -> tilted 34**. Resets GI accumulation |
 | `B` | Cycle GI/sun-shadow trace type: **DDA → Raycast → I (hybrid, default) → IX (all impostors)** → DDA. Raycast is skipped when the GPU/driver lacks ray-query support. Clears GI history |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
@@ -77,6 +77,7 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--gi-off` | Non-GI fallback: unshadowed direct sun plus hemisphere ambient gradient (no GI accumulation; history is cleared) |
 | `--impostor-debug` | Draw the billboard debug view |
 | `--impostor-lit-debug` | Billboard debug view using rendered impostor normals and current sun shadows |
+| `--impostor-trace-debug` | Fullscreen water-style non-aligned impostor/GI trace debug view (`--impostor-gitrace-debug` is an alias) |
 | `--views26` | Use the classic 26-view impostor set (default is the tilted 34-view set) |
 | `--views16` | Use the Tammes 16-view impostor set |
 | `--views32` | Use the Tammes 32-view impostor set |
@@ -101,7 +102,7 @@ In both windowed and headless modes the trimesh test defaults to IX (all-imposto
 
 ## Impostor billboard debug view
 
-Press `V` in the window to cycle the view: mesh → impostor billboard debug → lit impostor billboard debug. In headless mode use `--impostor-debug` or `--impostor-lit-debug`.
+Press `V` in the window to cycle: mesh -> impostor billboard debug -> lit impostor billboard debug -> impostor trace debug. In headless mode use `--impostor-debug`, `--impostor-lit-debug`, or `--impostor-trace-debug`.
 
 ![Impostor billboard debug view](docs/impostor_billboards.png)
 
@@ -113,7 +114,8 @@ For every non-empty 8³ metacube the CPU builds one billboard quad lying in the 
 4. reconstructs the displaced point and writes `gl_FragDepth` so the billboards depth-sort against each other,
 5. in the first debug mode uses only simple view-axis lighting (no world DDA, terrain mesh, GI field, or actual-world shadows).
 
-The third view mode samples a rendered world-normal impostor atlas (the same 34 views; world-space normals encoded as `n*0.5+0.5` and compressed to BC1) at the displaced lookup. It lights with those per-texel normals using the current direct-sun shadow method — CSM when enabled, otherwise the current GI trace mode's shadow tracer, or exact DDA in the no-GI DDA-shadows mode — and does not enable or sample GI.
+The lit billboard mode samples a rendered world-normal impostor atlas (the same active view set; world-space normals encoded as `n*0.5+0.5` and compressed to BC1) at the displaced lookup. It lights with those per-texel normals using the current direct-sun shadow method — CSM when enabled, otherwise the current GI trace mode's shadow tracer, or exact DDA in the no-GI DDA-shadows mode — and does not enable or sample GI.
+The fourth mode is a fullscreen impostor/GI trace debug view rather than billboard sampling. Each camera ray uses the same non-aligned path as a water reflection: nearest-view `viewLookup(dir)`, `alignedHint=false` (reprojected impostor lookup), the same reflected-hit shading, and the `T` DDA debug switch. This exposes the actual impostor trace result seen by water-style secondary rays.
 
 The remaining cracks between neighboring billboards are inherent to this coarse 34-view, 32 × 32 impostor approximation. No conservative rasterization, dilation, or world expansion is used.
 
@@ -188,7 +190,7 @@ No ray-tracing hardware or RT extensions are used.
   - The result is projected into L1 SH (with the 4π measure factor), then blended into the probe with `alpha = 1 / (count + 1)` until the probe reaches 128 samples. Probes at 128 are skipped by `gi_update.comp`.
   - After blending, the L1 coefficients are constrained to keep the reconstructed radiance nonnegative: `|L1| <= L0 * Y0 / Y1`. An unconstrained L1 projection of a bright, localized patch develops a negative lobe (SH ringing), which shows up as a black ring around the patch and grows as the GI converges.
 - GI runs for a fixed **16 sweeps** (16 frames per sweep at 8 slices per frame). After the sixteenth sweep completes, the history copy and slice-update dispatches are skipped entirely. There is no convergence threshold or probe-statistics readback. A reset, lighting-mode change, or trace-type change restarts accumulation and updates.
-- While either billboard debug view (`V` / `--impostor-debug` / `--impostor-lit-debug`) is active, GI updates are paused. The plain debug mode also skips the CSM shadow pass; the lit debug mode runs the CSM shadow pass when CSM is enabled so its rendered normals receive the current sun shadows. GI state/history is frozen and resumes when the debug view is left.
+- While any impostor/billboard debug view (`V` / `--impostor-debug` / `--impostor-lit-debug` / `--impostor-trace-debug`) is active, GI updates are paused. The plain debug mode also skips the CSM shadow pass; the lit and trace debug modes run the CSM shadow pass when CSM is enabled so their rendered normals receive the current sun shadows. GI state/history is frozen and resumes when the debug view is left.
 - With GI on, terrain fragments add direct sun (ray-traced shadow, or CSM when `M`/`--csm` is enabled) plus the trilinearly interpolated indirect SH field. If the lookup has no valid in-bounds air probes (faces on or outside the world boundary), it falls back to the same hemisphere ambient gradient instead of black. Visible only after a few frames as the ping-pong sweeps through the world; `R` clears history.
 - With GI off there are two fallback modes. Both use a hemisphere ambient gradient (cool sky ambient on upward faces blending to warm ground bounce on downward faces) and skip GI lookups. **No GI, no shadows** (`--gi-off`, or `G` once from GI) leaves direct sun unshadowed. **No GI, DDA shadows** (`--dda-shadows`, or `G` again) shadows direct sun with exact voxel DDA instead of impostors. Leaving GI clears both ping-pong history sets, so returning to GI restarts accumulation from zero; the GI history stays cleared while cycling through the two no-GI modes.
 

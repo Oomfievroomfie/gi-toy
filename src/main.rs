@@ -30,6 +30,7 @@ HEADLESS OPTIONS:
   --gi-off                  Non-GI fallback: unshadowed sun plus hemisphere ambient
   --impostor-debug          Billboards showing each metacube's selected impostor view (debug view)
   --impostor-lit-debug      Billboards with impostor normals and current sun-shadow mode
+  --impostor-trace-debug    Fullscreen water-style non-aligned impostor/GI trace debug view
   --dda-debug               GI trace type DDA: pure voxel tracing for GI and sun shadows
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
   --raycast                 GI trace type Raycast: hardware ray queries over the opaque world mesh
@@ -52,7 +53,7 @@ WINDOW CONTROLS:
   Ctrl                Speed boost
   G                   Cycle lighting: GI -> no GI, no shadows -> no GI, DDA shadows
   R                   Reset GI history
-  V                   Cycle view: mesh -> impostor debug -> lit impostor debug
+  V                   Cycle view: mesh -> impostor debug -> lit impostor debug -> impostor trace debug
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
   B                   Cycle GI trace type: DDA -> I (hybrid) -> IX (all impostor), clears GI history
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
@@ -185,6 +186,10 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             }
             "--impostor-lit-debug" => {
                 billboard_mode = vk::BillboardMode::ImpostorLit;
+                saw_headless_only_option = true;
+            }
+            "--impostor-trace-debug" | "--impostor-gitrace-debug" => {
+                billboard_mode = vk::BillboardMode::ImpostorTrace;
                 saw_headless_only_option = true;
             }
             "--dda-shadows" => {
@@ -327,6 +332,9 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         vk::BillboardMode::Impostor => modes.push("impostor billboard debug view"),
         vk::BillboardMode::ImpostorLit => {
             modes.push("impostor billboard debug view + normals + shadows")
+        }
+        vk::BillboardMode::ImpostorTrace => {
+            modes.push("impostor/GI trace debug view (water-style non-aligned rays)")
         }
     }
     if csm_enabled {

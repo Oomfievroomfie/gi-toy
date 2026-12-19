@@ -87,6 +87,7 @@ impl AppState {
             BillboardMode::Normal => "mesh",
             BillboardMode::Impostor => "IMPOSTOR BILLBOARDS",
             BillboardMode::ImpostorLit => "IMPOSTOR BILLBOARDS + NORMALS + SHADOWS",
+            BillboardMode::ImpostorTrace => "IMPOSTOR TRACE DEBUG",
         };
         let trace = match lighting {
             LightingMode::Gi => self.renderer.trace_mode().label(),
@@ -339,6 +340,9 @@ impl ApplicationHandler for App {
                                         }
                                         BillboardMode::ImpostorLit => {
                                             "impostor billboards + rendered normals + current shadows"
+                                        }
+                                        BillboardMode::ImpostorTrace => {
+                                            "impostor trace debug (water-style non-aligned GI trace rays)"
                                         }
                                     }
                                 );

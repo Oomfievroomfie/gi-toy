@@ -58,6 +58,7 @@ fn main() {
         ("sky.frag", "sky_frag.spv"),
         ("billboard.vert", "billboard_vert.spv"),
         ("billboard.frag", "billboard_frag.spv"),
+        ("impostor_trace.frag", "impostor_trace_frag.spv"),
         ("world.vert", "world_vert.spv"),
         ("world.frag", "world_frag.spv"),
         ("tonemap.vert", "tonemap_vert.spv"),
@@ -177,6 +178,7 @@ fn main() {
         ("gi_update.comp", "gi_update_comp_ray.spv"),
         ("world.frag", "world_frag_ray.spv"),
         ("billboard.frag", "billboard_frag_ray.spv"),
+        ("impostor_trace.frag", "impostor_trace_frag_ray.spv"),
         ("tonemap.frag", "tonemap_frag_ray.spv"),
     ] {
         let input = shader_dir.join(src);
