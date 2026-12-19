@@ -21,10 +21,12 @@ void main() {
     if (any(greaterThanEqual(c, dims))) {
         return;
     }
-    int visRes = int(u.cube_dims.w) >> 1;
-    for (int vy = 0; vy < visRes; vy++) {
-        for (int vx = 0; vx < visRes; vx++) {
-            ivec3 mc = ivec3(c.x * visRes + vx, c.y * visRes + vy, c.z);
+    // The packed octahedral map is 8x4 per probe. Copy every texel: a
+    // square 4x4 loop leaves the right half of each probe un-copied, so the
+    // un-updated bins alternate between the two history sets and flicker.
+    for (int vy = 0; vy < GI_VIS_H; vy++) {
+        for (int vx = 0; vx < GI_VIS_W; vx++) {
+            ivec3 mc = ivec3(c.x * GI_VIS_W + vx, c.y * GI_VIS_H + vy, c.z);
             imageStore(giVisDst, mc, imageLoad(giVis, mc));
         }
     }
