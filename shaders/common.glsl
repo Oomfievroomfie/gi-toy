@@ -158,7 +158,7 @@ layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
 // Per-probe directional visibility moments. Each probe owns a 4x4 octahedral
 // map packed into the XY dimensions of the 3D image. RG holds mean distance
 // and mean squared hit distance for that direction bin.
-const int GI_VIS_RES = 8;
+const int GI_VIS_RES = 4;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
 #ifdef GI_VIS_DST_BINDING
 layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;

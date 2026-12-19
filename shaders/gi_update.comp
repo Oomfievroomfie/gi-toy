@@ -130,10 +130,10 @@ void main() {
     vec3 sx = vec3(0.0);
     vec3 sy = vec3(0.0);
     vec3 sz = vec3(0.0);
-    float visDepthSum[64];
-    float visDepth2Sum[64];
-    int visCount[64];
-    int visBins = int(u.cube_dims.w) << 3;
+    float visDepthSum[16];
+    float visDepth2Sum[16];
+    int visCount[16];
+    int visBins = int(u.cube_dims.w) << 1;
     for (int b = 0; b < visBins; b++) {
         visDepthSum[b] = 0.0;
         visDepth2Sum[b] = 0.0;
@@ -195,7 +195,7 @@ void main() {
         vec3 radiance;
         float rayDepth = GI_MAX_DIST;
         vec3 momentDir = dir;
-        if (!traceSceneHintJitter(
+        bool rayHit = traceSceneHintJitter(
             rayOrigin,
             dir,
             GI_MAX_DIST,
@@ -203,7 +203,8 @@ void main() {
             viewHint >= 0,
             destJitter,
             h
-        )) {
+        );
+        if (!rayHit) {
             radiance = skyRadiance(dir);
         } else {
             vec3 probeToHit = h.pos - probePos;
@@ -240,11 +241,13 @@ void main() {
         sx += radiance * (SH_C1 * dir.x * weight);
         sy += radiance * (SH_C1 * dir.y * weight);
         sz += radiance * (SH_C1 * dir.z * weight);
-        ivec2 visCell = giOctEncode(momentDir);
-        int visBin = visCell.y * GI_VIS_RES + visCell.x;
-        visDepthSum[visBin] += rayDepth;
-        visDepth2Sum[visBin] += rayDepth * rayDepth;
-        visCount[visBin] += 1;
+        if (rayHit) {
+            ivec2 visCell = giOctEncode(momentDir);
+            int visBin = visCell.y * GI_VIS_RES + visCell.x;
+            visDepthSum[visBin] += rayDepth;
+            visDepth2Sum[visBin] += rayDepth * rayDepth;
+            visCount[visBin] += 1;
+        }
     }
 
     vec4 o1 = imageLoad(gi1, c);

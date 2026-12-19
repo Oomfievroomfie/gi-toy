@@ -3028,8 +3028,8 @@ unsafe fn create_gi_resources(
         }
     }
     let moment_extent = vk::Extent3D {
-        width: (WX * 8) as u32,
-        height: (WY * 8) as u32,
+        width: (WX * 4) as u32,
+        height: (WY * 4) as u32,
         depth: WZ as u32,
     };
     let mut moments = [GI_EMPTY; 2];
@@ -4309,9 +4309,9 @@ unsafe fn create_render_assets(
         water.depth_view,
     );
     let gi_mib = (2.0 * 4.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
-    let vis_mib = (2.0 * 64.0 * WX as f64 * WY as f64 * WZ as f64 * 4.0) / (1024.0 * 1024.0);
+    let vis_mib = (2.0 * 16.0 * WX as f64 * WY as f64 * WZ as f64 * 4.0) / (1024.0 * 1024.0);
     println!(
-        "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), 8x8 octahedral visibility moments ({:.1} MiB), {} slices updated per frame, view-direction rays per probe per update",
+        "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), 4x4 octahedral visibility moments ({:.1} MiB), {} slices updated per frame, view-direction rays per probe per update",
         WX * WY * WZ, gi_mib, vis_mib, GI_SLICES_PER_FRAME
     );
     Ok(RenderAssets {
