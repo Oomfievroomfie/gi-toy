@@ -46,6 +46,10 @@ const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const GI_WX: i32 = WX / 2;
 const GI_WY: i32 = WY / 2;
 const GI_WZ: i32 = WZ / 2;
+/// Directional visibility moments per probe: 16x8 gives four times the
+/// 8x4 half-grid experiment's texel count. Each pole has an 8x8 hemisphere.
+const GI_VIS_W: i32 = 16;
+const GI_VIS_H: i32 = 8;
 /// Number of z slices written per frame while building the next generation.
 /// A sweep reads a frozen source field and swaps generations only when all
 /// slices are complete, so spreading the work does not mix generations.
@@ -3049,8 +3053,8 @@ unsafe fn create_gi_resources(
         }
     }
     let moment_extent = vk::Extent3D {
-        width: (GI_WX * 8) as u32,
-        height: (GI_WY * 4) as u32,
+        width: (GI_WX * GI_VIS_W) as u32,
+        height: (GI_WY * GI_VIS_H) as u32,
         depth: GI_WZ as u32,
     };
     let mut moments = [GI_EMPTY; 2];
@@ -4409,11 +4413,22 @@ unsafe fn create_render_assets(
         water.depth_view,
     );
     let gi_mib = (2.0 * 8.0 * GI_WX as f64 * GI_WY as f64 * GI_WZ as f64 * 8.0) / (1024.0 * 1024.0);
-    let vis_mib =
-        (2.0 * 32.0 * GI_WX as f64 * GI_WY as f64 * GI_WZ as f64 * 4.0) / (1024.0 * 1024.0);
+    let vis_mib = (2.0
+        * GI_VIS_W as f64
+        * GI_VIS_H as f64
+        * GI_WX as f64
+        * GI_WY as f64
+        * GI_WZ as f64
+        * 4.0)
+        / (1024.0 * 1024.0);
     println!(
-        "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 packed images each, {:.1} MiB), 8x4 2:1-packed octahedral visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
-        GI_WX * GI_WY * GI_WZ, gi_mib, vis_mib, GI_SLICES_PER_FRAME
+        "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 packed images each, {:.1} MiB), {}x{} 2:1-packed octahedral visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
+        GI_WX * GI_WY * GI_WZ,
+        gi_mib,
+        GI_VIS_W,
+        GI_VIS_H,
+        vis_mib,
+        GI_SLICES_PER_FRAME
     );
     Ok(RenderAssets {
         pool,
