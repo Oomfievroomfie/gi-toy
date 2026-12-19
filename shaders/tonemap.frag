@@ -134,6 +134,8 @@ vec3 sampleGiS0(vec3 p) {
         | (f.z >= 0.5 ? 4 : 0);
     vec3 a0 = vec3(0.0);
     float wsum = 0.0;
+    float fallbackW = -1.0;
+    vec3 fallbackA0 = vec3(0.0);
     for (int dz = 0; dz < 2; dz++) {
         for (int dy = 0; dy < 2; dy++) {
             for (int dx = 0; dx < 2; dx++) {
@@ -145,12 +147,16 @@ vec3 sampleGiS0(vec3 p) {
                     continue;
                 }
                 int corner = dx | (dy << 1) | (dz << 2);
-                if (!probeInterpolationAllowed(p, base, octant, corner)) {
-                    continue;
-                }
                 vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
                 float w = wv.x * wv.y * wv.z;
                 if (w <= 0.0) {
+                    continue;
+                }
+                if (w > fallbackW) {
+                    fallbackW = w;
+                    fallbackA0 = imageLoad(gi0, cell).rgb;
+                }
+                if (!probeInterpolationAllowed(p, base, octant, corner)) {
                     continue;
                 }
                 a0 += imageLoad(gi0, cell).rgb * w;
@@ -159,6 +165,9 @@ vec3 sampleGiS0(vec3 p) {
         }
     }
     if (wsum <= 1e-6) {
+        if (fallbackW >= 0.0) {
+            return fallbackA0 * SH_C0;
+        }
         return hemisphereAmbient(vec3(0.0, 1.0, 0.0));
     }
     return a0 / wsum * SH_C0;

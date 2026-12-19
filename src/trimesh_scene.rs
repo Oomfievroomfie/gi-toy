@@ -108,9 +108,9 @@ fn add_box_probe_blocker(blockers: &mut Vec<ProbeBlocker>, center: Vec3, half: V
     }
 }
 
-fn probe_blocker_cut(sample: Vec3, probe: Vec3, blocker: &ProbeBlocker) -> f32 {
-    let ds = (sample - blocker.center).dot(blocker.normal);
-    let dp = (probe - blocker.center).dot(blocker.normal);
+fn probe_blocker_cut(a: Vec3, b: Vec3, blocker: &ProbeBlocker) -> f32 {
+    let ds = (a - blocker.center).dot(blocker.normal);
+    let dp = (b - blocker.center).dot(blocker.normal);
     if (ds >= 0.0) == (dp >= 0.0) {
         return 0.0;
     }
@@ -118,20 +118,20 @@ fn probe_blocker_cut(sample: Vec3, probe: Vec3, blocker: &ProbeBlocker) -> f32 {
     if t <= 0.0 || t >= 1.0 {
         return 0.0;
     }
-    let hit = sample.lerp(probe, t) - blocker.center;
+    let hit = a.lerp(b, t) - blocker.center;
     if hit.dot(blocker.u).abs() <= blocker.half_u + 1e-4
         && hit.dot(blocker.v).abs() <= blocker.half_v + 1e-4
     {
-        1.0 - t
+        t
     } else {
         0.0
     }
 }
 
-/// One scalar cut position per octant corner of each GI interpolation cell.
-/// Zero means no cut. Otherwise the value is the fraction from the corner
-/// probe toward the octant sample at which the first blocker stops the
-/// interpolation.
+/// Scalar cut positions per GI interpolation cell: eight cut stars from each
+/// corner node to the other seven corner nodes. Zero means no cut; otherwise
+/// it is the fraction from the first node toward the second where a blocker
+/// is hit.
 fn build_probe_interpolation_cuts(blockers: &[ProbeBlocker]) -> Vec<f32> {
     let cells = (WX * WY * WZ) as usize;
     let mut cuts = vec![0.0f32; cells * 64];
@@ -150,23 +150,22 @@ fn build_probe_interpolation_cuts(blockers: &[ProbeBlocker]) -> Vec<f32> {
                 for bx in x0..=x1 {
                     let base = Vec3::new(bx as f32, by as f32, bz as f32);
                     let cell_index = (bx + WX * (by + WY * bz)) as usize;
-                    for octant in 0..8usize {
-                        let sample = base
-                            + Vec3::new(
-                                if octant & 1 != 0 { 1.25 } else { 0.75 },
-                                if octant & 2 != 0 { 1.25 } else { 0.75 },
-                                if octant & 4 != 0 { 1.25 } else { 0.75 },
-                            );
+                    let node_pos = |node: usize| {
+                        base + Vec3::new(
+                            if node & 1 != 0 { 1.5 } else { 0.5 },
+                            if node & 2 != 0 { 1.5 } else { 0.5 },
+                            if node & 4 != 0 { 1.5 } else { 0.5 },
+                        )
+                    };
+                    for node in 0..8usize {
+                        let pa = node_pos(node);
                         for corner in 0..8usize {
-                            let probe = base
-                                + Vec3::new(
-                                    ((corner & 1) as f32) + 0.5,
-                                    (((corner >> 1) & 1) as f32) + 0.5,
-                                    (((corner >> 2) & 1) as f32) + 0.5,
-                                );
-                            let cut = probe_blocker_cut(sample, probe, blocker);
+                            if corner == node {
+                                continue;
+                            }
+                            let cut = probe_blocker_cut(pa, node_pos(corner), blocker);
                             if cut > 0.0 {
-                                let index = cell_index * 64 + octant * 8 + corner;
+                                let index = cell_index * 64 + node * 8 + corner;
                                 if cuts[index] == 0.0 || cut < cuts[index] {
                                     cuts[index] = cut;
                                 }
@@ -1670,6 +1669,7 @@ fn push_house(
                 log,
                 log,
             );
+            add_box_probe_blocker(blockers, p, Vec3::new(0.14, wall_h * 0.5 + 0.05, 0.14), yaw);
         }
     }
     // Two front windows and a timber lintel over the open doorway.

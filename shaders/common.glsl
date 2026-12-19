@@ -175,11 +175,11 @@ int chunkNonEmpty(ivec3 c) {
     return int(u_voxels.voxel_words[base + index] & 1u);
 }
 
-// Per-interpolation-cell directional cuts are appended after the chunk flags
-// in the voxel SSBO as f32 bit patterns: 8 octants x 8 corner probes per cell.
-// Zero means no cut; otherwise the value is the fraction from the corner probe
-// toward the octant sample where interpolation stops.
-float probeInterpolationCut(ivec3 base, int octant, int corner) {
+// Per-cell scalar cuts appended after the chunk flags as f32 bit patterns.
+// There are eight node-pair cut stars (near node x target corner). Zero means
+// no cut; otherwise the value is the fraction from the first node toward the
+// second where a blocker is first encountered.
+float probeInterpolationCutSlot(ivec3 base, int slot) {
     ivec3 dims = u.dims.xyz;
     if (any(lessThan(base, ivec3(0))) || any(greaterThanEqual(base, dims))) {
         return 0.0;
@@ -187,39 +187,90 @@ float probeInterpolationCut(ivec3 base, int octant, int corner) {
     uint cellIndex = uint(base.x + dims.x * (base.y + dims.y * base.z));
     uint cutBase = uint(dims.x * dims.y * dims.z) >> 2;
     cutBase += uint(u.cube_dims.x * u.cube_dims.y * u.cube_dims.z);
-    uint index = cutBase + cellIndex * 64u + uint(octant * 8 + corner);
-    return uintBitsToFloat(u_voxels.voxel_words[index]);
+    return uintBitsToFloat(u_voxels.voxel_words[cutBase + cellIndex * 64u + uint(slot)]);
 }
 
-// A corner remains usable while the interpolation position has not passed the
-// cut point on the corner-probe -> octant-sample segment. A zero cut means the
-// whole segment is open. This moves the old 0.5 hard switch to the actual
-// blocker intersection instead of snapping it at an octant boundary.
+float probeInterpolationCut(ivec3 base, int node, int corner) {
+    return probeInterpolationCutSlot(base, node * 8 + corner);
+}
+
+vec3 probeInterpolationNode(ivec3 base, int node) {
+    return vec3(base)
+        + vec3(
+            (node & 1) != 0 ? 1.5 : 0.5,
+            (node & 2) != 0 ? 1.5 : 0.5,
+            (node & 4) != 0 ? 1.5 : 0.5
+        );
+}
+
+bool probeInterpolationPlaneAtNode(ivec3 base, int node, out vec4 plane) {
+    plane = vec4(0.0);
+    vec3 nearNode = probeInterpolationNode(base, node);
+    mat3 normalMatrix = mat3(0.0);
+    vec3 rhs = vec3(0.0);
+    int count = 0;
+    for (int corner = 0; corner < 8; corner++) {
+        float cut = probeInterpolationCut(base, node, corner);
+        if (cut > 0.0 && cut < 1.0) {
+            vec3 direction = probeInterpolationNode(base, corner) - nearNode;
+            normalMatrix += outerProduct(direction, direction);
+            rhs += direction / cut;
+            count++;
+        }
+    }
+    if (count < 3 || abs(determinant(normalMatrix)) < 1e-6) {
+        return false;
+    }
+    vec3 m = inverse(normalMatrix) * rhs;
+    plane = vec4(m, 1.0 + dot(m, nearNode));
+    return true;
+}
+
+bool probeInterpolationPlane(ivec3 base, int octant, out vec4 plane) {
+    return probeInterpolationPlaneAtNode(base, octant, plane);
+}
+
+bool probeInterpolationSameSide(
+    vec4 plane,
+    vec3 p,
+    ivec3 base,
+    int corner
+) {
+    vec3 cornerNode = probeInterpolationNode(base, corner);
+    bool pointSide = dot(plane.xyz, p) > plane.w;
+    bool cornerSide = dot(plane.xyz, cornerNode) > plane.w;
+    return pointSide == cornerSide;
+}
+
 bool probeInterpolationAllowed(
     vec3 p,
     ivec3 base,
     int octant,
     int corner
 ) {
-    float cut = probeInterpolationCut(base, octant, corner);
-    if (cut <= 0.0) {
-        return true;
+    vec4 plane;
+    if (probeInterpolationPlane(base, octant, plane)) {
+        if (!probeInterpolationSameSide(plane, p, base, corner)) {
+            return false;
+        }
+        float cut = probeInterpolationCut(base, octant, corner);
+        if (cut <= 0.0) {
+            return true;
+        }
+        vec3 nearCorner = probeInterpolationNode(base, octant);
+        vec3 cornerNode = probeInterpolationNode(base, corner);
+        vec3 path = cornerNode - nearCorner;
+        vec3 delta = p - nearCorner;
+        float progress = 1.0;
+        for (int axis = 0; axis < 3; axis++) {
+            if (abs(path[axis]) > 1e-5) {
+                progress = min(progress, delta[axis] / path[axis]);
+            }
+        }
+        return progress >= cut;
     }
-    vec3 probe = vec3(base)
-        + vec3(
-            float(corner & 1),
-            float((corner >> 1) & 1),
-            float((corner >> 2) & 1)
-        ) + 0.5;
-    vec3 octantSample = vec3(base)
-        + vec3(
-            (octant & 1) != 0 ? 1.25 : 0.75,
-            (octant & 2) != 0 ? 1.25 : 0.75,
-            (octant & 4) != 0 ? 1.25 : 0.75
-        );
-    vec3 path = octantSample - probe;
-    float progress = dot(p - probe, path) / dot(path, path);
-    return progress <= cut;
+    // Not enough cuts to identify a plane: keep the conservative binary gate.
+    return probeInterpolationCut(base, octant, corner) <= 0.0;
 }
 
 // Texture array layer for a block and face index (+X,-X,+Y,-Y,+Z,-Z).
@@ -901,6 +952,11 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
     vec3 ay = vec3(0.0);
     vec3 az = vec3(0.0);
     float wsum = 0.0;
+    float fallbackW = -1.0;
+    vec3 fallbackA0 = vec3(0.0);
+    vec3 fallbackAx = vec3(0.0);
+    vec3 fallbackAy = vec3(0.0);
+    vec3 fallbackAz = vec3(0.0);
 
     for (int dz = 0; dz < 2; dz++) {
         for (int dy = 0; dy < 2; dy++) {
@@ -913,12 +969,19 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
                     continue;
                 }
                 int corner = dx | (dy << 1) | (dz << 2);
-                if (!probeInterpolationAllowed(p, base, octant, corner)) {
-                    continue;
-                }
                 vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
                 float w = wv.x * wv.y * wv.z;
                 if (w <= 0.0) {
+                    continue;
+                }
+                if (w > fallbackW) {
+                    fallbackW = w;
+                    fallbackA0 = imageLoad(gi0, cell).rgb;
+                    fallbackAx = imageLoad(gi1, cell).rgb;
+                    fallbackAy = imageLoad(gi2, cell).rgb;
+                    fallbackAz = imageLoad(gi3, cell).rgb;
+                }
+                if (!probeInterpolationAllowed(p, base, octant, corner)) {
                     continue;
                 }
                 a0 += imageLoad(gi0, cell).rgb * w;
@@ -930,6 +993,10 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
         }
     }
     if (wsum <= 1e-6) {
+        if (fallbackW >= 0.0) {
+            return fallbackA0 * SH_C0
+                + (fallbackAx * n.x + fallbackAy * n.y + fallbackAz * n.z) * SH_IRR1;
+        }
         // No in-bounds air probes around this point (for example, a face on
         // or beyond the edge of the GI grid). Use the same hemisphere ambient
         // fallback as non-GI shading instead of returning black.
