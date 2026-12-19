@@ -224,14 +224,6 @@ void main() {
             destJitter,
             h
         );
-        if (rayHit && traceType == 3 && h.backface) {
-            // An unculled ray query from an interior probe exits solid
-            // geometry through a back face. Reject this ray's radiance and
-            // depth sample: do not turn the exit surface into a sunlit
-            // emitter. Other rays still integrate normally, and the
-            // visibility-weighted transfers handle any surviving bias.
-            continue;
-        }
         acceptedRays++;
         if (!rayHit) {
             radiance = skyRadiance(dir);

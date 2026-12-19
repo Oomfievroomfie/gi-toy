@@ -269,8 +269,7 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     // Do not let an under-sampled moment map act as a hard occluder. Shrink
     // its visibility toward 1 in proportion to the probe's observed ray
     // coverage; fully covered probes keep the unmodified Chebyshev result.
-    float coverage = clamp(imageLoad(gi1, cell).a, 0.0, 1.0);
-    return mix(1.0, visibility, coverage);
+    return visibility;
 }
 
 struct Hit {
