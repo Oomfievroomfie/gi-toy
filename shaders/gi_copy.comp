@@ -1,11 +1,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Copies the current GI history into the ping-pong target. Only the slices
-// updated this frame are changed afterwards.
+// Copies the current GI history into the ping-pong target. Solid probe cells
+// are cleared. Only the slices updated this frame are changed afterwards.
 
-#define GI_VIS_BINDING 15
-#define GI_VIS_DST_BINDING 16
 #include "common.glsl"
 
 layout(set = 0, binding = 6, rgba16f) uniform image3D dst0;
@@ -21,12 +19,12 @@ void main() {
     if (any(greaterThanEqual(c, dims))) {
         return;
     }
-    int visRes = int(u.cube_dims.w) >> 1;
-    for (int vy = 0; vy < visRes; vy++) {
-        for (int vx = 0; vx < visRes; vx++) {
-            ivec3 mc = ivec3(c.x * visRes + vx, c.y * visRes + vy, c.z);
-            imageStore(giVisDst, mc, imageLoad(giVis, mc));
-        }
+    if (voxelAt(c) != 0) {
+        imageStore(dst0, c, vec4(0.0));
+        imageStore(dst1, c, vec4(0.0));
+        imageStore(dst2, c, vec4(0.0));
+        imageStore(dst3, c, vec4(0.0));
+        return;
     }
     imageStore(dst0, c, imageLoad(gi0, c));
     imageStore(dst1, c, imageLoad(gi1, c));

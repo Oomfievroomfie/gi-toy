@@ -106,7 +106,8 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
 
 // L0-only probe lookup for participating water media. This mirrors the air
 // probe interpolation in sampleGiBounce but ignores the directional L1 term:
-// fog in-scatter is isotropic and only needs the zeroth-order radiance.
+// fog in-scatter is isotropic and only needs the zeroth-order radiance. The
+// visibility test is the same direct probe-to-point occlusion trace.
 vec3 sampleGiS0(vec3 p) {
     vec3 q = p - 0.5;
     ivec3 base = ivec3(floor(q));
@@ -168,7 +169,19 @@ vec3 sampleGiS0(vec3 p) {
             fallbackW = w;
             fallbackA0 = g0.rgb;
         }
-        w *= giProbeVisibility(cell, p);
+        vec3 toProbe = vec3(cell) + 0.5 - p;
+        float probeDist = length(toProbe);
+        Hit blocker;
+        if (probeDist > 1e-4 && traceSceneHint(
+            p,
+            toProbe / probeDist,
+            probeDist - 0.01,
+            -1,
+            false,
+            blocker
+        )) {
+            w = 0.0;
+        }
         if (w <= 0.0) {
             continue;
         }

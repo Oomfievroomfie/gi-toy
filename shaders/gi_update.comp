@@ -9,8 +9,6 @@
 // The previous frame's probe field is bound as gi0..gi3 (see common.glsl); the
 // updated field is written to dst0..dst3.
 
-#define GI_VIS_BINDING 15
-#define GI_VIS_DST_BINDING 16
 #include "common.glsl"
 
 layout(set = 0, binding = 6, rgba16f) uniform image3D dst0;
@@ -130,15 +128,6 @@ void main() {
     vec3 sx = vec3(0.0);
     vec3 sy = vec3(0.0);
     vec3 sz = vec3(0.0);
-    float visDepthSum[32];
-    float visDepth2Sum[32];
-    float visWeight[32];
-    int visBins = int(u.cube_dims.w) << 2;
-    for (int b = 0; b < visBins; b++) {
-        visDepthSum[b] = 0.0;
-        visDepth2Sum[b] = 0.0;
-        visWeight[b] = 0.0;
-    }
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
@@ -193,9 +182,7 @@ void main() {
         }
         Hit h;
         vec3 radiance;
-        float rayDepth = GI_MAX_DIST;
-        vec3 momentDir = dir;
-        bool rayHit = traceSceneHintJitter(
+        if (!traceSceneHintJitter(
             rayOrigin,
             dir,
             GI_MAX_DIST,
@@ -203,15 +190,9 @@ void main() {
             viewHint >= 0,
             destJitter,
             h
-        );
-        if (!rayHit) {
+        )) {
             radiance = skyRadiance(dir);
         } else {
-            vec3 probeToHit = h.pos - probePos;
-            rayDepth = clamp(length(probeToHit), 0.0, GI_MAX_DIST);
-            if (rayDepth > 1e-5) {
-                momentDir = probeToHit / rayDepth;
-            }
             vec3 n = h.normal;
             ndlSun = max(dot(n, sunDir), 0.0);
             float visibility = 1.0;
@@ -241,30 +222,6 @@ void main() {
         sx += radiance * (SH_C1 * dir.x * weight);
         sy += radiance * (SH_C1 * dir.y * weight);
         sz += radiance * (SH_C1 * dir.z * weight);
-        if (rayHit) {
-            // Bilinear/triangle-weighted splat over the four neighboring
-            // texels. Route seam-crossing taps to the matching texel of the
-            // other hemisphere instead of clamping them onto a different
-            // equator arc.
-            vec2 uv = giVisibilityUV(momentDir);
-            vec2 tc = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
-            ivec2 lo = ivec2(floor(tc));
-            vec2 frac = tc - vec2(lo);
-            for (int oy = 0; oy < 2; oy++) {
-                float wy = oy == 0 ? 1.0 - frac.y : frac.y;
-                for (int ox = 0; ox < 2; ox++) {
-                    float wts = (ox == 0 ? 1.0 - frac.x : frac.x) * wy;
-                    if (wts <= 0.0) {
-                        continue;
-                    }
-                    ivec2 tile = giVisibilityWrap(lo + ivec2(ox, oy));
-                    int bin = tile.y * GI_VIS_W + tile.x;
-                    visDepthSum[bin] += rayDepth * wts;
-                    visDepth2Sum[bin] += rayDepth * rayDepth * wts;
-                    visWeight[bin] += wts;
-                }
-            }
-        }
     }
 
     vec4 o1 = imageLoad(gi1, c);
@@ -278,28 +235,6 @@ void main() {
     vec3 r1 = mix(o1.rgb, sx, alpha);
     vec3 r2 = mix(o2.rgb, sy, alpha);
     vec3 r3 = mix(o3.rgb, sz, alpha);
-    vec2 frameMoments[32];
-    for (int b = 0; b < visBins; b++) {
-        frameMoments[b] = visWeight[b] > 1e-5
-            ? vec2(visDepthSum[b], visDepth2Sum[b]) / visWeight[b]
-            : vec2(0.0);
-    }
-    for (int b = 0; b < visBins; b++) {
-        ivec2 tile = ivec2(b % GI_VIS_W, b / GI_VIS_W);
-        vec2 newMoments = frameMoments[b];
-        if (visWeight[b] <= 1e-5) {
-            continue;
-        }
-        ivec3 coord = ivec3(
-            c.x * GI_VIS_W + tile.x,
-            c.y * GI_VIS_H + tile.y,
-            c.z
-        );
-        vec2 oldMoments = imageLoad(giVis, coord).rg;
-        vec2 moments = mix(oldMoments, newMoments, alpha);
-        moments.y = max(moments.y, moments.x * moments.x);
-        imageStore(giVisDst, coord, vec4(moments, 0.0, 0.0));
-    }
     // L1 SH does not preserve nonnegativity: for radiance
     // L(d) = r0*Y0 + SH_C1*dot(r1,r2,r3,d), a large first-order lobe can make
     // L(d), and therefore irradiance on some normals, negative (SH ringing).
