@@ -1137,6 +1137,71 @@ void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
     }
 }
 
+// Last-resort coverage for the staggered half grid. Sparse Delaunay cells can
+// have every contributing probe inside solid geometry. That is a coverage hole
+// in the probe lattice, not a zero-irradiance sample: flat display ambient in
+// that hole produced hard wall-sized triangles in final shading. Find the
+// nearest valid probe (at most two coarse lattice cells away in every axis)
+// and use its reconstructed radiance instead.
+bool giNearestValidProbe(vec3 p, out ivec3 bestCell) {
+    vec3 g = p / GI_SPACING + vec3(0.25);
+    ivec3 center = ivec3(floor(g));
+    ivec3 dims = giDims();
+    // Search outward in Chebyshev shells and stop at the first shell with any
+    // valid probe. Most holes are bordered immediately; this avoids testing
+    // the full 5x5x5 neighbourhood for every fallback pixel.
+    for (int radius = 1; radius <= 2; radius++) {
+        float bestDist2 = 1e30;
+        bool found = false;
+        for (int dz = -radius; dz <= radius; dz++) {
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dx = -radius; dx <= radius; dx++) {
+                    if (max(abs(dx), max(abs(dy), abs(dz))) != radius) {
+                        continue;
+                    }
+                    ivec3 cell = center + ivec3(dx, dy, dz);
+                    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
+                        continue;
+                    }
+                    if (imageLoad(gi0, cell).a <= 0.0) {
+                        continue;
+                    }
+                    vec3 delta = giProbePosition(cell) - p;
+                    float dist2 = dot(delta, delta);
+                    if (dist2 < bestDist2) {
+                        bestDist2 = dist2;
+                        bestCell = cell;
+                        found = true;
+                    }
+                }
+            }
+        }
+        if (found) {
+            return true;
+        }
+    }
+    return false;
+}
+
+vec3 giProbeRadiance(ivec3 cell, vec3 n) {
+    vec4 g0 = imageLoad(gi0, cell);
+    vec4 g1 = imageLoad(gi1, cell);
+    vec4 g2 = imageLoad(gi2, cell);
+    vec4 g3 = imageLoad(gi3, cell);
+    vec4 g4 = imageLoad(gi4, cell);
+    vec3 c8 = vec3(g2.a, g3.a, g4.a);
+    float x = n.x;
+    float y = n.y;
+    float z = n.z;
+    vec3 result = g0.rgb * SH_C0 + (g1.rgb * x + g2.rgb * y + g3.rgb * z) * SH_IRR1;
+    vec3 l2 = g4.rgb * (1.09254843 * x * y)
+            + imageLoad(gi5, cell).rgb * (1.09254843 * y * z)
+            + imageLoad(gi6, cell).rgb * (0.315391565 * (3.0 * z * z - 1.0))
+            + imageLoad(gi7, cell).rgb * (1.09254843 * x * z)
+            + c8 * (0.546274215 * (x * x - y * y));
+    return result + l2 * 0.25;
+}
+
 // Weighted lookup of the incident-radiance SH probe field. Invalid/solid
 // probe cells are skipped; the remaining air probes are renormalized.
 vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
@@ -1245,6 +1310,10 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         // every sweep, so they can never converge to zero.
         return vec3(0.0);
 #endif
+        ivec3 fallbackCell;
+        if (giNearestValidProbe(p, fallbackCell)) {
+            return giProbeRadiance(fallbackCell, n);
+        }
         return hemisphereAmbient(n);
     }
     c0 /= wsum; c1 /= wsum; c2 /= wsum; c3 /= wsum; c4 /= wsum;
