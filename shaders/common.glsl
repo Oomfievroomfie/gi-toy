@@ -156,8 +156,9 @@ layout(set = 0, binding = SH2_BINDING, rgba16f) uniform image3D gi2;
 layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
 
 // Per-probe directional visibility moments on an 8x4 2:1-packed octahedral
-// map: a 4x4 square for each hemisphere, side by side. Each hemisphere's
-// octahedral diamond is rotated 45 degrees to fill its square.
+// map. The positive and negative hemispheres each occupy one 4x4 square, with
+// their poles at the square centres and the equator on the square perimeter.
+// The shared edge of the two squares is the +X/+Z equator arc.
 const int GI_VIS_W = 8;
 const int GI_VIS_H = 4;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
@@ -168,13 +169,61 @@ layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;
 vec2 giVisibilityUV(vec3 dir) {
     float invL1 = 1.0 / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
     vec2 p = vec2(dir.x, dir.z) * invL1;
-    float upper = dir.y >= 0.0 ? 1.0 : 0.0;
-    if (upper < 0.5) {
-        p = (1.0 - abs(p.yx)) * sign(p);
+    if (dir.y >= 0.0) {
+        // Upper hemisphere: its octahedral diamond rotated 45 degrees fills
+        // the first square.
+        vec2 q = vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
+        return vec2(q.x * 0.5, q.y);
     }
+
+    // Lower hemisphere: fold to the four corners and rotate. Its four
+    // outside triangles are then packed into the second square (left, top,
+    // bottom and right quadrants respectively); their common apex is the
+    // negative pole.
+    vec2 signNotZero = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    p = (1.0 - abs(p.yx)) * signNotZero;
     vec2 q = vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
-    q.x = q.x * 0.5 + upper * 0.5;
-    return q;
+    vec2 r;
+    if (p.x >= 0.0 && p.y >= 0.0) {
+        r = q;
+    } else if (p.x >= 0.0) {
+        r = vec2(q.x + 1.0, 2.0 - q.y);
+    } else if (p.y >= 0.0) {
+        r = vec2(q.x + 1.0, -q.y);
+    } else {
+        r = vec2(q.x + 2.0, q.y);
+    }
+    return vec2(r.x * 0.5, r.y);
+}
+
+// Both hemisphere squares represent their equator on all four sides, with the
+// same parameter direction along each side. Across the top or bottom, the
+// other hemisphere is therefore the same x shifted by half the atlas width.
+// The outer left/right edges are one more copy of the same equator arc and
+// wrap periodically.
+ivec2 giVisibilityWrap(ivec2 t) {
+    if (t.x < 0) t.x += GI_VIS_W;
+    if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
+    if (t.y < 0) {
+        t.y = 0;
+        t.x += GI_VIS_W / 2;
+        if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
+    } else if (t.y >= GI_VIS_H) {
+        t.y = GI_VIS_H - 1;
+        t.x += GI_VIS_W / 2;
+        if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
+    }
+    return t;
+}
+
+float giChebyshevVisibility(vec2 moments, float dist) {
+    float mean = moments.x;
+    if (mean <= 0.0) return 1.0;
+    float variance = max(moments.y - mean * mean, 1e-4);
+    float deltaDepth = dist - mean;
+    if (deltaDepth <= 0.0) return 1.0;
+    float cheb = variance / (variance + deltaDepth * deltaDepth);
+    return cheb * cheb * cheb * cheb;
 }
 
 float giProbeVisibility(ivec3 cell, vec3 point) {
@@ -184,22 +233,21 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     vec2 uv = giVisibilityUV(delta / dist);
     vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
     ivec2 lo = ivec2(floor(texel));
-    vec2 blend = texel - vec2(lo);
     ivec3 origin = ivec3(cell.x * GI_VIS_W, cell.y * GI_VIS_H, cell.z);
-    ivec2 a = clamp(lo, ivec2(0), ivec2(GI_VIS_W - 1, GI_VIS_H - 1));
-    ivec2 b = clamp(lo + ivec2(1), ivec2(0), ivec2(GI_VIS_W - 1, GI_VIS_H - 1));
-    vec2 m00 = imageLoad(giVis, origin + ivec3(a.x, a.y, 0)).rg;
-    vec2 m10 = imageLoad(giVis, origin + ivec3(b.x, a.y, 0)).rg;
-    vec2 m01 = imageLoad(giVis, origin + ivec3(a.x, b.y, 0)).rg;
-    vec2 m11 = imageLoad(giVis, origin + ivec3(b.x, b.y, 0)).rg;
-    vec2 moments = mix(mix(m00, m10, blend.x), mix(m01, m11, blend.x), blend.y);
-    float mean = moments.x;
-    if (mean <= 0.0) return 1.0;
-    float variance = max(moments.y - mean * mean, 1e-4);
-    float deltaDepth = dist - mean;
-    if (deltaDepth <= 0.0) return 1.0;
-    float cheb = variance / (variance + deltaDepth * deltaDepth);
-    return cheb * cheb * cheb * cheb;
+    vec2 m00 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo), 0)).rg;
+    vec2 m10 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rg;
+    vec2 m01 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rg;
+    vec2 m11 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rg;
+    // The moments are nonlinear visibility data. Interpolating the moments
+    // themselves makes the variance of two different depth layers (a near
+    // occluder and the far surface) dominate the Chebyshev bound, which
+    // brightens occluded probes at every silhouette. Bound each texel first;
+    // the minimum is the conservative visibility shared by the interpolation
+    // footprint, so a probe with one occluded neighbour cannot leak light.
+    return min(
+        min(giChebyshevVisibility(m00, dist), giChebyshevVisibility(m10, dist)),
+        min(giChebyshevVisibility(m01, dist), giChebyshevVisibility(m11, dist))
+    );
 }
 
 struct Hit {
@@ -978,6 +1026,12 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         }
         if (useVisibility) {
             w *= giProbeVisibility(cell, p);
+            // DDGI's orientation weight rejects probes on the far side of
+            // the surface even where the depth-moment bound cannot prove
+            // occlusion. The lookup point is biased out along the normal.
+            vec3 surfacePoint = p - n * 0.75;
+            vec3 toProbe = vec3(cell) + 0.5 - surfacePoint;
+            w *= max(dot(n, normalize(toProbe)), 0.0);
             if (w <= 0.0) {
                 continue;
             }

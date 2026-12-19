@@ -242,22 +242,23 @@ void main() {
         sy += radiance * (SH_C1 * dir.y * weight);
         sz += radiance * (SH_C1 * dir.z * weight);
         if (rayHit) {
-            // Triangle-weighted equirectangular splat: distribute the depth
-            // sample over the four neighboring longitude/latitude texels.
+            // Bilinear/triangle-weighted splat over the four neighboring
+            // texels. Route seam-crossing taps to the matching texel of the
+            // other hemisphere instead of clamping them onto a different
+            // equator arc.
             vec2 uv = giVisibilityUV(momentDir);
             vec2 tc = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
             ivec2 lo = ivec2(floor(tc));
             vec2 frac = tc - vec2(lo);
-            for (int oy = 0; oy < int(u.cube_dims.w) >> 2; oy++) {
-                int tileY = clamp(lo.y + oy, 0, GI_VIS_H - 1);
+            for (int oy = 0; oy < 2; oy++) {
                 float wy = oy == 0 ? 1.0 - frac.y : frac.y;
-                for (int ox = 0; ox < int(u.cube_dims.w) >> 2; ox++) {
-                    int tileX = clamp(lo.x + ox, 0, GI_VIS_W - 1);
+                for (int ox = 0; ox < 2; ox++) {
                     float wts = (ox == 0 ? 1.0 - frac.x : frac.x) * wy;
                     if (wts <= 0.0) {
                         continue;
                     }
-                    int bin = tileY * GI_VIS_W + tileX;
+                    ivec2 tile = giVisibilityWrap(lo + ivec2(ox, oy));
+                    int bin = tile.y * GI_VIS_W + tile.x;
                     visDepthSum[bin] += rayDepth * wts;
                     visDepth2Sum[bin] += rayDepth * rayDepth * wts;
                     visWeight[bin] += wts;
