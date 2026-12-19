@@ -1647,7 +1647,6 @@ unsafe fn create_scene_resources(
     world: &World,
     atlas: &[u8],
     world_mesh: &[WorldVertex],
-    gi_cuts: &[f32],
 ) -> Result<SceneResources, String> {
     let ubo_size = size_of::<SceneUbo>() as u64;
     let mut scene_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
@@ -1784,14 +1783,6 @@ unsafe fn create_scene_resources(
         }
     }
     voxel_words.extend_from_slice(&chunk_flags);
-    if gi_cuts.len() != (WX * WY * WZ) as usize * 64 {
-        return Err(format!(
-            "GI interpolation cut buffer has {} scalars, expected {}",
-            gi_cuts.len(),
-            (WX * WY * WZ) as usize * 64
-        ));
-    }
-    voxel_words.extend(gi_cuts.iter().map(|cut| cut.to_bits()));
     let (voxel_buffer, voxel_memory) = core.upload_buffer(
         bytemuck::cast_slice(&voxel_words),
         vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -3913,7 +3904,6 @@ struct WorldData {
     world_mesh: Vec<WorldVertex>,
     impostor_mesh: Vec<ImpostorVertex>,
     ranges: Vec<ImpostorRange>,
-    gi_cuts: Vec<f32>,
     water_volume: Option<trimesh_scene::WaterVolume>,
 }
 
@@ -3974,7 +3964,6 @@ fn generate_world_data() -> WorldData {
         world_mesh,
         impostor_mesh,
         ranges,
-        gi_cuts: vec![0.0; (WX * WY * WZ) as usize * 64],
         water_volume: None,
     }
 }
@@ -4001,7 +3990,6 @@ fn generate_trimesh_data() -> WorldData {
         world_mesh: scene.world_mesh,
         impostor_mesh: scene.impostor_mesh,
         ranges: scene.ranges,
-        gi_cuts: scene.gi_cuts,
         water_volume: Some(scene.water_volume),
     }
 }
@@ -4176,13 +4164,7 @@ unsafe fn create_render_assets(
     let pool = create_descriptor_pool(&core.device)?;
     let gfx_set_layout = create_gfx_set_layout(&core.device, core.ray_query_supported)?;
     let compute_set_layout = create_compute_set_layout(&core.device, core.ray_query_supported)?;
-    let scene = create_scene_resources(
-        core,
-        &data.world,
-        &data.atlas,
-        &data.world_mesh,
-        &data.gi_cuts,
-    )?;
+    let scene = create_scene_resources(core, &data.world, &data.atlas, &data.world_mesh)?;
     let shadow = create_shadow_resources(core)?;
     let impostor = create_impostor_resources(
         core,
@@ -5299,12 +5281,12 @@ impl Renderer {
         );
 
         // Update the selected probe slices from the old history.
-    let update_pipeline = if self.trace_mode == TraceMode::Raycast {
-        self.gi
-            .update_pipeline_ray
-            .unwrap_or(self.gi.update_pipelines[2])
-    } else {
-        self.gi.update_pipelines[self.trace_mode.code() as usize]
+        let update_pipeline = if self.trace_mode == TraceMode::Raycast {
+            self.gi
+                .update_pipeline_ray
+                .unwrap_or(self.gi.update_pipelines[2])
+        } else {
+            self.gi.update_pipelines[self.trace_mode.code() as usize]
         };
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, update_pipeline);
         dev.cmd_bind_descriptor_sets(
@@ -5782,12 +5764,12 @@ impl Renderer {
         dev.cmd_begin_rendering(cb, &final_rendering_info);
         dev.cmd_set_viewport(cb, 0, &[viewport]);
         dev.cmd_set_scissor(cb, 0, &[scissor]);
-    let tonemap_pipeline = if self.trace_mode == TraceMode::Raycast {
-        self.gfx
-            .tonemap_pipeline_ray
-            .unwrap_or(self.gfx.tonemap_pipelines[2])
-    } else {
-        self.gfx.tonemap_pipelines[self.trace_mode.code() as usize]
+        let tonemap_pipeline = if self.trace_mode == TraceMode::Raycast {
+            self.gfx
+                .tonemap_pipeline_ray
+                .unwrap_or(self.gfx.tonemap_pipelines[2])
+        } else {
+            self.gfx.tonemap_pipelines[self.trace_mode.code() as usize]
         };
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, tonemap_pipeline);
         dev.cmd_bind_descriptor_sets(

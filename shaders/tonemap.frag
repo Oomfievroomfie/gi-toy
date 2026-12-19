@@ -115,7 +115,6 @@ vec3 sampleGiS0(vec3 p) {
     int octant = (f.x >= 0.5 ? 1 : 0)
         | (f.y >= 0.5 ? 2 : 0)
         | (f.z >= 0.5 ? 4 : 0);
-    ProbeCutData cutData = probeInterpolationCutData(base, octant);
 
     int ax0;
     int ax1;
@@ -167,9 +166,6 @@ vec3 sampleGiS0(vec3 p) {
         if (w > fallbackW) {
             fallbackW = w;
             fallbackA0 = imageLoad(gi0, cell).rgb;
-        }
-        if (!probeInterpolationAllowedWithData(cutData, p, base, octant, corner)) {
-            continue;
         }
         a0 += imageLoad(gi0, cell).rgb * w;
         wsum += w;

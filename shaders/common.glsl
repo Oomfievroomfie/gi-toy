@@ -182,129 +182,6 @@ int chunkNonEmpty(ivec3 c) {
 }
 
 // Per-cell scalar cuts appended after the chunk flags as f32 bit patterns.
-// There are eight node-pair cut stars (near node x target corner). Zero means
-// no cut; otherwise the value is the fraction from the first node toward the
-// second where a blocker is first encountered.
-float probeInterpolationCutSlot(ivec3 base, int slot) {
-    ivec3 dims = u.dims.xyz;
-    if (any(lessThan(base, ivec3(0))) || any(greaterThanEqual(base, dims))) {
-        return 0.0;
-    }
-    uint cellIndex = uint(base.x + dims.x * (base.y + dims.y * base.z));
-    uint cutBase = uint(dims.x * dims.y * dims.z) >> 2;
-    cutBase += uint(u.cube_dims.x * u.cube_dims.y * u.cube_dims.z);
-    return uintBitsToFloat(u_voxels.voxel_words[cutBase + cellIndex * 64u + uint(slot)]);
-}
-
-float probeInterpolationCut(ivec3 base, int node, int corner) {
-    return probeInterpolationCutSlot(base, node * 8 + corner);
-}
-
-vec3 probeInterpolationNode(ivec3 base, int node) {
-    return vec3(base)
-        + vec3(
-            (node & 1) != 0 ? 1.5 : 0.5,
-            (node & 2) != 0 ? 1.5 : 0.5,
-            (node & 4) != 0 ? 1.5 : 0.5
-        );
-}
-
-bool probeInterpolationPlaneAtNode(ivec3 base, int node, out vec4 plane) {
-    plane = vec4(0.0);
-    vec3 nearNode = probeInterpolationNode(base, node);
-    mat3 normalMatrix = mat3(0.0);
-    vec3 rhs = vec3(0.0);
-    int count = 0;
-    for (int corner = 0; corner < int(u.cube_dims.w); corner++) {
-        float cut = probeInterpolationCut(base, node, corner);
-        if (cut > 0.0 && cut < 1.0) {
-            vec3 direction = probeInterpolationNode(base, corner) - nearNode;
-            normalMatrix += outerProduct(direction, direction);
-            rhs += direction / cut;
-            count++;
-        }
-    }
-    if (count < 3 || abs(determinant(normalMatrix)) < 1e-6) {
-        return false;
-    }
-    vec3 m = inverse(normalMatrix) * rhs;
-    plane = vec4(m, 1.0 + dot(m, nearNode));
-    return true;
-}
-
-bool probeInterpolationPlane(ivec3 base, int octant, out vec4 plane) {
-    return probeInterpolationPlaneAtNode(base, octant, plane);
-}
-
-bool probeInterpolationSameSide(
-    vec4 plane,
-    vec3 p,
-    ivec3 base,
-    int corner
-) {
-    vec3 cornerNode = probeInterpolationNode(base, corner);
-    bool pointSide = dot(plane.xyz, p) > plane.w;
-    bool cornerSide = dot(plane.xyz, cornerNode) > plane.w;
-    return pointSide == cornerSide;
-}
-
-struct ProbeCutData {
-    vec4 plane;
-    bool hasPlane;
-};
-
-ProbeCutData probeInterpolationCutData(ivec3 base, int octant) {
-    ProbeCutData data;
-    data.hasPlane = probeInterpolationPlane(base, octant, data.plane);
-    return data;
-}
-
-bool probeInterpolationAllowedWithData(
-    ProbeCutData data,
-    vec3 p,
-    ivec3 base,
-    int octant,
-    int corner
-) {
-    if (data.hasPlane) {
-        if (!probeInterpolationSameSide(data.plane, p, base, corner)) {
-            return false;
-        }
-        float cut = probeInterpolationCut(base, octant, corner);
-        if (cut <= 0.0) {
-            return true;
-        }
-        vec3 nearCorner = probeInterpolationNode(base, octant);
-        vec3 cornerNode = probeInterpolationNode(base, corner);
-        vec3 path = cornerNode - nearCorner;
-        vec3 delta = p - nearCorner;
-        float progress = 1.0;
-        for (int axis = 0; axis < int(u.cube_dims.w) - 5; axis++) {
-            if (abs(path[axis]) > 1e-5) {
-                progress = min(progress, delta[axis] / path[axis]);
-            }
-        }
-        return progress >= cut;
-    }
-    // Not enough cuts to identify a plane: keep the conservative binary gate.
-    return probeInterpolationCut(base, octant, corner) <= 0.0;
-}
-
-bool probeInterpolationAllowed(
-    vec3 p,
-    ivec3 base,
-    int octant,
-    int corner
-) {
-    return probeInterpolationAllowedWithData(
-        probeInterpolationCutData(base, octant),
-        p,
-        base,
-        octant,
-        corner
-    );
-}
-
 // Texture array layer for a block and face index (+X,-X,+Y,-Y,+Z,-Z).
 int blockLayer(int block, int face) {
     if (block == 1) { // grass
@@ -978,7 +855,6 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
     int octant = (f.x >= 0.5 ? 1 : 0)
         | (f.y >= 0.5 ? 2 : 0)
         | (f.z >= 0.5 ? 4 : 0);
-    ProbeCutData cutData = probeInterpolationCutData(base, octant);
 
     int ax0;
     int ax1;
@@ -1041,9 +917,6 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
             fallbackAx = imageLoad(gi1, cell).rgb;
             fallbackAy = imageLoad(gi2, cell).rgb;
             fallbackAz = imageLoad(gi3, cell).rgb;
-        }
-        if (!probeInterpolationAllowedWithData(cutData, p, base, octant, corner)) {
-            continue;
         }
         a0 += imageLoad(gi0, cell).rgb * w;
         ax += imageLoad(gi1, cell).rgb * w;

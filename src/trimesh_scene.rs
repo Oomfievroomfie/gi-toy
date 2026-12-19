@@ -22,7 +22,7 @@ pub struct TrimeshData {
     pub world_mesh: Vec<WorldVertex>,
     pub impostor_mesh: Vec<ImpostorVertex>,
     pub ranges: Vec<ImpostorRange>,
-    pub gi_cuts: Vec<f32>,
+
     pub water_volume: WaterVolume,
     pub triangles: usize,
     pub tori: usize,
@@ -63,120 +63,6 @@ struct ClipVertex {
     p: Vec3,
     uv: [f32; 2],
     n: Vec3,
-}
-
-#[derive(Clone, Copy)]
-struct ProbeBlocker {
-    center: Vec3,
-    normal: Vec3,
-    u: Vec3,
-    v: Vec3,
-    half_u: f32,
-    half_v: f32,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn add_probe_blocker(
-    blockers: &mut Vec<ProbeBlocker>,
-    center: Vec3,
-    normal: Vec3,
-    u: Vec3,
-    half_u: f32,
-    v: Vec3,
-    half_v: f32,
-) {
-    blockers.push(ProbeBlocker {
-        center,
-        normal: normal.normalize(),
-        u: u.normalize(),
-        v: v.normalize(),
-        half_u,
-        half_v,
-    });
-}
-
-fn add_box_probe_blocker(blockers: &mut Vec<ProbeBlocker>, center: Vec3, half: Vec3, yaw: f32) {
-    let x = rot_y(Vec3::X, yaw);
-    let y = Vec3::Y;
-    let z = rot_y(Vec3::Z, yaw);
-    if half.x <= half.y && half.x <= half.z {
-        add_probe_blocker(blockers, center, x, z, half.z, y, half.y);
-    } else if half.y <= half.z {
-        add_probe_blocker(blockers, center, y, x, half.x, z, half.z);
-    } else {
-        add_probe_blocker(blockers, center, z, x, half.x, y, half.y);
-    }
-}
-
-fn probe_blocker_cut(a: Vec3, b: Vec3, blocker: &ProbeBlocker) -> f32 {
-    let ds = (a - blocker.center).dot(blocker.normal);
-    let dp = (b - blocker.center).dot(blocker.normal);
-    if (ds >= 0.0) == (dp >= 0.0) {
-        return 0.0;
-    }
-    let t = ds / (ds - dp);
-    if t <= 0.0 || t >= 1.0 {
-        return 0.0;
-    }
-    let hit = a.lerp(b, t) - blocker.center;
-    if hit.dot(blocker.u).abs() <= blocker.half_u + 1e-4
-        && hit.dot(blocker.v).abs() <= blocker.half_v + 1e-4
-    {
-        t
-    } else {
-        0.0
-    }
-}
-
-/// Scalar cut positions per GI interpolation cell: eight cut stars from each
-/// corner node to the other seven corner nodes. Zero means no cut; otherwise
-/// it is the fraction from the first node toward the second where a blocker
-/// is hit.
-fn build_probe_interpolation_cuts(blockers: &[ProbeBlocker]) -> Vec<f32> {
-    let cells = (WX * WY * WZ) as usize;
-    let mut cuts = vec![0.0f32; cells * 64];
-    for blocker in blockers {
-        let extent = blocker.u.abs() * blocker.half_u + blocker.v.abs() * blocker.half_v;
-        let min = blocker.center - extent;
-        let max = blocker.center + extent;
-        let x0 = ((min.x - 1.5).floor() as i32).max(0);
-        let y0 = ((min.y - 1.5).floor() as i32).max(0);
-        let z0 = ((min.z - 1.5).floor() as i32).max(0);
-        let x1 = ((max.x - 0.5).ceil() as i32).min(WX - 1);
-        let y1 = ((max.y - 0.5).ceil() as i32).min(WY - 1);
-        let z1 = ((max.z - 0.5).ceil() as i32).min(WZ - 1);
-        for bz in z0..=z1 {
-            for by in y0..=y1 {
-                for bx in x0..=x1 {
-                    let base = Vec3::new(bx as f32, by as f32, bz as f32);
-                    let cell_index = (bx + WX * (by + WY * bz)) as usize;
-                    let node_pos = |node: usize| {
-                        base + Vec3::new(
-                            if node & 1 != 0 { 1.5 } else { 0.5 },
-                            if node & 2 != 0 { 1.5 } else { 0.5 },
-                            if node & 4 != 0 { 1.5 } else { 0.5 },
-                        )
-                    };
-                    for node in 0..8usize {
-                        let pa = node_pos(node);
-                        for corner in 0..8usize {
-                            if corner == node {
-                                continue;
-                            }
-                            let cut = probe_blocker_cut(pa, node_pos(corner), blocker);
-                            if cut > 0.0 {
-                                let index = cell_index * 64 + node * 8 + corner;
-                                if cuts[index] == 0.0 || cut < cuts[index] {
-                                    cuts[index] = cut;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    cuts
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -553,7 +439,6 @@ fn push_box(
 fn push_gable_roof(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
-    blockers: &mut Vec<ProbeBlocker>,
     center_xz: Vec3,
     base_y: f32,
     half_w: f32,
@@ -575,15 +460,6 @@ fn push_gable_roof(
     let uv = |p: Vec3| [p.x * 0.3, p.z * 0.3];
     let left_hint = rot_y(Vec3::new(-ridge_h, half_w, 0.0), yaw);
     let right_hint = rot_y(Vec3::new(ridge_h, half_w, 0.0), yaw);
-    add_probe_blocker(
-        blockers,
-        center_xz + Vec3::new(0.0, base_y, 0.0),
-        rot_y(Vec3::Y, yaw),
-        rot_y(Vec3::X, yaw),
-        half_w,
-        rot_y(Vec3::Z, yaw),
-        half_d,
-    );
     push_quad_hinted(
         world_mesh,
         cube_verts,
@@ -633,7 +509,6 @@ fn push_gable_roof(
 fn push_striped_gable_roof(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
-    blockers: &mut Vec<ProbeBlocker>,
     center_xz: Vec3,
     base_y: f32,
     half_w: f32,
@@ -651,15 +526,6 @@ fn push_striped_gable_roof(
     let uv = |p: Vec3| [p.x * 0.3, p.z * 0.3];
     let left_hint = rot_y(Vec3::new(-ridge_h, half_w, 0.0), yaw);
     let right_hint = rot_y(Vec3::new(ridge_h, half_w, 0.0), yaw);
-    add_probe_blocker(
-        blockers,
-        center_xz + Vec3::new(0.0, base_y, 0.0),
-        rot_y(Vec3::Y, yaw),
-        rot_y(Vec3::X, yaw),
-        half_w,
-        rot_y(Vec3::Z, yaw),
-        half_d,
-    );
     let left_y = |x: f32| ridge_h * (x + half_w) / half_w;
     let right_y = |x: f32| ridge_h * (1.0 - x / half_w);
     for s in 0..stripes {
@@ -734,7 +600,6 @@ fn push_striped_gable_roof(
 fn push_over_ground_tunnel(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
-    blockers: &mut Vec<ProbeBlocker>,
     center_xz: Vec3,
     base_y: f32,
     yaw: f32,
@@ -761,25 +626,6 @@ fn push_over_ground_tunnel(
         let inner_n1 = local_normal(-c1, -s1, 0.0);
         let outer_n0 = local_normal(c0, s0, 0.0);
         let outer_n1 = local_normal(c1, s1, 0.0);
-        let mid_angle = 0.5 * (a0 + a1);
-        let mid_radius = inner_radius + 0.5 * thickness;
-        let mid_center = local(
-            mid_radius * mid_angle.cos(),
-            spring_height + mid_radius * mid_angle.sin(),
-            0.0,
-        );
-        let mid_normal = local_normal(mid_angle.cos(), mid_angle.sin(), 0.0);
-        let mid_tangent = local_normal(-mid_angle.sin(), mid_angle.cos(), 0.0);
-        add_probe_blocker(
-            blockers,
-            mid_center,
-            mid_normal,
-            local_normal(0.0, 0.0, 1.0),
-            half_len,
-            mid_tangent,
-            mid_radius * (0.5 * (a1 - a0)).sin(),
-        );
-
         let inner_p = [
             local(inner_radius * c0, spring_height + inner_radius * s0, z0),
             local(inner_radius * c0, spring_height + inner_radius * s0, z1),
@@ -862,15 +708,6 @@ fn push_over_ground_tunnel(
     for side in [-1.0f32, 1.0] {
         let inner_x = inner_radius * side;
         let outer_x = outer_radius * side;
-        add_probe_blocker(
-            blockers,
-            local(0.5 * (inner_x + outer_x), 0.5 * spring_height, 0.0),
-            local_normal(side, 0.0, 0.0),
-            local_normal(0.0, 0.0, 1.0),
-            half_len,
-            local_normal(0.0, 1.0, 0.0),
-            0.5 * spring_height,
-        );
         let inner_n = local_normal(-side, 0.0, 0.0);
         let outer_n = local_normal(side, 0.0, 0.0);
         let inner_p = [
@@ -969,7 +806,6 @@ fn push_over_ground_tunnel(
 fn push_well(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
-    blockers: &mut Vec<ProbeBlocker>,
     x: f32,
     z: f32,
     ground: f32,
@@ -1026,7 +862,6 @@ fn push_well(
     push_gable_roof(
         world_mesh,
         cube_verts,
-        blockers,
         Vec3::new(x, 0.0, z),
         ground + 2.35,
         1.25,
@@ -1567,7 +1402,6 @@ fn push_cone(
 fn push_house(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
-    blockers: &mut Vec<ProbeBlocker>,
     cx: f32,
     cz: f32,
     ground: f32,
@@ -1609,7 +1443,6 @@ fn push_house(
     ] {
         let p = center + rot_y(Vec3::new(lx, wall_center_y, lz), yaw);
         push_box(world_mesh, cube_verts, p, half, yaw, wall_layer, wall_layer);
-        add_box_probe_blocker(blockers, p, half, yaw);
     }
     let door_w = 1.15f32;
     let door_h = 1.9f32.min(wall_h - 0.55);
@@ -1626,12 +1459,6 @@ fn push_house(
             wall_layer,
             wall_layer,
         );
-        add_box_probe_blocker(
-            blockers,
-            p,
-            Vec3::new(side_half_x, wall_h * 0.5, half_t),
-            yaw,
-        );
     }
     let above = wall_h - door_h;
     if above > 0.05 {
@@ -1644,12 +1471,6 @@ fn push_house(
             yaw,
             wall_layer,
             wall_layer,
-        );
-        add_box_probe_blocker(
-            blockers,
-            p,
-            Vec3::new(door_w * 0.5, above * 0.5, half_t),
-            yaw,
         );
     }
     // Timber corner posts.
@@ -1669,7 +1490,6 @@ fn push_house(
                 log,
                 log,
             );
-            add_box_probe_blocker(blockers, p, Vec3::new(0.14, wall_h * 0.5 + 0.05, 0.14), yaw);
         }
     }
     // Two front windows and a timber lintel over the open doorway.
@@ -1708,7 +1528,6 @@ fn push_house(
     push_gable_roof(
         world_mesh,
         cube_verts,
-        blockers,
         center,
         roof_base,
         width * 0.5 + 0.32,
@@ -1934,7 +1753,6 @@ pub fn generate(seed: u64) -> TrimeshData {
     let azure_layer = block_layer(blocks::AZURE, 0).unwrap();
     let cream_layer = block_layer(blocks::CREAM, 0).unwrap();
     let terracotta_layer = block_layer(blocks::TERRACOTTA, 0).unwrap();
-    let mut blockers: Vec<ProbeBlocker> = Vec::new();
 
     let houses: [(f32, f32); 8] = [
         (48.0, 62.0),
@@ -1962,7 +1780,6 @@ pub fn generate(seed: u64) -> TrimeshData {
         push_house(
             &mut world_mesh,
             &mut cube_verts,
-            &mut blockers,
             cx,
             cz,
             height_at(cx, cz),
@@ -1991,12 +1808,6 @@ pub fn generate(seed: u64) -> TrimeshData {
             0.0,
             stone_layer,
             stone_layer,
-        );
-        add_box_probe_blocker(
-            &mut blockers,
-            Vec3::new(px, g + 2.2, gate_z),
-            Vec3::new(0.72, 2.6, 1.05),
-            0.0,
         );
         for k in 0..3 {
             let off = (k as f32 - 1.0) * 0.48;
@@ -2051,12 +1862,6 @@ pub fn generate(seed: u64) -> TrimeshData {
                 stone_layer,
                 stone_layer,
             );
-            add_box_probe_blocker(
-                &mut blockers,
-                Vec3::new(cx, g + 2.2, gate_z),
-                Vec3::new(len * 0.5, 2.8, 0.5),
-                0.0,
-            );
             push_box(
                 &mut world_mesh,
                 &mut cube_verts,
@@ -2103,7 +1908,6 @@ pub fn generate(seed: u64) -> TrimeshData {
     push_gable_roof(
         &mut world_mesh,
         &mut cube_verts,
-        &mut blockers,
         Vec3::new(pav_x, 0.0, pav_z),
         pav_g + 3.2,
         2.45,
@@ -2203,7 +2007,6 @@ pub fn generate(seed: u64) -> TrimeshData {
     push_over_ground_tunnel(
         &mut world_mesh,
         &mut cube_verts,
-        &mut blockers,
         Vec3::new(tunnel_x, 0.0, tunnel_z),
         height_at(tunnel_x, tunnel_z) - 0.05,
         tunnel_yaw,
@@ -2224,7 +2027,6 @@ pub fn generate(seed: u64) -> TrimeshData {
     push_well(
         &mut world_mesh,
         &mut cube_verts,
-        &mut blockers,
         well_x,
         well_z,
         height_at(well_x, well_z),
@@ -2338,7 +2140,6 @@ pub fn generate(seed: u64) -> TrimeshData {
     push_striped_gable_roof(
         &mut world_mesh,
         &mut cube_verts,
-        &mut blockers,
         tent_origin,
         tent_g + 2.65,
         2.95,
@@ -2597,8 +2398,6 @@ pub fn generate(seed: u64) -> TrimeshData {
         }
     }
 
-    let gi_cuts = build_probe_interpolation_cuts(&blockers);
-
     let mut impostor_mesh = Vec::new();
     let mut ranges = Vec::with_capacity(CUBE_COUNT);
     for verts in cube_verts {
@@ -2640,7 +2439,7 @@ pub fn generate(seed: u64) -> TrimeshData {
         world_mesh,
         impostor_mesh,
         ranges,
-        gi_cuts,
+
         water_volume: WaterVolume {
             cells: water_volume_cells,
         },

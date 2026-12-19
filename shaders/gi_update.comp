@@ -127,34 +127,26 @@ void main() {
             vec3 offset =
                 u.view_u[r].xyz * jitter.x + u.view_v[r].xyz * jitter.y;
             vec3 shifted = probePos + offset;
-            vec3 lattice = vec3(c) + offset;
-            ivec3 base = ivec3(floor(lattice));
-            vec3 frac = lattice - vec3(base);
-            int octant = (frac.x >= 0.5 ? 1 : 0)
-                | (frac.y >= 0.5 ? 2 : 0)
-                | (frac.z >= 0.5 ? 4 : 0);
-            ivec3 corner = c - base;
-            int cornerIndex = corner.x | (corner.y << 1) | (corner.z << 2);
-            if (probeInterpolationAllowed(shifted, base, octant, cornerIndex)) {
-                bool useShift = true;
-                if (traceType == 2) {
-                    // IX traces the origin metacube from its impostor view.
-                    // Only use the shifted origin if that view actually has a
-                    // covered texel there; otherwise the shifted ray would
-                    // miss the first cube and could fall through to the sky.
-                    ivec3 mc = ivec3(floor(shifted / float(CUBE_SIZE)));
-                    int layer = mc.x
-                        + u.cube_dims.x * (mc.y + u.cube_dims.y * mc.z);
-                    vec3 local =
-                        shifted - (vec3(mc) * float(CUBE_SIZE) + float(CUBE_SIZE) * 0.5);
-                    float un = dot(local, u.view_u[r].xyz) / R_BOUND;
-                    float vn = dot(local, u.view_v[r].xyz) / R_BOUND;
-                    useShift = impostorAlpha(r, layer, un, vn) > 0.5;
-                }
-                if (useShift) {
-                    rayOrigin = shifted;
-                }
+
+            bool useShift = true;
+            if (traceType == 2) {
+                // IX traces the origin metacube from its impostor view.
+                // Only use the shifted origin if that view actually has a
+                // covered texel there; otherwise the shifted ray would
+                // miss the first cube and could fall through to the sky.
+                ivec3 mc = ivec3(floor(shifted / float(CUBE_SIZE)));
+                int layer = mc.x
+                    + u.cube_dims.x * (mc.y + u.cube_dims.y * mc.z);
+                vec3 local =
+                    shifted - (vec3(mc) * float(CUBE_SIZE) + float(CUBE_SIZE) * 0.5);
+                float un = dot(local, u.view_u[r].xyz) / R_BOUND;
+                float vn = dot(local, u.view_v[r].xyz) / R_BOUND;
+                useShift = impostorAlpha(r, layer, un, vn) > 0.5;
             }
+            if (useShift) {
+                rayOrigin = shifted;
+            }
+
         }
         Hit h;
         vec3 radiance;
