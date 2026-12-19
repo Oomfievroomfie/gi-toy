@@ -3003,7 +3003,7 @@ struct GiResources {
     moments: [GiImage; 2],
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
-    update_pipelines: [vk::Pipeline; 3],
+    update_pipeline: vk::Pipeline,
     update_pipeline_ray: Option<vk::Pipeline>,
     /// Indexed [frame slot][history set currently used as readable input].
     compute_sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
@@ -3198,27 +3198,15 @@ unsafe fn create_gi_resources(
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_copy_comp.spv")),
         pipeline_layout,
     )?;
-    let update_pipelines = [
-        create_compute_pipeline(
-            &core.device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_t0.spv")),
-            pipeline_layout,
-        )?,
-        create_compute_pipeline(
-            &core.device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_t1.spv")),
-            pipeline_layout,
-        )?,
-        create_compute_pipeline(
-            &core.device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_t2.spv")),
-            pipeline_layout,
-        )?,
-    ];
+    let update_pipeline = create_compute_pipeline(
+        &core.device,
+        include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp.spv")),
+        pipeline_layout,
+    )?;
     let update_pipeline_ray = if core.ray_query_supported {
         Some(create_compute_pipeline(
             &core.device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_t3.spv")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp_ray.spv")),
             pipeline_layout,
         )?)
     } else {
@@ -3348,7 +3336,7 @@ unsafe fn create_gi_resources(
         moments,
         pipeline_layout,
         copy_pipeline,
-        update_pipelines,
+        update_pipeline,
         update_pipeline_ray,
         compute_sets,
     })
@@ -5533,9 +5521,9 @@ impl Renderer {
         let update_pipeline = if self.trace_mode == TraceMode::Raycast {
             self.gi
                 .update_pipeline_ray
-                .unwrap_or(self.gi.update_pipelines[2])
+                .unwrap_or(self.gi.update_pipeline)
         } else {
-            self.gi.update_pipelines[self.trace_mode.code() as usize]
+            self.gi.update_pipeline
         };
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, update_pipeline);
         dev.cmd_bind_descriptor_sets(
@@ -6789,9 +6777,7 @@ impl Drop for Renderer {
             }
 
             dev.destroy_pipeline(self.gi.copy_pipeline, None);
-            for pipeline in self.gi.update_pipelines {
-                dev.destroy_pipeline(pipeline, None);
-            }
+            dev.destroy_pipeline(self.gi.update_pipeline, None);
             if let Some(pipeline) = self.gi.update_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
