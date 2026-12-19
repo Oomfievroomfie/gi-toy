@@ -176,6 +176,15 @@ ivec2 giOctEncode(vec3 dir) {
     );
 }
 
+vec3 giOctDecode(vec2 uv) {
+    vec2 p = uv * 2.0 - 1.0;
+    vec3 n = vec3(p, 1.0 - abs(p.x) - abs(p.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * sign(n.xy);
+    }
+    return normalize(n);
+}
+
 float giProbeVisibility(ivec3 cell, vec3 point) {
     vec3 delta = point - (vec3(cell) + 0.5);
     float dist = length(delta);

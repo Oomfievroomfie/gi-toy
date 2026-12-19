@@ -132,12 +132,12 @@ void main() {
     vec3 sz = vec3(0.0);
     float visDepthSum[16];
     float visDepth2Sum[16];
-    int visCount[16];
+    float visWeight[16];
     int visBins = int(u.cube_dims.w) << 1;
     for (int b = 0; b < visBins; b++) {
         visDepthSum[b] = 0.0;
         visDepth2Sum[b] = 0.0;
-        visCount[b] = 0;
+        visWeight[b] = 0.0;
     }
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
@@ -242,11 +242,35 @@ void main() {
         sy += radiance * (SH_C1 * dir.y * weight);
         sz += radiance * (SH_C1 * dir.z * weight);
         if (rayHit) {
-            ivec2 visCell = giOctEncode(momentDir);
-            int visBin = visCell.y * GI_VIS_RES + visCell.x;
-            visDepthSum[visBin] += rayDepth;
-            visDepth2Sum[visBin] += rayDepth * rayDepth;
-            visCount[visBin] += 1;
+            // Triangle-weighted octahedral splat: distribute the depth sample
+            // across the four neighboring direction texels instead of snapping
+            // to one nearest bin.
+            vec3 d = momentDir /
+                max(abs(momentDir.x) + abs(momentDir.y) + abs(momentDir.z), 1e-6);
+            if (d.z < 0.0) {
+                d.xy = (1.0 - abs(d.yx)) * sign(d.xy);
+            }
+            vec2 tc = (d.xy * 0.5 + 0.5) * float(GI_VIS_RES) - 0.5;
+            ivec2 lo = ivec2(floor(tc));
+            vec2 frac = tc - vec2(lo);
+            for (int oy = 0; oy < int(u.cube_dims.w) >> 2; oy++) {
+                for (int ox = 0; ox < int(u.cube_dims.w) >> 2; ox++) {
+                    ivec2 tile = clamp(
+                        lo + ivec2(ox, oy),
+                        ivec2(0),
+                        ivec2(GI_VIS_RES - 1)
+                    );
+                    float wts = (ox == 0 ? 1.0 - frac.x : frac.x)
+                        * (oy == 0 ? 1.0 - frac.y : frac.y);
+                    if (wts <= 0.0) {
+                        continue;
+                    }
+                    int bin = tile.y * GI_VIS_RES + tile.x;
+                    visDepthSum[bin] += rayDepth * wts;
+                    visDepth2Sum[bin] += rayDepth * rayDepth * wts;
+                    visWeight[bin] += wts;
+                }
+            }
         }
     }
 
@@ -261,18 +285,45 @@ void main() {
     vec3 r1 = mix(o1.rgb, sx, alpha);
     vec3 r2 = mix(o2.rgb, sy, alpha);
     vec3 r3 = mix(o3.rgb, sz, alpha);
+    vec2 frameMoments[16];
     for (int b = 0; b < visBins; b++) {
-        if (visCount[b] == 0) {
-            continue;
-        }
+        frameMoments[b] = visWeight[b] > 1e-5
+            ? vec2(visDepthSum[b], visDepth2Sum[b]) / visWeight[b]
+            : vec2(0.0);
+    }
+    for (int b = 0; b < visBins; b++) {
         ivec2 tile = ivec2(b % GI_VIS_RES, b / GI_VIS_RES);
+        vec2 newMoments = frameMoments[b];
+        if (visWeight[b] <= 1e-5) {
+            // Smooth an empty temporal bin from the populated directions of
+            // this frame. Every bin is blended each probe update, so alpha
+            // stays a true sample-count average for all of them.
+            vec2 center = (vec2(tile) + 0.5) / float(GI_VIS_RES);
+            vec3 centerDir = giOctDecode(center);
+            vec2 sum = vec2(0.0);
+            float weightSum = 0.0;
+            for (int k = 0; k < visBins; k++) {
+                if (visWeight[k] <= 1e-5) {
+                    continue;
+                }
+                ivec2 ktile = ivec2(k % GI_VIS_RES, k / GI_VIS_RES);
+                vec3 kdir = giOctDecode((vec2(ktile) + 0.5) / float(GI_VIS_RES));
+                float directionWeight = max(dot(centerDir, kdir), 0.05);
+                directionWeight *= directionWeight;
+                sum += frameMoments[k] * directionWeight;
+                weightSum += directionWeight;
+            }
+            if (weightSum <= 0.0) {
+                continue;
+            }
+            newMoments = sum / weightSum;
+        }
         ivec3 coord = ivec3(
             c.x * GI_VIS_RES + tile.x,
             c.y * GI_VIS_RES + tile.y,
             c.z
         );
         vec2 oldMoments = imageLoad(giVis, coord).rg;
-        vec2 newMoments = vec2(visDepthSum[b], visDepth2Sum[b]) / float(visCount[b]);
         vec2 moments = mix(oldMoments, newMoments, alpha);
         moments.y = max(moments.y, moments.x * moments.x);
         imageStore(giVisDst, coord, vec4(moments, 0.0, 0.0));
