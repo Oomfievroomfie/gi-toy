@@ -47,6 +47,8 @@ Click the window to capture the mouse for first-person noclip flight.
 | `M` | Toggle cascaded shadow maps for final direct-sun visibility |
 | `T` | Toggle water reflection: GI probe-field approximation ↔ brute-force non-aligned DDA debug reference |
 | `F12` | Save a screenshot to `screenshots/gitoy_<time>.png` |
+| `Ctrl+C` | Copy the exact camera pose as `X,Y,Z,YAW,PITCH` (also usable directly with `--camera`) |
+| `Ctrl+V` | Paste a comma-separated or HUD-formatted camera pose from the clipboard |
 | `Esc` | Release mouse capture only; it never closes the window |
 
 The demo starts in the air above the forest. If the executable is launched without an attached terminal, its console window is hidden at startup; launching it from a terminal keeps the logs visible.

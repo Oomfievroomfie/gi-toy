@@ -17,6 +17,107 @@ const SENSITIVITY: f32 = 0.0022;
 const MOVE_SPEED: f32 = 12.0;
 const SPRINT_MULTIPLIER: f32 = 3.5;
 
+#[cfg(windows)]
+mod clipboard {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    type Handle = *mut c_void;
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(owner: Handle) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> Handle;
+        fn SetClipboardData(format: u32, memory: Handle) -> Handle;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, size: usize) -> Handle;
+        fn GlobalLock(memory: Handle) -> *mut c_void;
+        fn GlobalUnlock(memory: Handle) -> i32;
+        fn GlobalSize(memory: Handle) -> usize;
+        fn GlobalFree(memory: Handle) -> Handle;
+    }
+
+    fn open() -> Result<(), String> {
+        for _ in 0..10 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err("could not open clipboard".to_string())
+    }
+
+    pub fn get_text() -> Result<String, String> {
+        open()?;
+        let result = unsafe {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                Err("clipboard has no text".to_string())
+            } else {
+                let pointer = GlobalLock(handle) as *const u16;
+                if pointer.is_null() {
+                    Err("could not lock clipboard text".to_string())
+                } else {
+                    let units = std::slice::from_raw_parts(pointer, GlobalSize(handle) / 2);
+                    let length = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+                    let text = String::from_utf16_lossy(&units[..length]);
+                    GlobalUnlock(handle);
+                    Ok(text)
+                }
+            }
+        };
+        unsafe { CloseClipboard() };
+        result
+    }
+
+    pub fn set_text(text: &str) -> Result<(), String> {
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = units.len() * std::mem::size_of::<u16>();
+        open()?;
+        let result = unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if memory.is_null() {
+                Err("could not allocate clipboard memory".to_string())
+            } else {
+                let pointer = GlobalLock(memory) as *mut u16;
+                if pointer.is_null() {
+                    GlobalFree(memory);
+                    Err("could not lock clipboard memory".to_string())
+                } else {
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len());
+                    GlobalUnlock(memory);
+                    if EmptyClipboard() == 0 {
+                        GlobalFree(memory);
+                        Err("could not clear clipboard".to_string())
+                    } else if SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+                        GlobalFree(memory);
+                        Err("could not set clipboard text".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+        unsafe { CloseClipboard() };
+        result
+    }
+}
+
+#[cfg(not(windows))]
+mod clipboard {
+    pub fn get_text() -> Result<String, String> {
+        Err("camera clipboard shortcuts are only available on Windows".to_string())
+    }
+    pub fn set_text(_: &str) -> Result<(), String> {
+        Err("camera clipboard shortcuts are only available on Windows".to_string())
+    }
+}
+
 struct Camera {
     eye: Vec3,
     yaw: f32,
@@ -35,6 +136,37 @@ impl Camera {
     fn right(&self) -> Vec3 {
         Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin())
     }
+}
+
+fn camera_clipboard_text(camera: &Camera) -> String {
+    format!(
+        "{},{},{},{},{}",
+        camera.eye.x, camera.eye.y, camera.eye.z, camera.yaw, camera.pitch
+    )
+}
+
+fn parse_camera_clipboard(text: &str) -> Result<Camera, String> {
+    let values: Vec<f32> = text
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| {
+            !part.is_empty()
+                && !part.eq_ignore_ascii_case("pos")
+                && !part.eq_ignore_ascii_case("yaw")
+                && !part.eq_ignore_ascii_case("pitch")
+        })
+        .map(|part| {
+            part.parse::<f32>()
+                .map_err(|_| format!("invalid camera number {part:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+    if values.len() != 5 || values.iter().any(|v| !v.is_finite()) {
+        return Err("clipboard must contain X Y Z YAW PITCH or X,Y,Z,YAW,PITCH".to_string());
+    }
+    Ok(Camera {
+        eye: Vec3::new(values[0], values[1], values[2]),
+        yaw: values[3],
+        pitch: values[4],
+    })
 }
 
 struct AppState {
@@ -311,6 +443,29 @@ impl ApplicationHandler for App {
                             return;
                         }
                         state.keys.insert(code);
+                        let ctrl = state.keys.contains(&KeyCode::ControlLeft)
+                            || state.keys.contains(&KeyCode::ControlRight);
+                        if ctrl && code == KeyCode::KeyC {
+                            let text = camera_clipboard_text(&state.camera);
+                            match clipboard::set_text(&text) {
+                                Ok(()) => println!("camera copied: {text}"),
+                                Err(e) => eprintln!("camera copy failed: {e}"),
+                            }
+                            return;
+                        }
+                        if ctrl && code == KeyCode::KeyV {
+                            match clipboard::get_text()
+                                .and_then(|text| parse_camera_clipboard(&text))
+                            {
+                                Ok(camera) => {
+                                    let text = camera_clipboard_text(&camera);
+                                    state.camera = camera;
+                                    println!("camera pasted: {text}");
+                                }
+                                Err(e) => eprintln!("camera paste failed: {e}"),
+                            }
+                            return;
+                        }
                         match code {
                             KeyCode::KeyG => {
                                 let mode = state.renderer.cycle_lighting_mode();
