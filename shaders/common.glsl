@@ -1035,29 +1035,33 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
             }
             float distanceWeight = 1.0 / max(probeDist * probeDist, 1e-4);
             w *= normalWeight * distanceWeight;
+            bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
-            // Probe-update shading: the irradiance being accumulated into the
-            // probe field is tested against the actual geometry. Bounce light
-            // from a visible surface to an occluded probe is the source of the
-            // bright seams; depth moments are only the fast shading-time
-            // approximation, so use direct probe occlusion while baking.
-            vec3 rayOrigin = surfacePoint + n * 0.05;
-            vec3 toProbeRay = vec3(cell) + 0.5 - rayOrigin;
-            float rayLen = length(toProbeRay);
-            Hit blocker;
-            if (traceSceneHint(
-                rayOrigin,
-                toProbeRay / max(rayLen, 1e-5),
-                rayLen - 0.01,
-                -1,
-                false,
-                blocker
-            )) {
-                continue;
-            }
-#else
-            w *= giProbeVisibility(cell, p);
+#ifdef RAY_QUERY
+            exactBake = TRACE_TYPE == 3;
 #endif
+#endif
+            if (exactBake) {
+                // Raycast probe baking only: test the bounce against the
+                // actual geometry. Other modes use their visibility moments
+                // below, just like final shading.
+                vec3 rayOrigin = surfacePoint + n * 0.05;
+                vec3 toProbeRay = vec3(cell) + 0.5 - rayOrigin;
+                float rayLen = length(toProbeRay);
+                Hit blocker;
+                if (traceSceneHint(
+                    rayOrigin,
+                    toProbeRay / max(rayLen, 1e-5),
+                    rayLen - 0.01,
+                    -1,
+                    false,
+                    blocker
+                )) {
+                    continue;
+                }
+            } else {
+                w *= giProbeVisibility(cell, p);
+            }
             if (w <= 0.0) {
                 continue;
             }
