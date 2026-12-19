@@ -287,27 +287,7 @@ void main() {
         ivec2 tile = ivec2(b % GI_VIS_W, b / GI_VIS_W);
         vec2 newMoments = frameMoments[b];
         if (visWeight[b] <= 1e-5) {
-            // Smooth an empty temporal bin from the populated directions of
-            // this frame. Every bin is blended each probe update, so alpha
-            // stays a true sample-count average for all of them.
-            vec3 centerDir = giVisibilityDecode(tile);
-            vec2 sum = vec2(0.0);
-            float weightSum = 0.0;
-            for (int k = 0; k < visBins; k++) {
-                if (visWeight[k] <= 1e-5) {
-                    continue;
-                }
-                ivec2 ktile = ivec2(k % GI_VIS_W, k / GI_VIS_W);
-                vec3 kdir = giVisibilityDecode(ktile);
-                float directionWeight = max(dot(centerDir, kdir), 0.05);
-                directionWeight *= directionWeight;
-                sum += frameMoments[k] * directionWeight;
-                weightSum += directionWeight;
-            }
-            if (weightSum <= 0.0) {
-                continue;
-            }
-            newMoments = sum / weightSum;
+            continue;
         }
         ivec3 coord = ivec3(
             c.x * GI_VIS_W + tile.x,
