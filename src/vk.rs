@@ -1654,7 +1654,7 @@ unsafe fn create_scene_resources(
     world: &World,
     atlas: &[u8],
     world_mesh: &[WorldVertex],
-    gi_cuts: &[u8],
+    gi_cuts: &[f32],
 ) -> Result<SceneResources, String> {
     let ubo_size = size_of::<SceneUbo>() as u64;
     let mut scene_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
@@ -1793,14 +1793,12 @@ unsafe fn create_scene_resources(
     voxel_words.extend_from_slice(&chunk_flags);
     if gi_cuts.len() != (WX * WY * WZ) as usize * 64 {
         return Err(format!(
-            "GI interpolation cut buffer has {} bytes, expected {}",
+            "GI interpolation cut buffer has {} scalars, expected {}",
             gi_cuts.len(),
             (WX * WY * WZ) as usize * 64
         ));
     }
-    for chunk in gi_cuts.chunks_exact(4) {
-        voxel_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
+    voxel_words.extend(gi_cuts.iter().map(|cut| cut.to_bits()));
     let (voxel_buffer, voxel_memory) = core.upload_buffer(
         bytemuck::cast_slice(&voxel_words),
         vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -1819,7 +1817,15 @@ unsafe fn create_scene_resources(
         .iter()
         .take_while(|v| v.layer != WATER_LAYER as f32)
         .count() as u32;
-    let ray_scene = None;
+    let ray_scene = if core.ray_query_supported {
+        Some(create_ray_scene_resources(
+            core,
+            world_vb,
+            shadow_vertex_count / 3,
+        )?)
+    } else {
+        None
+    };
 
     Ok(SceneResources {
         scene_buffers,
@@ -3114,7 +3120,15 @@ unsafe fn create_gi_resources(
         include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp.spv")),
         pipeline_layout,
     )?;
-    let update_pipeline_ray: Option<vk::Pipeline> = None;
+    let update_pipeline_ray = if core.ray_query_supported {
+        Some(create_compute_pipeline(
+            &core.device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp_ray.spv")),
+            pipeline_layout,
+        )?)
+    } else {
+        None
+    };
     let mut compute_sets = [[vk::DescriptorSet::null(); 2]; MAX_FRAMES_IN_FLIGHT];
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
         for front in 0..2 {
@@ -3323,7 +3337,24 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
-    let tonemap_pipeline_ray: Option<vk::Pipeline> = None;
+    let tonemap_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_frag_ray.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &color_formats,
+                depth_format: vk::Format::UNDEFINED,
+                depth_test: false,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
     let sky_pipeline = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
@@ -3399,8 +3430,43 @@ unsafe fn create_graphics_resources(
         },
         false,
     )?;
-    let world_pipeline_ray: Option<vk::Pipeline> = None;
-    let world_water_ray: Option<vk::Pipeline> = None;
+    let world_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque_ray.spv")),
+                vertex_bindings: &world_bindings,
+                vertex_attributes: &world_attributes,
+                color_formats: &color_formats,
+                depth_format: DEPTH_FORMAT,
+                depth_test: true,
+                blend: true,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
+    let world_water_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline_depth_write(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ray.spv")),
+                vertex_bindings: &world_bindings,
+                vertex_attributes: &world_attributes,
+                color_formats: &water_color_formats,
+                depth_format: DEPTH_FORMAT,
+                depth_test: true,
+                blend: false,
+                layout: pipeline_layout,
+            },
+            false,
+        )?)
+    } else {
+        None
+    };
     let world_opaque_ix = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
@@ -3499,7 +3565,24 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
-    let billboard_pipeline_ray: Option<vk::Pipeline> = None;
+    let billboard_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_frag_ray.spv")),
+                vertex_bindings: &billboard_bindings,
+                vertex_attributes: &billboard_attributes,
+                color_formats: &color_formats,
+                depth_format: DEPTH_FORMAT,
+                depth_test: true,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
 
     let impostor_trace_pipeline = create_graphics_pipeline(
         &core.device,
@@ -3515,7 +3598,24 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
     )?;
-    let impostor_trace_pipeline_ray: Option<vk::Pipeline> = None;
+    let impostor_trace_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/impostor_trace_frag_ray.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &color_formats,
+                depth_format: DEPTH_FORMAT,
+                depth_test: false,
+                blend: false,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
 
     let hud_bindings = [vk::VertexInputBindingDescription {
         binding: 0,
@@ -3760,7 +3860,7 @@ struct WorldData {
     world_mesh: Vec<WorldVertex>,
     impostor_mesh: Vec<ImpostorVertex>,
     ranges: Vec<ImpostorRange>,
-    gi_cuts: Vec<u8>,
+    gi_cuts: Vec<f32>,
     water_volume: Option<trimesh_scene::WaterVolume>,
 }
 
@@ -3821,7 +3921,7 @@ fn generate_world_data() -> WorldData {
         world_mesh,
         impostor_mesh,
         ranges,
-        gi_cuts: vec![0u8; (WX * WY * WZ) as usize * 64],
+        gi_cuts: vec![0.0; (WX * WY * WZ) as usize * 64],
         water_volume: None,
     }
 }
@@ -4950,207 +5050,11 @@ impl Renderer {
         self.ray_query_supported
     }
 
-    /// Raycast-only shader variants are compiled the first time Raycast is
-    /// actually selected. IX/I/DDA launches must not pay for unused pipelines.
-    fn ensure_raycast_pipelines(&mut self) -> Result<(), String> {
-        if self.gfx.tonemap_pipeline_ray.is_some() {
-            return Ok(());
-        }
-        let core = &self.core;
-        let layout = self.gfx.pipeline_layout;
-        let target_format = self
-            .swapchain
-            .as_ref()
-            .map(|swapchain| swapchain.format)
-            .unwrap_or(TARGET_COLOR_FORMAT);
-        let color_formats = [target_format];
-        let water_color_formats = [HDR_SCENE_FORMAT, vk::Format::R32_SFLOAT];
-        let world_bindings = [vk::VertexInputBindingDescription {
-            binding: 0,
-            stride: size_of::<WorldVertex>() as u32,
-            input_rate: vk::VertexInputRate::VERTEX,
-        }];
-        let world_attributes = [
-            vk::VertexInputAttributeDescription {
-                location: 0,
-                binding: 0,
-                format: vk::Format::R32G32B32_SFLOAT,
-                offset: 0,
-            },
-            vk::VertexInputAttributeDescription {
-                location: 1,
-                binding: 0,
-                format: vk::Format::R32G32B32_SFLOAT,
-                offset: 12,
-            },
-            vk::VertexInputAttributeDescription {
-                location: 2,
-                binding: 0,
-                format: vk::Format::R32G32_SFLOAT,
-                offset: 24,
-            },
-            vk::VertexInputAttributeDescription {
-                location: 3,
-                binding: 0,
-                format: vk::Format::R32_SFLOAT,
-                offset: 32,
-            },
-        ];
-        let billboard_bindings = [vk::VertexInputBindingDescription {
-            binding: 0,
-            stride: size_of::<BillboardVertex>() as u32,
-            input_rate: vk::VertexInputRate::VERTEX,
-        }];
-        let billboard_attributes = [
-            vk::VertexInputAttributeDescription {
-                location: 0,
-                binding: 0,
-                format: vk::Format::R32G32B32_SFLOAT,
-                offset: 0,
-            },
-            vk::VertexInputAttributeDescription {
-                location: 1,
-                binding: 0,
-                format: vk::Format::R32G32_SFLOAT,
-                offset: 12,
-            },
-            vk::VertexInputAttributeDescription {
-                location: 2,
-                binding: 0,
-                format: vk::Format::R32_SFLOAT,
-                offset: 20,
-            },
-        ];
-        unsafe {
-            if self.scene.ray_scene.is_none() {
-                let ray_scene = create_ray_scene_resources(
-                    core,
-                    self.scene.world_vb,
-                    self.scene.shadow_vertex_count / 3,
-                )?;
-                for frame in 0..MAX_FRAMES_IN_FLIGHT {
-                    for front in 0..2 {
-                        for set in [
-                            self.gfx.sets[frame][front],
-                            self.gi.compute_sets[frame][front],
-                        ] {
-                            write_buffer_descriptor(
-                                &core.device,
-                                set,
-                                14,
-                                vk::DescriptorType::STORAGE_BUFFER,
-                                self.scene.world_vb,
-                                0,
-                                vk::WHOLE_SIZE,
-                            );
-                            write_acceleration_descriptor(
-                                &core.device,
-                                set,
-                                13,
-                                ray_scene.acceleration_structure,
-                            );
-                        }
-                    }
-                }
-                self.scene.ray_scene = Some(ray_scene);
-            }
-            let update_pipeline_ray = create_compute_pipeline(
-                &core.device,
-                include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_comp_ray.spv")),
-                self.gi.pipeline_layout,
-            )?;
-            let tonemap_pipeline_ray = create_graphics_pipeline(
-                &core.device,
-                &GraphicsPipelineDesc {
-                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
-                    frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_frag_ray.spv")),
-                    vertex_bindings: &[],
-                    vertex_attributes: &[],
-                    color_formats: &color_formats,
-                    depth_format: vk::Format::UNDEFINED,
-                    depth_test: false,
-                    blend: false,
-                    layout,
-                },
-            )?;
-            let world_pipeline_ray = create_graphics_pipeline(
-                &core.device,
-                &GraphicsPipelineDesc {
-                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
-                    frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_ray.spv")),
-                    vertex_bindings: &world_bindings,
-                    vertex_attributes: &world_attributes,
-                    color_formats: &color_formats,
-                    depth_format: DEPTH_FORMAT,
-                    depth_test: true,
-                    blend: true,
-                    layout,
-                },
-            )?;
-            let world_water_ray = create_graphics_pipeline_depth_write(
-                &core.device,
-                &GraphicsPipelineDesc {
-                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
-                    frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water_ray.spv")),
-                    vertex_bindings: &world_bindings,
-                    vertex_attributes: &world_attributes,
-                    color_formats: &water_color_formats,
-                    depth_format: DEPTH_FORMAT,
-                    depth_test: true,
-                    blend: false,
-                    layout,
-                },
-                false,
-            )?;
-            let billboard_pipeline_ray = create_graphics_pipeline(
-                &core.device,
-                &GraphicsPipelineDesc {
-                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_vert.spv")),
-                    frag: include_bytes!(concat!(env!("OUT_DIR"), "/billboard_frag_ray.spv")),
-                    vertex_bindings: &billboard_bindings,
-                    vertex_attributes: &billboard_attributes,
-                    color_formats: &color_formats,
-                    depth_format: DEPTH_FORMAT,
-                    depth_test: true,
-                    blend: false,
-                    layout,
-                },
-            )?;
-            let impostor_trace_pipeline_ray = create_graphics_pipeline(
-                &core.device,
-                &GraphicsPipelineDesc {
-                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
-                    frag: include_bytes!(concat!(env!("OUT_DIR"), "/impostor_trace_frag_ray.spv")),
-                    vertex_bindings: &[],
-                    vertex_attributes: &[],
-                    color_formats: &color_formats,
-                    depth_format: DEPTH_FORMAT,
-                    depth_test: false,
-                    blend: false,
-                    layout,
-                },
-            )?;
-            self.gi.update_pipeline_ray = Some(update_pipeline_ray);
-            self.gfx.tonemap_pipeline_ray = Some(tonemap_pipeline_ray);
-            self.gfx.world_pipeline_ray = Some(world_pipeline_ray);
-            self.gfx.world_water_ray = Some(world_water_ray);
-            self.gfx.billboard_pipeline_ray = Some(billboard_pipeline_ray);
-            self.gfx.impostor_trace_pipeline_ray = Some(impostor_trace_pipeline_ray);
-        }
-        Ok(())
-    }
-
     /// Switch GI/sun-shadow ray tracing between hybrid I, pure-DDA reference,
     /// and all-impostor IX. Switching clears the accumulated GI field.
     pub fn set_trace_mode(&mut self, mode: TraceMode) {
         if mode == TraceMode::Raycast && !self.ray_query_supported {
             return;
-        }
-        if mode == TraceMode::Raycast {
-            if let Err(error) = self.ensure_raycast_pipelines() {
-                eprintln!("could not create Raycast pipelines: {error}");
-                return;
-            }
         }
         if self.trace_mode != mode {
             self.trace_mode = mode;

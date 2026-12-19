@@ -182,22 +182,18 @@ int chunkNonEmpty(ivec3 c) {
 }
 
 // Per-cell scalar cuts appended after the chunk flags as f32 bit patterns.
-// There are eight node-pair cut stars (near node x target corner). Cuts are
-// packed as bytes, four per u32. Zero means no cut; otherwise the byte is the
-// fraction (0..255) from the first node toward the second where a blocker is
-// first encountered.
+// There are eight node-pair cut stars (near node x target corner). Zero means
+// no cut; otherwise the value is the fraction from the first node toward the
+// second where a blocker is first encountered.
 float probeInterpolationCutSlot(ivec3 base, int slot) {
     ivec3 dims = u.dims.xyz;
     if (any(lessThan(base, ivec3(0))) || any(greaterThanEqual(base, dims))) {
         return 0.0;
     }
     uint cellIndex = uint(base.x + dims.x * (base.y + dims.y * base.z));
-    uint wordBase = uint(dims.x * dims.y * dims.z) >> 2;
-    wordBase += uint(u.cube_dims.x * u.cube_dims.y * u.cube_dims.z);
-    uint word = u_voxels.voxel_words[
-        wordBase + cellIndex * 16u + uint(slot >> 2)
-    ];
-    return float((word >> uint((slot & 3) * 8)) & 255u) / 255.0;
+    uint cutBase = uint(dims.x * dims.y * dims.z) >> 2;
+    cutBase += uint(u.cube_dims.x * u.cube_dims.y * u.cube_dims.z);
+    return uintBitsToFloat(u_voxels.voxel_words[cutBase + cellIndex * 64u + uint(slot)]);
 }
 
 float probeInterpolationCut(ivec3 base, int node, int corner) {
