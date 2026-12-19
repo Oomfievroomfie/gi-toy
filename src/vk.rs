@@ -1351,7 +1351,7 @@ unsafe fn create_descriptor_pool(device: &Device) -> Result<vk::DescriptorPool, 
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 16,
+            descriptor_count: 32,
         },
     ];
     let info = vk::DescriptorPoolCreateInfo::default()
@@ -1636,6 +1636,8 @@ struct SceneResources {
     atlas_view: vk::ImageView,
     voxel_buffer: vk::Buffer,
     voxel_memory: vk::DeviceMemory,
+    chunk_buffer: vk::Buffer,
+    chunk_memory: vk::DeviceMemory,
     world_vb: vk::Buffer,
     world_vb_memory: vk::DeviceMemory,
     world_vertex_count: u32,
@@ -1648,6 +1650,7 @@ unsafe fn create_scene_resources(
     world: &World,
     atlas: &[u8],
     world_mesh: &[WorldVertex],
+    ranges: &[ImpostorRange],
 ) -> Result<SceneResources, String> {
     let ubo_size = size_of::<SceneUbo>() as u64;
     let mut scene_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
@@ -1770,8 +1773,15 @@ unsafe fn create_scene_resources(
     for chunk in world.voxels.chunks_exact(4) {
         voxel_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
-    // One u32 occupancy flag per 8^3 metacube, appended after the voxel words
-    // for the pure-DDA empty-chunk quick-out.
+    let (voxel_buffer, voxel_memory) = core.upload_buffer(
+        bytemuck::cast_slice(&voxel_words),
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+    )?;
+    // The metacube lattice is independent of the voxel grid. A chunk exists
+    // when it contains voxels or any non-empty impostor sheet. This covers
+    // chunks with solid voxel contents but no exposed faces, and trimesh
+    // chunks with geometry but no voxels. Empty cells have no stored contents.
+    debug_assert_eq!(ranges.len(), CUBE_COUNT);
     let mut chunk_flags = vec![0u32; CUBE_COUNT];
     for z in 0..WZ {
         for y in 0..WY {
@@ -1783,9 +1793,13 @@ unsafe fn create_scene_resources(
             }
         }
     }
-    voxel_words.extend_from_slice(&chunk_flags);
-    let (voxel_buffer, voxel_memory) = core.upload_buffer(
-        bytemuck::cast_slice(&voxel_words),
+    for (ci, range) in ranges.iter().enumerate() {
+        if range.count != 0 {
+            chunk_flags[ci] = 1;
+        }
+    }
+    let (chunk_buffer, chunk_memory) = core.upload_buffer(
+        bytemuck::cast_slice(&chunk_flags),
         vk::BufferUsageFlags::STORAGE_BUFFER,
     )?;
     let mut world_vb_usage = vk::BufferUsageFlags::VERTEX_BUFFER;
@@ -1821,6 +1835,8 @@ unsafe fn create_scene_resources(
         atlas_view,
         voxel_buffer,
         voxel_memory,
+        chunk_buffer,
+        chunk_memory,
         world_vb,
         world_vb_memory,
         world_vertex_count: world_mesh.len() as u32,
@@ -3259,6 +3275,15 @@ unsafe fn create_gi_resources(
             write_buffer_descriptor(
                 &core.device,
                 set,
+                18,
+                vk::DescriptorType::STORAGE_BUFFER,
+                scene.chunk_buffer,
+                0,
+                vk::WHOLE_SIZE,
+            );
+            write_buffer_descriptor(
+                &core.device,
+                set,
                 11,
                 vk::DescriptorType::UNIFORM_BUFFER,
                 scene.scene_buffers[frame],
@@ -3875,6 +3900,15 @@ unsafe fn create_graphics_resources(
                 0,
                 vk::WHOLE_SIZE,
             );
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                18,
+                vk::DescriptorType::STORAGE_BUFFER,
+                scene.chunk_buffer,
+                0,
+                vk::WHOLE_SIZE,
+            );
             write_sampler_descriptor(
                 &core.device,
                 set,
@@ -3955,6 +3989,7 @@ unsafe fn create_gfx_set_layout(
         frag,
     ));
     bindings.push(binding(17, vk::DescriptorType::STORAGE_IMAGE, frag));
+    bindings.push(binding(18, vk::DescriptorType::STORAGE_BUFFER, frag));
     bindings.push(binding(
         15,
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -3996,6 +4031,7 @@ unsafe fn create_compute_set_layout(
     bindings.push(binding(10, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(15, vk::DescriptorType::STORAGE_IMAGE, compute));
     bindings.push(binding(16, vk::DescriptorType::STORAGE_IMAGE, compute));
+    bindings.push(binding(18, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(11, vk::DescriptorType::UNIFORM_BUFFER, compute));
     bindings.push(binding(
         12,
@@ -4279,7 +4315,13 @@ unsafe fn create_render_assets(
     let pool = create_descriptor_pool(&core.device)?;
     let gfx_set_layout = create_gfx_set_layout(&core.device, core.ray_query_supported)?;
     let compute_set_layout = create_compute_set_layout(&core.device, core.ray_query_supported)?;
-    let scene = create_scene_resources(core, &data.world, &data.atlas, &data.world_mesh)?;
+    let scene = create_scene_resources(
+        core,
+        &data.world,
+        &data.atlas,
+        &data.world_mesh,
+        &data.ranges,
+    )?;
     let shadow = create_shadow_resources(core)?;
     let impostor = create_impostor_resources(
         core,
@@ -6755,6 +6797,7 @@ impl Drop for Renderer {
                 destroy_buffer(dev, ray.blas_buffer, ray.blas_memory);
             }
             destroy_buffer(dev, self.scene.world_vb, self.scene.world_vb_memory);
+            destroy_buffer(dev, self.scene.chunk_buffer, self.scene.chunk_memory);
             destroy_buffer(dev, self.scene.voxel_buffer, self.scene.voxel_memory);
             destroy_image(
                 dev,

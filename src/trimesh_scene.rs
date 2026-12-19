@@ -1657,7 +1657,7 @@ fn push_road<F>(
 }
 
 /// Generates the large triangle scene and its per-metacube clipped impostor
-/// geometry. The voxel buffer is only probe occupancy / chunk-existence data;
+/// geometry. The voxel buffer is only probe occupancy data for the DDA path;
 /// the visible and rasterized geometry comes entirely from the triangle mesh.
 pub fn generate(seed: u64) -> TrimeshData {
     let terrain = Perlin::new(seed);
@@ -1678,7 +1678,7 @@ pub fn generate(seed: u64) -> TrimeshData {
             }
         }
     }
-    let mut world = World {
+    let world = World {
         voxels,
         seed,
         spawn: [
@@ -2418,31 +2418,6 @@ pub fn generate(seed: u64) -> TrimeshData {
             count: verts.len() as u32,
         });
         impostor_mesh.extend(verts);
-    }
-
-    // Some floating rings occupy voxel chunks whose terrain is lower. Make
-    // sure every chunk that produced geometry has a non-empty occupancy flag.
-    for (ci, range) in ranges.iter().enumerate() {
-        if range.count == 0 {
-            continue;
-        }
-        let cx = (ci % NCX as usize) as i32;
-        let cy = ((ci / NCX as usize) % NCY as usize) as i32;
-        let cz = (ci / (NCX * NCY) as usize) as i32;
-        let mut occupied = false;
-        'scan: for lz in 0..CUBE {
-            for ly in 0..CUBE {
-                for lx in 0..CUBE {
-                    if world.voxels[index(cx * CUBE + lx, cy * CUBE + ly, cz * CUBE + lz)] != 0 {
-                        occupied = true;
-                        break 'scan;
-                    }
-                }
-            }
-        }
-        if !occupied {
-            world.voxels[index(cx * CUBE, cy * CUBE, cz * CUBE)] = blocks::STONE;
-        }
     }
 
     let triangles = world_mesh.len() / 3;

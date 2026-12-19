@@ -20,6 +20,9 @@
 #ifndef VOXEL_BINDING
 #define VOXEL_BINDING 10
 #endif
+#ifndef CHUNK_BINDING
+#define CHUNK_BINDING 18
+#endif
 #ifndef ATLAS_BINDING
 #define ATLAS_BINDING 12
 #endif
@@ -137,6 +140,10 @@ layout(set = 0, binding = ATLAS_BINDING) uniform sampler2DArray u_atlas;
 layout(std430, set = 0, binding = VOXEL_BINDING) readonly buffer VoxelBuffer {
     uint voxel_words[];
 } u_voxels;
+
+layout(std430, set = 0, binding = CHUNK_BINDING) readonly buffer ChunkBuffer {
+    uint chunk_nonempty[];
+} u_chunks;
 
 #ifdef RAY_QUERY
 layout(set = 0, binding = RAY_ACCEL_BINDING) uniform accelerationStructureEXT u_ray_accel;
@@ -296,16 +303,16 @@ int voxelAt(ivec3 c) {
     return int((word >> ((idx & 3) * 8)) & 255u);
 }
 
-// Occupancy flags are appended to the voxel word SSBO after the voxel array:
-// one u32 (0/1) per 8x8x8 metacube. Pure DDA uses this to skip empty chunks.
+// One u32 flag per metacube in the chunk lattice. This is scene-content
+// existence, independent of voxels: both the voxel world and the triangle
+// mesh world derive it from the geometry stored for each chunk.
 int chunkNonEmpty(ivec3 c) {
     ivec3 cd = u.cube_dims.xyz;
     if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, cd))) {
         return 0;
     }
-    uint base = uint(u.dims.x * u.dims.y * u.dims.z) >> 2;
     uint index = uint(c.x + cd.x * (c.y + cd.y * c.z));
-    return int(u_voxels.voxel_words[base + index] & 1u);
+    return int(u_chunks.chunk_nonempty[index] & 1u);
 }
 
 // Per-cell scalar cuts appended after the chunk flags as f32 bit patterns.
