@@ -363,7 +363,7 @@ float depthToZ(float depth) {
     return (zraw * 2.0 - 1.0) * R_BOUND;
 }
 
-bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, int viewHint, bool alignedHint, out Hit hit) {
+bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, int viewHint, bool alignedHint, vec2 texelJitter, out Hit hit) {
     // Same per-metacube occupancy quick-out as pure DDA. Empty cubes have no
     // geometry and their atlas layer stays transparent, so skip view selection
     // and all atlas lookups for them.
@@ -396,6 +396,8 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
     vec3 V = u.view_v[best].xyz;
     float un = dot(local, U) / R_BOUND;
     float vn = dot(local, V) / R_BOUND;
+    un += texelJitter.x;
+    vn += texelJitter.y;
     float zEntry = dot(local, n);
     float dn = dot(dir, n);
     if (dn > -1e-5) {
@@ -750,7 +752,7 @@ bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 //   2 = IX (impostor views for every cube, including the origin cube)
 //   3 = hardware ray query over the opaque triangle mesh (DDA-like exact path)
 // ---------------------------------------------------------------------------
-bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, bool alignedHint, out Hit hit) {
+bool traceSceneHintJitter(vec3 origin, vec3 dir, float maxDist, int viewHint, bool alignedHint, vec2 texelJitter, out Hit hit) {
     hit.pos = origin;
     hit.normal = vec3(0.0, 1.0, 0.0);
     hit.albedo = vec3(0.0);
@@ -796,7 +798,7 @@ bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, bool ali
     float firstEnd = min(tExit, maxDist);
     if (firstEnd > 1e-5) {
         if (traceType == 2) {
-            if (traceImpostor(c, origin, dir, 1e-4, firstEnd, true, viewHint, alignedHint, hit)) {
+            if (traceImpostor(c, origin, dir, 1e-4, firstEnd, true, viewHint, alignedHint, texelJitter, hit)) {
                 return true;
             }
         } else {
@@ -828,7 +830,7 @@ bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, bool ali
         float tLeave = min(tExit, maxDist);
         float tStart = tEnter + 1e-4;
         if (tStart < tLeave) {
-            if (traceImpostor(c, origin, dir, tStart, tLeave, false, viewHint, alignedHint, hit)) {
+            if (traceImpostor(c, origin, dir, tStart, tLeave, false, viewHint, alignedHint, texelJitter, hit)) {
                 return true;
             }
         }
@@ -837,6 +839,12 @@ bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, bool ali
         }
     }
     return false;
+}
+
+bool traceSceneHint(vec3 origin, vec3 dir, float maxDist, int viewHint, bool alignedHint, out Hit hit) {
+    return traceSceneHintJitter(
+        origin, dir, maxDist, viewHint, alignedHint, vec2(0.0), hit
+    );
 }
 
 bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
