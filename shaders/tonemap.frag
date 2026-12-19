@@ -166,22 +166,26 @@ vec3 sampleGiS0(vec3 p) {
         }
         if (w > fallbackW) {
             fallbackW = w;
-            fallbackA0 = g0.rgb;
+            fallbackA0 = (g0.rgb + imageLoad(gi1, cell).rgb
+                + imageLoad(gi2, cell).rgb + imageLoad(gi3, cell).rgb
+                + imageLoad(gi4, cell).rgb + imageLoad(gi5, cell).rgb) / 6.0;
         }
         w *= giProbeVisibility(cell, p);
         if (w <= 0.0) {
             continue;
         }
-        a0 += g0.rgb * w;
+        a0 += (g0.rgb + imageLoad(gi1, cell).rgb
+            + imageLoad(gi2, cell).rgb + imageLoad(gi3, cell).rgb
+            + imageLoad(gi4, cell).rgb + imageLoad(gi5, cell).rgb) * w;
         wsum += w;
     }
     if (wsum <= 1e-6) {
         if (fallbackW >= 0.0) {
-            return fallbackA0 * SH_C0;
+            return fallbackA0;
         }
         return hemisphereAmbient(vec3(0.0, 1.0, 0.0));
     }
-    return a0 / wsum * SH_C0;
+    return a0 / wsum;
 }
 
 void waterFogMarch(vec3 start, vec3 dir, float dist, out float transmit, out vec3 inScatter) {
