@@ -177,8 +177,8 @@ int chunkNonEmpty(ivec3 c) {
 
 // Per-interpolation-cell directional cuts are appended after the chunk flags
 // in the voxel SSBO as f32 bit patterns: 8 octants x 8 corner probes per cell.
-// Zero means no cut; otherwise the value is the fraction from the octant
-// sample toward the corner probe where its contribution stops interpolating.
+// Zero means no cut; otherwise the value is the fraction from the corner probe
+// toward the octant sample where interpolation stops.
 float probeInterpolationCut(ivec3 base, int octant, int corner) {
     ivec3 dims = u.dims.xyz;
     if (any(lessThan(base, ivec3(0))) || any(greaterThanEqual(base, dims))) {
@@ -189,6 +189,37 @@ float probeInterpolationCut(ivec3 base, int octant, int corner) {
     cutBase += uint(u.cube_dims.x * u.cube_dims.y * u.cube_dims.z);
     uint index = cutBase + cellIndex * 64u + uint(octant * 8 + corner);
     return uintBitsToFloat(u_voxels.voxel_words[index]);
+}
+
+// A corner remains usable while the interpolation position has not passed the
+// cut point on the corner-probe -> octant-sample segment. A zero cut means the
+// whole segment is open. This moves the old 0.5 hard switch to the actual
+// blocker intersection instead of snapping it at an octant boundary.
+bool probeInterpolationAllowed(
+    vec3 p,
+    ivec3 base,
+    int octant,
+    int corner
+) {
+    float cut = probeInterpolationCut(base, octant, corner);
+    if (cut <= 0.0) {
+        return true;
+    }
+    vec3 probe = vec3(base)
+        + vec3(
+            float(corner & 1),
+            float((corner >> 1) & 1),
+            float((corner >> 2) & 1)
+        ) + 0.5;
+    vec3 octantSample = vec3(base)
+        + vec3(
+            (octant & 1) != 0 ? 1.25 : 0.75,
+            (octant & 2) != 0 ? 1.25 : 0.75,
+            (octant & 4) != 0 ? 1.25 : 0.75
+        );
+    vec3 path = octantSample - probe;
+    float progress = dot(p - probe, path) / dot(path, path);
+    return progress <= cut;
 }
 
 // Texture array layer for a block and face index (+X,-X,+Y,-Y,+Z,-Z).
@@ -882,12 +913,11 @@ vec3 sampleGiBounce(vec3 p, vec3 n) {
                     continue;
                 }
                 int corner = dx | (dy << 1) | (dz << 2);
+                if (!probeInterpolationAllowed(p, base, octant, corner)) {
+                    continue;
+                }
                 vec3 wv = mix(vec3(1.0) - f, f, vec3(float(dx), float(dy), float(dz)));
                 float w = wv.x * wv.y * wv.z;
-                float cut = probeInterpolationCut(base, octant, corner);
-                if (cut > 0.0) {
-                    w *= clamp(cut, 0.0, 1.0);
-                }
                 if (w <= 0.0) {
                     continue;
                 }

@@ -135,7 +135,7 @@ void main() {
                 | (frac.z >= 0.5 ? 4 : 0);
             ivec3 corner = c - base;
             int cornerIndex = corner.x | (corner.y << 1) | (corner.z << 2);
-            if (probeInterpolationCut(base, octant, cornerIndex) <= 0.0) {
+            if (probeInterpolationAllowed(shifted, base, octant, cornerIndex)) {
                 bool useShift = true;
                 if (traceType == 2) {
                     // IX traces the origin metacube from its impostor view.

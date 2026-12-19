@@ -122,16 +122,16 @@ fn probe_blocker_cut(sample: Vec3, probe: Vec3, blocker: &ProbeBlocker) -> f32 {
     if hit.dot(blocker.u).abs() <= blocker.half_u + 1e-4
         && hit.dot(blocker.v).abs() <= blocker.half_v + 1e-4
     {
-        t
+        1.0 - t
     } else {
         0.0
     }
 }
 
 /// One scalar cut position per octant corner of each GI interpolation cell.
-/// Zero means no cut. Otherwise the value is the fraction, from the octant's
-/// sample toward the corner probe, at which a blocker intersects the segment;
-/// the shader stops that corner's contribution at this point.
+/// Zero means no cut. Otherwise the value is the fraction from the corner
+/// probe toward the octant sample at which the first blocker stops the
+/// interpolation.
 fn build_probe_interpolation_cuts(blockers: &[ProbeBlocker]) -> Vec<f32> {
     let cells = (WX * WY * WZ) as usize;
     let mut cuts = vec![0.0f32; cells * 64];
