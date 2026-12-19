@@ -42,11 +42,11 @@ pub const DEFAULT_EYE: [f32; 3] = [20.0, 42.0, 106.0];
 pub const DEFAULT_YAW: f32 = -0.88;
 pub const DEFAULT_PITCH: f32 = -0.33;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
-/// Update the whole probe volume in one dispatch so every probe in a sweep
-/// reads the same previous field generation. Partial sweeps mix two
-/// generations and bias the accumulated bounce transport.
-const GI_SLICES_PER_FRAME: i32 = 128;
-/// One synchronous sweep updates every GI probe once.
+/// Number of z slices written per frame while building the next generation.
+/// A sweep reads a frozen source field and swaps generations only when all
+/// slices are complete, so spreading the work does not mix generations.
+const GI_SLICES_PER_FRAME: i32 = 8;
+/// One complete staged sweep updates every GI probe once.
 const GI_FRAMES_PER_SWEEP: u32 = WZ as u32 / GI_SLICES_PER_FRAME as u32;
 /// Fixed GI update budget. After this many complete sweeps, stop updating.
 const GI_SWEEP_COUNT: u32 = 16;
@@ -5378,8 +5378,9 @@ impl Renderer {
         write_png_rgba(path, width, height, &rgba)
     }
 
-    /// Records the GI step (history copy, slice update) and returns the history
-    /// set that should be sampled by the graphics pass afterwards.
+    /// Records one slice batch of the next probe generation. Returns
+    /// `(sample_front, stepped, sweep_end)`: graphics sample the stable old
+    /// generation until the final batch completes the other history set.
     unsafe fn record_gi_commands(
         &self,
         cb: vk::CommandBuffer,
@@ -5389,14 +5390,14 @@ impl Renderer {
         gi_reset: bool,
         gi_slice: i32,
         gi_frame: u32,
-    ) -> usize {
+    ) -> (usize, bool, bool) {
         let dev = &self.core.device;
 
         // After the fixed sweep budget is exhausted there is nothing left to
         // update: skip the history copy and slice dispatch entirely. A pending
         // reset restarts accumulation.
         if !gi_reset && (!gi_enabled || self.gi_converged) {
-            return gi_front;
+            return (gi_front, false, false);
         }
 
         // Order previous submissions' GI reads/writes before this frame's
@@ -5418,35 +5419,41 @@ impl Renderer {
             cmd_clear_gi_set(dev, cb, &self.gi.moments);
         }
         if !gi_enabled {
-            return gi_front;
+            return (gi_front, false, false);
         }
         let next_front = 1 - gi_front;
+        let sweep_end = gi_slice + GI_SLICES_PER_FRAME >= WZ;
         let compute_set = self.gi.compute_sets[frame_slot][gi_front];
 
-        // Copy history into the ping-pong target (solid probes zeroed).
-        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.gi.copy_pipeline);
-        dev.cmd_bind_descriptor_sets(
-            cb,
-            vk::PipelineBindPoint::COMPUTE,
-            self.gi.pipeline_layout,
-            0,
-            &[compute_set],
-            &[],
-        );
-        dev.cmd_dispatch(
-            cb,
-            (WX as u32).div_ceil(4),
-            (WY as u32).div_ceil(4),
-            (WZ as u32).div_ceil(4),
-        );
-        barrier_memory(
-            dev,
-            cb,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-        );
+        if gi_slice == 0 {
+            // Seed the write generation once at the start of its sweep. This
+            // preserves probes skipped by the update while the remaining
+            // frames overwrite their own slices of the same target. Copying
+            // every frame would destroy slices already produced this sweep.
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.gi.copy_pipeline);
+            dev.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.gi.pipeline_layout,
+                0,
+                &[compute_set],
+                &[],
+            );
+            dev.cmd_dispatch(
+                cb,
+                (WX as u32).div_ceil(4),
+                (WY as u32).div_ceil(4),
+                (WZ as u32).div_ceil(4),
+            );
+            barrier_memory(
+                dev,
+                cb,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+        }
 
         // Update the selected probe slices from the old history.
         let update_pipeline = if self.trace_mode == TraceMode::Raycast {
@@ -5491,7 +5498,11 @@ impl Renderer {
             vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
         );
-        next_front
+        (
+            if sweep_end { next_front } else { gi_front },
+            true,
+            sweep_end,
+        )
     }
 
     /// Rebuilds the debug billboard vertex buffer for this frame's camera.
@@ -5548,12 +5559,14 @@ impl Renderer {
         self.billboards.counts[frame_slot] = n as u32;
     }
 
-    fn commit_gi_state(&mut self, next_front: usize) {
+    fn commit_gi_state(&mut self, stepped: bool, sweep_end: bool) {
         self.gi_reset_pending = false;
-        if self.gi_enabled && next_front != self.gi_front {
-            self.gi_front = next_front;
+        if stepped {
             self.gi_slice = (self.gi_slice + GI_SLICES_PER_FRAME) % WZ;
-            self.gi_frame = self.gi_frame.wrapping_add(1);
+            if sweep_end {
+                self.gi_front = 1 - self.gi_front;
+                self.gi_frame = self.gi_frame.wrapping_add(1);
+            }
         }
     }
 
@@ -6222,8 +6235,8 @@ impl Renderer {
         if self.csm_enabled && !shadow_pass_paused {
             self.record_shadow_pass(cb, frame);
         }
-        let next_front = if lighting_paused {
-            self.gi_front
+        let (next_front, gi_stepped, gi_sweep_end) = if lighting_paused {
+            (self.gi_front, false, false)
         } else {
             self.record_gi_commands(
                 cb,
@@ -6372,10 +6385,8 @@ impl Renderer {
         }
 
         if !lighting_paused {
-            let updated = next_front != self.gi_front;
-            let sweep_end = updated && self.gi_slice + GI_SLICES_PER_FRAME >= WZ;
-            self.commit_gi_state(next_front);
-            if sweep_end {
+            self.commit_gi_state(gi_stepped, gi_sweep_end);
+            if gi_sweep_end {
                 let sweeps = self.gi_frame / GI_FRAMES_PER_SWEEP;
                 if sweeps >= GI_SWEEP_COUNT {
                     self.gi_converged = true;
@@ -6503,8 +6514,8 @@ impl Renderer {
             self.record_shadow_pass(cb, frame_slot);
         }
 
-        let next_front = if lighting_paused {
-            self.gi_front
+        let (next_front, gi_stepped, gi_sweep_end) = if lighting_paused {
+            (self.gi_front, false, false)
         } else {
             self.record_gi_commands(
                 cb,
@@ -6599,10 +6610,8 @@ impl Renderer {
         );
 
         if !lighting_paused {
-            let updated = next_front != self.gi_front;
-            let sweep_end = updated && self.gi_slice + GI_SLICES_PER_FRAME >= WZ;
-            self.commit_gi_state(next_front);
-            if sweep_end {
+            self.commit_gi_state(gi_stepped, gi_sweep_end);
+            if gi_sweep_end {
                 let sweeps = self.gi_frame / GI_FRAMES_PER_SWEEP;
                 if sweeps >= GI_SWEEP_COUNT {
                     self.gi_converged = true;
@@ -6836,7 +6845,7 @@ mod tests {
 
     #[test]
     fn gi_sweeps_cover_every_slice() {
-        assert_eq!(GI_FRAMES_PER_SWEEP, 1);
+        assert_eq!(GI_FRAMES_PER_SWEEP, 16);
         assert_eq!(WZ % GI_SLICES_PER_FRAME, 0);
     }
 }

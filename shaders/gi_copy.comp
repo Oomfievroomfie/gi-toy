@@ -1,8 +1,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Copies the current GI history into the ping-pong target. Only the slices
-// updated this frame are changed afterwards.
+// Seeds the write generation from the frozen source at the start of a staged
+// sweep. Its slices are then replaced as the sweep progresses; the generations
+// swap only once every slice has been written.
 
 #define GI_VIS_BINDING 15
 #define GI_VIS_DST_BINDING 16
