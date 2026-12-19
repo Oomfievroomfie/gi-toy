@@ -42,6 +42,10 @@ pub const DEFAULT_EYE: [f32; 3] = [20.0, 42.0, 106.0];
 pub const DEFAULT_YAW: f32 = -0.88;
 pub const DEFAULT_PITCH: f32 = -0.33;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
+/// GI probe grid: half resolution in each axis, two world units per probe.
+const GI_WX: i32 = WX / 2;
+const GI_WY: i32 = WY / 2;
+const GI_WZ: i32 = WZ / 2;
 /// Number of z slices written per frame while building the next generation.
 /// A sweep reads a frozen source field and swaps generations only when all
 /// slices are complete, so spreading the work does not mix generations.
@@ -3014,9 +3018,9 @@ unsafe fn create_gi_resources(
 ) -> Result<GiResources, String> {
     let mut images = [[GI_EMPTY; 8]; 2];
     let extent = vk::Extent3D {
-        width: WX as u32,
-        height: WY as u32,
-        depth: WZ as u32,
+        width: GI_WX as u32,
+        height: GI_WY as u32,
+        depth: GI_WZ as u32,
     };
     for set in 0..2 {
         for i in 0..8 {
@@ -3045,9 +3049,9 @@ unsafe fn create_gi_resources(
         }
     }
     let moment_extent = vk::Extent3D {
-        width: (WX * 8) as u32,
-        height: (WY * 4) as u32,
-        depth: WZ as u32,
+        width: (GI_WX * 8) as u32,
+        height: (GI_WY * 4) as u32,
+        depth: GI_WZ as u32,
     };
     let mut moments = [GI_EMPTY; 2];
     for set in 0..2 {
@@ -4404,11 +4408,12 @@ unsafe fn create_render_assets(
         water.normal_view,
         water.depth_view,
     );
-    let gi_mib = (2.0 * 8.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
-    let vis_mib = (2.0 * 32.0 * WX as f64 * WY as f64 * WZ as f64 * 4.0) / (1024.0 * 1024.0);
+    let gi_mib = (2.0 * 8.0 * GI_WX as f64 * GI_WY as f64 * GI_WZ as f64 * 8.0) / (1024.0 * 1024.0);
+    let vis_mib =
+        (2.0 * 32.0 * GI_WX as f64 * GI_WY as f64 * GI_WZ as f64 * 4.0) / (1024.0 * 1024.0);
     println!(
         "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 packed images each, {:.1} MiB), 8x4 2:1-packed octahedral visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
-        WX * WY * WZ, gi_mib, vis_mib, GI_SLICES_PER_FRAME
+        GI_WX * GI_WY * GI_WZ, gi_mib, vis_mib, GI_SLICES_PER_FRAME
     );
     Ok(RenderAssets {
         pool,
@@ -5474,7 +5479,7 @@ impl Renderer {
             return (gi_front, false, false);
         }
         let next_front = 1 - gi_front;
-        let sweep_end = gi_slice + GI_SLICES_PER_FRAME >= WZ;
+        let sweep_end = gi_slice + GI_SLICES_PER_FRAME >= GI_WZ;
         let compute_set = self.gi.compute_sets[frame_slot][gi_front];
 
         if gi_slice == 0 {
@@ -5493,9 +5498,9 @@ impl Renderer {
             );
             dev.cmd_dispatch(
                 cb,
-                (WX as u32).div_ceil(4),
-                (WY as u32).div_ceil(4),
-                (WZ as u32).div_ceil(4),
+                (GI_WX as u32).div_ceil(4),
+                (GI_WY as u32).div_ceil(4),
+                (GI_WZ as u32).div_ceil(4),
             );
             barrier_memory(
                 dev,
@@ -5538,8 +5543,8 @@ impl Renderer {
         );
         dev.cmd_dispatch(
             cb,
-            (WX as u32).div_ceil(4),
-            (WY as u32).div_ceil(4),
+            (GI_WX as u32).div_ceil(4),
+            (GI_WY as u32).div_ceil(4),
             (GI_SLICES_PER_FRAME as u32).div_ceil(4),
         );
         barrier_memory(
@@ -5614,7 +5619,7 @@ impl Renderer {
     fn commit_gi_state(&mut self, stepped: bool, sweep_end: bool) {
         self.gi_reset_pending = false;
         if stepped {
-            self.gi_slice = (self.gi_slice + GI_SLICES_PER_FRAME) % WZ;
+            self.gi_slice = (self.gi_slice + GI_SLICES_PER_FRAME) % GI_WZ;
             if sweep_end {
                 self.gi_front = 1 - self.gi_front;
                 // One completed staged sweep; this also selects the probe
@@ -6899,6 +6904,6 @@ mod tests {
 
     #[test]
     fn gi_sweeps_cover_every_slice() {
-        assert_eq!(WZ % GI_SLICES_PER_FRAME, 0);
+        assert_eq!(GI_WZ % GI_SLICES_PER_FRAME, 0);
     }
 }

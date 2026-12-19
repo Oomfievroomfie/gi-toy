@@ -108,10 +108,10 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
 // probe interpolation in sampleGiBounce but ignores the directional L1 term:
 // fog in-scatter is isotropic and only needs the zeroth-order radiance.
 vec3 sampleGiS0(vec3 p) {
-    vec3 q = p - 0.5;
+    vec3 q = p / GI_SPACING - 0.5;
     ivec3 base = ivec3(floor(q));
     vec3 f = q - vec3(base);
-    ivec3 dims = u.dims.xyz;
+    ivec3 dims = giDims();
     int octant = (f.x >= 0.5 ? 1 : 0)
         | (f.y >= 0.5 ? 2 : 0)
         | (f.z >= 0.5 ? 4 : 0);

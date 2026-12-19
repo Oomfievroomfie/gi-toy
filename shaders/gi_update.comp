@@ -122,12 +122,12 @@ vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
 void main() {
     ivec3 c = ivec3(gl_GlobalInvocationID);
     c.z += pc.range.x;
-    ivec3 dims = u.dims.xyz;
+    ivec3 dims = giDims();
     if (c.z >= pc.range.x + pc.range.y || any(greaterThanEqual(c, dims))) {
         return;
     }
     int traceType = TRACE_TYPE;
-    vec3 probePos = vec3(c) + 0.5;
+    vec3 probePos = giProbePosition(c);
     if (traceType == 1) {
         if (voxelAt(c) != 0) {
             return;

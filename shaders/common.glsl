@@ -93,6 +93,10 @@ layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
     Scene u;
 };
 
+const float GI_SPACING = 2.0;
+ivec3 giDims() { return ivec3(u.dims.xyz) >> 1; }
+vec3 giProbePosition(ivec3 cell) { return (vec3(cell) + 0.5) * GI_SPACING; }
+
 int activeViewCount() {
     return int(u.shadow_params.w + 0.5);
 }
@@ -252,7 +256,7 @@ float giChebyshevVisibility(vec2 moments, float dist) {
 }
 
 float giProbeVisibility(ivec3 cell, vec3 point) {
-    vec3 delta = point - (vec3(cell) + 0.5);
+    vec3 delta = point - giProbePosition(cell);
     float dist = length(delta);
     if (dist < 1e-4) return 1.0;
     vec2 uv = giVisibilityUV(delta / dist);
@@ -981,10 +985,10 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 // are skipped; the remaining air probes are renormalized.
 // ---------------------------------------------------------------------------
 vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
-    vec3 q = p - 0.5;
+    vec3 q = p / GI_SPACING - 0.5;
     ivec3 base = ivec3(floor(q));
     vec3 f = q - vec3(base);
-    ivec3 dims = u.dims.xyz;
+    ivec3 dims = giDims();
     vec3 surfacePoint = p - n * 0.75;
 
     vec3 c0 = vec3(0.0);
@@ -1018,7 +1022,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         }
         float w = kernel;
         if (useVisibility) {
-            vec3 toProbe = vec3(cell) + 0.5 - surfacePoint;
+            vec3 toProbe = giProbePosition(cell) - surfacePoint;
             float probeDist = length(toProbe);
             vec3 probeDir = toProbe / max(probeDist, 1e-4);
             float normalWeight = max(dot(n, probeDir), 0.0);
@@ -1038,7 +1042,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 // actual geometry. Other modes use their visibility moments
                 // below, just like final shading.
                 vec3 rayOrigin = surfacePoint + n * 0.05;
-                vec3 toProbeRay = vec3(cell) + 0.5 - rayOrigin;
+                vec3 toProbeRay = giProbePosition(cell) - rayOrigin;
                 float rayLen = length(toProbeRay);
                 Hit blocker;
                 if (traceSceneHint(

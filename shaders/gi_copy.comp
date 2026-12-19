@@ -22,7 +22,7 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 void main() {
     ivec3 c = ivec3(gl_GlobalInvocationID);
-    ivec3 dims = u.dims.xyz;
+    ivec3 dims = giDims();
     if (any(greaterThanEqual(c, dims))) {
         return;
     }
