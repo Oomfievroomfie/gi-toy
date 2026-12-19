@@ -265,6 +265,7 @@ struct Hit {
     vec3 normal;       // estimated surface normal (depth gradient or voxel face)
     vec3 albedo;
     float t;
+    bool backface;     // Raycast only: crossed the primitive from its back side
 };
 
 int voxelAt(ivec3 c) {
@@ -663,6 +664,7 @@ bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     hit.normal = vec3(0.0, 1.0, 0.0);
     hit.albedo = vec3(0.0);
     hit.t = 0.0;
+    hit.backface = false;
 
     ivec3 dims = u.dims.xyz;
     ivec3 v = ivec3(floor(origin + dir * 1e-4));
@@ -803,6 +805,7 @@ bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     hit.normal = vec3(0.0, 1.0, 0.0);
     hit.albedo = vec3(0.0);
     hit.t = 0.0;
+    hit.backface = false;
     rayQueryEXT q;
     rayQueryInitializeEXT(
         q,
@@ -848,6 +851,7 @@ bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
         + u_ray_vertices.ray_vertex_floats[v2 * 9 + 8] * bary.y;
     hit.albedo = textureLod(u_atlas, vec3(uv, layer), 0.0).rgb;
     hit.t = t;
+    hit.backface = !rayQueryGetIntersectionFrontFaceEXT(q, true);
     return true;
 }
 #endif
@@ -864,6 +868,7 @@ bool traceSceneHintJitter(vec3 origin, vec3 dir, float maxDist, int viewHint, bo
     hit.normal = vec3(0.0, 1.0, 0.0);
     hit.albedo = vec3(0.0);
     hit.t = 0.0;
+    hit.backface = false;
 
     int traceType = TRACE_TYPE;
 #ifdef RAY_QUERY

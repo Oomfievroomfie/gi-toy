@@ -184,6 +184,13 @@ void main() {
             destJitter,
             h
         );
+        if (rayHit && traceType == 3 && h.backface) {
+            // An unculled ray query from an interior probe exits solid
+            // geometry through a back face. Do not turn that exit surface
+            // into a sunlit emitter inside the wall. Leaving the probe's
+            // history untouched keeps it out of both shading and bounces.
+            return;
+        }
         if (!rayHit) {
             radiance = skyRadiance(dir);
         } else {
