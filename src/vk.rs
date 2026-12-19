@@ -46,9 +46,8 @@ const MAX_FRAMES_IN_FLIGHT: usize = 2;
 /// A sweep reads a frozen source field and swaps generations only when all
 /// slices are complete, so spreading the work does not mix generations.
 const GI_SLICES_PER_FRAME: i32 = 8;
-/// One complete staged sweep updates every GI probe once.
-const GI_FRAMES_PER_SWEEP: u32 = WZ as u32 / GI_SLICES_PER_FRAME as u32;
 /// Fixed GI update budget. After this many complete sweeps, stop updating.
+/// `gi_frame` counts completed staged sweeps, not rendered frames.
 const GI_SWEEP_COUNT: u32 = 16;
 const _: () = assert!((WZ as u32) % (GI_SLICES_PER_FRAME as u32) == 0);
 const WORDS_PER_BC_LAYER: u32 = (ATLAS_W / 4) * (ATLAS_H / 4) * 2; // 8704 BC blocks, 2 uints each
@@ -5618,6 +5617,8 @@ impl Renderer {
             self.gi_slice = (self.gi_slice + GI_SLICES_PER_FRAME) % WZ;
             if sweep_end {
                 self.gi_front = 1 - self.gi_front;
+                // One completed staged sweep; this also selects the probe
+                // rotation sampled by every slice of the generation.
                 self.gi_frame = self.gi_frame.wrapping_add(1);
             }
         }
@@ -6440,7 +6441,7 @@ impl Renderer {
         if !lighting_paused {
             self.commit_gi_state(gi_stepped, gi_sweep_end);
             if gi_sweep_end {
-                let sweeps = self.gi_frame / GI_FRAMES_PER_SWEEP;
+                let sweeps = self.gi_frame;
                 if sweeps >= GI_SWEEP_COUNT {
                     self.gi_converged = true;
                     println!("GI finished its fixed {}-sweep budget", sweeps);
@@ -6665,7 +6666,7 @@ impl Renderer {
         if !lighting_paused {
             self.commit_gi_state(gi_stepped, gi_sweep_end);
             if gi_sweep_end {
-                let sweeps = self.gi_frame / GI_FRAMES_PER_SWEEP;
+                let sweeps = self.gi_frame;
                 if sweeps >= GI_SWEEP_COUNT {
                     self.gi_converged = true;
                     println!("GI finished its fixed {}-sweep budget", sweeps);
@@ -6898,7 +6899,6 @@ mod tests {
 
     #[test]
     fn gi_sweeps_cover_every_slice() {
-        assert_eq!(GI_FRAMES_PER_SWEEP, 16);
         assert_eq!(WZ % GI_SLICES_PER_FRAME, 0);
     }
 }
