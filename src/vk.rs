@@ -1506,6 +1506,7 @@ struct GraphicsPipelineDesc<'a> {
     depth_format: vk::Format,
     depth_test: bool,
     blend: bool,
+    cull_mode: vk::CullModeFlags,
     layout: vk::PipelineLayout,
 }
 
@@ -1552,7 +1553,7 @@ unsafe fn create_graphics_pipeline_depth_write(
         .depth_clamp_enable(false)
         .rasterizer_discard_enable(false)
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
+        .cull_mode(desc.cull_mode)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(false)
         .line_width(1.0);
@@ -2384,6 +2385,7 @@ unsafe fn create_impostor_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: false,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: impostor_pipeline_layout,
         },
     )?;
@@ -3334,6 +3336,7 @@ unsafe fn create_graphics_resources(
                 depth_format: vk::Format::UNDEFINED,
                 depth_test: false,
                 blend: false,
+                cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline_layout,
             },
         )?,
@@ -3348,6 +3351,7 @@ unsafe fn create_graphics_resources(
                 depth_format: vk::Format::UNDEFINED,
                 depth_test: false,
                 blend: false,
+                cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline_layout,
             },
         )?,
@@ -3362,6 +3366,7 @@ unsafe fn create_graphics_resources(
                 depth_format: vk::Format::UNDEFINED,
                 depth_test: false,
                 blend: false,
+                cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline_layout,
             },
         )?,
@@ -3378,6 +3383,7 @@ unsafe fn create_graphics_resources(
                 depth_format: vk::Format::UNDEFINED,
                 depth_test: false,
                 blend: false,
+                cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline_layout,
             },
         )?)
@@ -3395,6 +3401,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: false,
             blend: false,
+            cull_mode: vk::CullModeFlags::NONE,
             layout: pipeline_layout,
         },
     )?;
@@ -3441,6 +3448,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: true,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: pipeline_layout,
         },
     )?;
@@ -3455,6 +3463,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: false,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: pipeline_layout,
         },
         false,
@@ -3471,6 +3480,7 @@ unsafe fn create_graphics_resources(
                 depth_format: DEPTH_FORMAT,
                 depth_test: true,
                 blend: true,
+                cull_mode: vk::CullModeFlags::BACK,
                 layout: pipeline_layout,
             },
         )?)
@@ -3489,6 +3499,7 @@ unsafe fn create_graphics_resources(
                 depth_format: DEPTH_FORMAT,
                 depth_test: true,
                 blend: false,
+                cull_mode: vk::CullModeFlags::BACK,
                 layout: pipeline_layout,
             },
             false,
@@ -3507,6 +3518,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: true,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: pipeline_layout,
         },
     )?;
@@ -3521,6 +3533,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: false,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: pipeline_layout,
         },
         false,
@@ -3536,6 +3549,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: true,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: pipeline_layout,
         },
     )?;
@@ -3550,6 +3564,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: false,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: pipeline_layout,
         },
         false,
@@ -3591,6 +3606,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: false,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: pipeline_layout,
         },
     )?;
@@ -3605,6 +3621,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: false,
+            cull_mode: vk::CullModeFlags::BACK,
             layout: pipeline_layout,
         },
     )?;
@@ -3620,6 +3637,7 @@ unsafe fn create_graphics_resources(
                 depth_format: DEPTH_FORMAT,
                 depth_test: true,
                 blend: false,
+                cull_mode: vk::CullModeFlags::BACK,
                 layout: pipeline_layout,
             },
         )?)
@@ -3638,6 +3656,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: false,
             blend: false,
+            cull_mode: vk::CullModeFlags::NONE,
             layout: pipeline_layout,
         },
     )?;
@@ -3653,6 +3672,7 @@ unsafe fn create_graphics_resources(
                 depth_format: DEPTH_FORMAT,
                 depth_test: false,
                 blend: false,
+                cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline_layout,
             },
         )?)
@@ -3690,6 +3710,7 @@ unsafe fn create_graphics_resources(
             depth_format: vk::Format::UNDEFINED,
             depth_test: false,
             blend: false,
+            cull_mode: vk::CullModeFlags::NONE,
             layout: pipeline_layout,
         },
     )?;
@@ -3704,6 +3725,7 @@ unsafe fn create_graphics_resources(
             depth_format: DEPTH_FORMAT,
             depth_test: true,
             blend: false,
+            cull_mode: vk::CullModeFlags::NONE,
             layout: pipeline_layout,
         },
     )?;
