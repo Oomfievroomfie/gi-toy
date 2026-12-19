@@ -38,7 +38,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `W` `A` `S` `D` | Fly relative to the view |
 | `Space` / `Shift` | Fly up / down |
 | `Ctrl` | Speed boost |
-| `G` | Cycle lighting: **GI -> no GI, no shadows -> GI**. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
+| `G` | Cycle lighting: **GI -> no GI -> GI**. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
 | `R` | Reset GI history |
 | `V` | Cycle view: **mesh -> impostor billboard debug -> lit impostor billboard debug -> impostor trace debug** (water-style non-aligned GI trace) |
 | `N` | Cycle the active impostor view set: **tilted 34 -> Tammes 32 -> classic 26 -> Tammes 16 -> tilted 34**. Resets GI accumulation |
@@ -51,7 +51,7 @@ Click the window to capture the mouse for first-person noclip flight.
 
 The demo starts in the air above the forest. If the executable is launched without an attached terminal, its console window is hidden at startup; launching it from a terminal keeps the logs visible.
 
-The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / no GI unshadowed), trace type (DDA / RAYCAST / I / IX), view (mesh/billboards), vsync state, CSM on/off and a frame-time readout.
+The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / no GI with CSM or unshadowed sun), trace type (DDA / RAYCAST / I / IX), view (mesh/billboards), vsync state, CSM on/off and a frame-time readout.
 
 ### Headless mode (offscreen, no window)
 
@@ -74,7 +74,7 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--frames N` | Number of frames to render; each frame updates 8 GI z-slices (default 512) |
 | `--width W`, `--height H` | Output size (default 1280 × 720) |
 | `--camera X,Y,Z,YAW,PITCH` | Camera eye and look angles in radians |
-| `--gi-off` | Non-GI fallback: unshadowed direct sun plus hemisphere ambient gradient (no GI accumulation; history is cleared) |
+| `--gi-off` | Non-GI fallback: hemisphere ambient gradient plus CSM direct sun when `--csm` is enabled, or unshadowed direct sun otherwise (no GI accumulation; history is cleared) |
 | `--impostor-debug` | Draw the billboard debug view |
 | `--impostor-lit-debug` | Billboard debug view using rendered impostor normals and current sun shadows |
 | `--impostor-trace-debug` | Fullscreen water-style non-aligned impostor/GI trace debug view (`--impostor-gitrace-debug` is an alias) |
@@ -191,7 +191,7 @@ No ray-tracing hardware or RT extensions are used.
 - GI runs for a fixed **16 sweeps** (16 frames per sweep at 8 slices per frame). After the sixteenth sweep completes, the history copy and slice-update dispatches are skipped entirely. There is no convergence threshold or probe-statistics readback. A reset, lighting-mode change, or trace-type change restarts accumulation and updates.
 - While any impostor/billboard debug view (`V` / `--impostor-debug` / `--impostor-lit-debug` / `--impostor-trace-debug`) is active, GI updates are paused. The plain debug mode also skips the CSM shadow pass; the lit and trace debug modes run the CSM shadow pass when CSM is enabled so their rendered normals receive the current sun shadows. GI state/history is frozen and resumes when the debug view is left.
 - With GI on, terrain fragments add direct sun (CSM when enabled; otherwise unshadowed) plus the tetrahedrally interpolated indirect SH field. If the lookup has no valid in-bounds air probes (faces on or outside the world boundary), it falls back to the same hemisphere ambient gradient instead of black.
-- With GI off there is one fallback mode. It uses a hemisphere ambient gradient (cool sky ambient on upward faces blending to warm ground bounce on downward faces), skips GI lookups, and leaves direct sun unshadowed (with `--gi-off` / unshadowed mode). Leaving GI clears both ping-pong history sets.
+- With GI off there are two fallback lighting paths. Both use a hemisphere ambient gradient and skip GI lookups. With CSM enabled, direct sun is shadowed by CSM (the no-GI + CSM mode); with CSM disabled, direct sun is unshadowed. Leaving GI clears both ping-pong history sets.
 
 The GI field is progressive and temporally accumulated (DDGI-style probe grid with L1 radiance), not a per-frame direct solve.
 

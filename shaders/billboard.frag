@@ -126,7 +126,7 @@ void main() {
         float ndlShape = max(dot(shadingN, sunDir), 0.0);
         float lighting_mode = u.gi_params.y;
         bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
-        if (gi_enabled && ndlShape > 0.0 && u.shadow_params.x > 0.5) {
+        if (ndlShape > 0.0 && u.shadow_params.x > 0.5) {
             visibility = sampleCsm(surface + sunDir * 0.6, shadingN, ndlShape);
         }
     }

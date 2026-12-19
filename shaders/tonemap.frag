@@ -91,7 +91,7 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     float ndl = max(dot(rn, sunDir), 0.0);
     float visibility = 1.0;
     float sunBias = exactTrace ? 0.0 : 1.2;
-    if ((forceDda || gi_enabled) && ndl > 0.0 && USE_CSM) {
+    if (ndl > 0.0 && USE_CSM) {
         visibility = sampleCsm(rh.pos + sunDir * sunBias, rn, ndl);
     }
     vec3 direct = u.sun_color.rgb * (ndl * visibility);
@@ -232,7 +232,7 @@ void main() {
 
             float ndl = max(dot(n, sunDir), 0.0);
             float visibility = 1.0;
-            if (gi_enabled && ndl > 0.0 && USE_CSM) {
+            if (ndl > 0.0 && USE_CSM) {
                 visibility = sampleCsm(v_pos, n, ndl);
             }
             vec3 direct = u.sun_color.rgb * (ndl * visibility);

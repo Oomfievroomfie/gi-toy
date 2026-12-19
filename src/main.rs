@@ -27,7 +27,7 @@ HEADLESS OPTIONS:
   --width W                 Output width in pixels (default: 1280)
   --height H                Output height in pixels (default: 720)
   --camera X,Y,Z,YAW,PITCH  Camera eye and look angles in radians (default: elevated scenic view, yaw -0.88, pitch -0.33)
-  --gi-off                  Non-GI fallback: unshadowed sun plus hemisphere ambient
+  --gi-off                  Non-GI fallback: hemisphere ambient; --csm selects CSM sun shadows
   --impostor-debug          Billboards showing each metacube's selected impostor view (debug view)
   --impostor-lit-debug      Billboards with impostor normals and current sun-shadow mode
   --impostor-trace-debug    Fullscreen water-style non-aligned impostor/GI trace debug view
@@ -50,7 +50,7 @@ WINDOW CONTROLS:
   W A S D             Fly relative to the view
   Space / Shift       Fly up / down
   Ctrl                Speed boost
-  G                   Cycle lighting: GI -> no GI, no shadows
+  G                   Cycle lighting: GI -> no GI (M selects CSM shadows)
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug -> impostor trace debug
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
@@ -278,7 +278,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     let mode = if opts.gi {
         vk::LightingMode::Gi
     } else {
-        vk::LightingMode::NoGiNoShadows
+        vk::LightingMode::NoGi
     };
     renderer.set_lighting_mode(mode);
     renderer.set_billboard_mode(opts.billboard_mode);

@@ -65,14 +65,14 @@ const SHADOW_FAR: f32 = 240.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LightingMode {
     Gi,
-    NoGiNoShadows,
+    NoGi,
 }
 
 impl LightingMode {
     pub fn label(self) -> &'static str {
         match self {
             LightingMode::Gi => "GI",
-            LightingMode::NoGiNoShadows => "no GI, no shadows",
+            LightingMode::NoGi => "no GI",
         }
     }
 }
@@ -4609,10 +4609,17 @@ fn hud_lines(
                 csm_label
             )
         }
-        LightingMode::NoGiNoShadows => format!(
-            "GI OFF  SUN UNSHADOWED  VIEW {}  VSYNC {}  CSM {}",
-            view, vsync_label, csm_label
-        ),
+        LightingMode::NoGi => {
+            let shadow_label = if csm {
+                "SUN CSM SHADOWS"
+            } else {
+                "SUN UNSHADOWED"
+            };
+            format!(
+                "GI OFF  {}  VIEW {}  VSYNC {}  CSM {}",
+                shadow_label, view, vsync_label, csm_label
+            )
+        }
     };
     line2.push_str(&format!("  FPS {:.0}", fps));
     if impostor_completed < impostor_total {
@@ -4984,7 +4991,7 @@ impl Renderer {
         if self.gi_enabled {
             LightingMode::Gi
         } else {
-            LightingMode::NoGiNoShadows
+            LightingMode::NoGi
         }
     }
 
@@ -5004,8 +5011,8 @@ impl Renderer {
 
     pub fn cycle_lighting_mode(&mut self) -> LightingMode {
         let next = match self.lighting_mode() {
-            LightingMode::Gi => LightingMode::NoGiNoShadows,
-            LightingMode::NoGiNoShadows => LightingMode::Gi,
+            LightingMode::Gi => LightingMode::NoGi,
+            LightingMode::NoGi => LightingMode::Gi,
         };
         self.set_lighting_mode(next);
         next

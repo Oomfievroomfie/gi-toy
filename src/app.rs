@@ -91,7 +91,7 @@ impl AppState {
         };
         let trace = match lighting {
             LightingMode::Gi => self.renderer.trace_mode().label(),
-            LightingMode::NoGiNoShadows => "UNSHADOWED",
+            LightingMode::NoGi => "UNSHADOWED",
         };
         let vsync = if self.renderer.vsync_enabled() {
             "on"
