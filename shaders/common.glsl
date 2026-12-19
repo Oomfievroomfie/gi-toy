@@ -95,7 +95,15 @@ layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
 
 const float GI_SPACING = 2.0;
 ivec3 giDims() { return ivec3(u.dims.xyz) >> 1; }
-vec3 giProbePosition(ivec3 cell) { return (vec3(cell) + 0.5) * GI_SPACING; }
+// The storage lattice stays rectangular, but alternate horizontal layers are
+// displaced by half a grid cell in both x and z. A probe position is always
+// derived from its storage cell so updating, visibility, and interpolation
+// cannot disagree about the staggered geometry.
+vec3 giProbePosition(ivec3 cell) {
+    float stagger = float(cell.y & 1);
+    return (vec3(cell) + vec3(0.5 + 0.5 * stagger, 0.5, 0.5 + 0.5 * stagger))
+        * GI_SPACING;
+}
 
 int activeViewCount() {
     return int(u.shadow_params.w + 0.5);
@@ -981,15 +989,151 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 }
 
 // ---------------------------------------------------------------------------
-// Trilinear lookup of the incident-radiance SH probe field. Solid probe cells
-// are skipped; the remaining air probes are renormalized.
+// Interpolation on the staggered probe lattice. Alternate y layers are offset
+// by half a cell in x and z, so the regular-grid trilinear cube no longer
+// matches the sample neighbourhood. In coordinates local to one slab, lower
+// probes sit at integer (a,b) and upper probes at (a+1/2,b+1/2).
+//
+// Each slab is tiled by:
+//   * upward square pyramids: a lower-layer square with an upper probe as apex;
+//   * inverted square pyramids: a lower probe as apex with an upper-layer
+//     square as base; and
+//   * two edge tetrahedra per cell, filling the corridors left between those
+//     pyramids (the two pyramid families alone cover only 2/3 of the slab).
+//
+// The two pyramid types use bilinear cross-sections and blend linearly in y.
+// The edge tetrahedra use ordinary barycentric coordinates. Together these
+// closed cells form a conforming Delaunay partition: weights are nonnegative,
+// sum to one, and reproduce every probe position exactly. Up to six probes
+// contribute to a sample. Outside the y extent, the nearest layer is sampled
+// bilinearly, matching the old trilinear lookup's one-sided extrapolation.
 // ---------------------------------------------------------------------------
+void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
+    for (int i = 0; i < 6; i++) {
+        cells[i] = ivec3(0);
+        weights[i] = 0.0;
+    }
+    vec3 g = p / GI_SPACING;
+    ivec3 dims = giDims();
+    if (g.y < 0.0 || g.y >= float(dims.y) + 0.5) {
+        return;
+    }
+
+    // Below the first / above the last layer, interpolate on that layer.
+    if (g.y < 0.5 || g.y >= float(dims.y) - 0.5) {
+        int layer = g.y < 0.5 ? 0 : dims.y - 1;
+        int parity = layer & 1;
+        float a = g.x - (0.5 + 0.5 * float(parity));
+        float b = g.z - (0.5 + 0.5 * float(parity));
+        int i = int(floor(a));
+        int k = int(floor(b));
+        float fu = a - float(i);
+        float fv = b - float(k);
+        cells[0] = ivec3(i, layer, k);
+        cells[1] = ivec3(i + 1, layer, k);
+        cells[2] = ivec3(i, layer, k + 1);
+        cells[3] = ivec3(i + 1, layer, k + 1);
+        weights[0] = (1.0 - fu) * (1.0 - fv);
+        weights[1] = fu * (1.0 - fv);
+        weights[2] = (1.0 - fu) * fv;
+        weights[3] = fu * fv;
+        return;
+    }
+
+    int j = int(floor(g.y - 0.5));
+    float t = g.y - (float(j) + 0.5);
+    int parity = j & 1;
+    float a = g.x - (0.5 + 0.5 * float(parity));
+    float b = g.z - (0.5 + 0.5 * float(parity));
+    int i = int(floor(a));
+    int k = int(floor(b));
+    float u = a - float(i);
+    float v = b - float(k);
+    int ai = int(floor(a + 0.5));
+    int bk = int(floor(b + 0.5));
+    float da = abs(a - float(ai));
+    float db = abs(b - float(bk));
+    float halfT = 0.5 * t;
+
+    // The four comparisons (da,db against t/2) select the Delaunay cell.
+    // At the upper layer choose the inverted pyramids outright; otherwise
+    // the measure-zero equality cases could select a collapsed cell and
+    // divide by (1-t). The tiny bias here is far below probe spacing.
+    bool upperPyramid = t >= 1.0 - 1e-6
+        || (da < halfT && db < halfT);
+    if (upperPyramid) {
+        float dx = a - float(ai);
+        float dz = b - float(bk);
+        float bu = 0.5 + dx / t;
+        float bv = 0.5 + dz / t;
+        cells[0] = ivec3(ai, j, bk);
+        weights[0] = 1.0 - t;
+        cells[1] = ivec3(ai - 1 + parity, j + 1, bk - 1 + parity);
+        cells[2] = ivec3(ai + parity, j + 1, bk - 1 + parity);
+        cells[3] = ivec3(ai - 1 + parity, j + 1, bk + parity);
+        cells[4] = ivec3(ai + parity, j + 1, bk + parity);
+        weights[1] = t * (1.0 - bu) * (1.0 - bv);
+        weights[2] = t * bu * (1.0 - bv);
+        weights[3] = t * (1.0 - bu) * bv;
+        weights[4] = t * bu * bv;
+    } else if (da >= halfT && db >= halfT) {
+        // Upward pyramid: lower square base, upper probe at its centre.
+        float inv = 1.0 / (1.0 - t);
+        float bu = (u - 0.5 * t) * inv;
+        float bv = (v - 0.5 * t) * inv;
+        float baseWeight = 1.0 - t;
+        cells[0] = ivec3(i, j, k);
+        cells[1] = ivec3(i + 1, j, k);
+        cells[2] = ivec3(i, j, k + 1);
+        cells[3] = ivec3(i + 1, j, k + 1);
+        cells[4] = ivec3(i + parity, j + 1, k + parity);
+        weights[0] = baseWeight * (1.0 - bu) * (1.0 - bv);
+        weights[1] = baseWeight * bu * (1.0 - bv);
+        weights[2] = baseWeight * (1.0 - bu) * bv;
+        weights[3] = baseWeight * bu * bv;
+        weights[4] = t;
+    } else if (da >= halfT) {
+        // Tetrahedron around a lower-layer x-aligned edge. Its opposite edge
+        // joins two upper probes flanking that edge in z.
+        float bu = (a - float(i) - 0.5 * t) / (1.0 - t);
+        float dz = b - float(bk);
+        float lowerWeight = 1.0 - t;
+        cells[0] = ivec3(i, j, bk);
+        cells[1] = ivec3(i + 1, j, bk);
+        cells[2] = ivec3(i + parity, j + 1, bk - 1 + parity);
+        cells[3] = ivec3(i + parity, j + 1, bk + parity);
+        weights[0] = lowerWeight * (1.0 - bu);
+        weights[1] = lowerWeight * bu;
+        weights[2] = halfT - dz;
+        weights[3] = halfT + dz;
+    } else if (db >= halfT) {
+        // Tetrahedron around a lower-layer z-aligned edge.
+        float bv = (b - float(k) - 0.5 * t) / (1.0 - t);
+        float dx = a - float(ai);
+        float lowerWeight = 1.0 - t;
+        cells[0] = ivec3(ai, j, k);
+        cells[1] = ivec3(ai, j, k + 1);
+        cells[2] = ivec3(ai - 1 + parity, j + 1, k + parity);
+        cells[3] = ivec3(ai + parity, j + 1, k + parity);
+        weights[0] = lowerWeight * (1.0 - bv);
+        weights[1] = lowerWeight * bv;
+        weights[2] = halfT - dx;
+        weights[3] = halfT + dx;
+    } else {
+        // The comparisons above are exhaustive. Keep a defensive fallback so
+        // an unexpected NaN or precision edge never reads uninitialised cells.
+        weights[0] = 0.0;
+    }
+}
+
+// Weighted lookup of the incident-radiance SH probe field. Invalid/solid
+// probe cells are skipped; the remaining air probes are renormalized.
 vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
-    vec3 q = p / GI_SPACING - 0.5;
-    ivec3 base = ivec3(floor(q));
-    vec3 f = q - vec3(base);
     ivec3 dims = giDims();
     vec3 surfacePoint = p - n * 0.75;
+    ivec3 probeCells[6];
+    float kernels[6];
+    giInterpolationCells(p, probeCells, kernels);
 
     vec3 c0 = vec3(0.0);
     vec3 c1 = vec3(0.0);
@@ -1002,17 +1146,15 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     vec3 c8 = vec3(0.0);
     float wsum = 0.0;
 
-    // Trilinear DDGI probe interpolation over all eight surrounding probes.
-    // The weight of each probe combines the trilinear kernel, its facing of
-    // the surface, inverse-square proximity, and its depth-moment visibility.
-    for (int ci = 0; ci < int(u.cube_dims.w); ci++) {
-        ivec3 offset = ivec3(ci & 1, (ci >> 1) & 1, (ci >> 2) & 1);
-        ivec3 cell = base + offset;
+    // The pyramid/tetrahedron interpolation kernel is combined with the
+    // probe's facing of the surface, inverse-square proximity, and its
+    // depth-moment visibility.
+    for (int ci = 0; ci < 6; ci++) {
+        ivec3 cell = probeCells[ci];
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
             continue;
         }
-        vec3 wv = mix(vec3(1.0) - f, f, vec3(offset));
-        float kernel = wv.x * wv.y * wv.z;
+        float kernel = kernels[ci];
         if (kernel <= 0.0) {
             continue;
         }

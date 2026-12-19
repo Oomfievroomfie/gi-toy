@@ -108,55 +108,21 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
 // probe interpolation in sampleGiBounce but ignores the directional L1 term:
 // fog in-scatter is isotropic and only needs the zeroth-order radiance.
 vec3 sampleGiS0(vec3 p) {
-    vec3 q = p / GI_SPACING - 0.5;
-    ivec3 base = ivec3(floor(q));
-    vec3 f = q - vec3(base);
     ivec3 dims = giDims();
-    int octant = (f.x >= 0.5 ? 1 : 0)
-        | (f.y >= 0.5 ? 2 : 0)
-        | (f.z >= 0.5 ? 4 : 0);
-
-    int ax0;
-    int ax1;
-    int ax2;
-    vec3 sortedF;
-    if (f.x <= f.y) {
-        if (f.y <= f.z) {
-            ax0 = 0; ax1 = 1; ax2 = 2; sortedF = f.xyz;
-        } else if (f.x <= f.z) {
-            ax0 = 0; ax1 = 2; ax2 = 1; sortedF = f.xzy;
-        } else {
-            ax0 = 2; ax1 = 0; ax2 = 1; sortedF = f.zxy;
-        }
-    } else if (f.x <= f.z) {
-        ax0 = 1; ax1 = 0; ax2 = 2; sortedF = f.yxz;
-    } else if (f.y <= f.z) {
-        ax0 = 1; ax1 = 2; ax2 = 0; sortedF = f.yzx;
-    } else {
-        ax0 = 2; ax1 = 1; ax2 = 0; sortedF = f.zyx;
-    }
-    int corners[4];
-    float weights[4];
-    corners[0] = 0;
-    corners[1] = 1 << ax2;
-    corners[2] = corners[1] | (1 << ax1);
-    corners[3] = 7;
-    weights[0] = 1.0 - sortedF.z;
-    weights[1] = sortedF.z - sortedF.y;
-    weights[2] = sortedF.y - sortedF.x;
-    weights[3] = sortedF.x;
+    ivec3 probeCells[6];
+    float kernels[6];
+    giInterpolationCells(p, probeCells, kernels);
 
     vec3 a0 = vec3(0.0);
     float wsum = 0.0;
     float fallbackW = -1.0;
     vec3 fallbackA0 = vec3(0.0);
-    for (int ti = 0; ti < int(u.cube_dims.w) >> 1; ti++) {
-        int corner = corners[ti];
-        float w = weights[ti];
+    for (int ci = 0; ci < 6; ci++) {
+        float w = kernels[ci];
         if (w <= 0.0) {
             continue;
         }
-        ivec3 cell = base + ivec3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+        ivec3 cell = probeCells[ci];
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
             continue;
         }
