@@ -16,9 +16,9 @@ layout(std430, set = 0, binding = 5) buffer NormalOut { uint words[]; } normalOu
 
 layout(push_constant) uniform Push {
     uint layer;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint blockTexels;   // 16
+    uint paletteMax;    // 8
+    uint paletteSmall;  // 6
 } pc;
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -53,7 +53,7 @@ uvec2 encodeBc1(vec3 px[16], uint validMask) {
     vec3 mn = vec3(1.0);
     vec3 mx = vec3(0.0);
     int validCount = 0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < int(pc.blockTexels); i++) {
         if (((validMask >> i) & 1u) == 0u) {
             continue;
         }
@@ -88,7 +88,7 @@ uvec2 encodeBc1(vec3 px[16], uint validMask) {
         }
         int nPal = (c0 > c1) ? 4 : 3;
         uint bits = 0u;
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < int(pc.blockTexels); i++) {
             int best = 0;
             float bestErr = 1e9;
             for (int k = 0; k < nPal; k++) {
@@ -122,12 +122,12 @@ uvec2 encodeBc1(vec3 px[16], uint validMask) {
     pal[1] = b;
     pal[2] = (a + b) * 0.5;
     uint bits = 0u;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < int(pc.blockTexels); i++) {
         int best = 3; // transparent cutout
         if (((validMask >> i) & 1u) != 0u) {
             best = 0;
             float bestErr = 1e9;
-            for (int k = 0; k < 3; k++) {
+            for (int k = 0; k < int(pc.paletteMax) - 5; k++) {
                 vec3 d = px[i] - pal[k];
                 float e = dot(d, d);
                 if (e < bestErr) {
@@ -148,7 +148,7 @@ uvec2 encodeBc4(float d[16]) {
     int emptyCount = 0;
     float mn = 1e9;
     float mx = -1e9;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < int(pc.blockTexels); i++) {
         if (d[i] <= 0.001) {
             emptyCount++;
         } else {
@@ -183,17 +183,17 @@ uvec2 encodeBc4(float d[16]) {
         float pal[8];
         pal[0] = ep0;
         pal[1] = ep1;
-        for (int k = 2; k < 8; k++) {
+        for (int k = 2; k < int(pc.paletteMax); k++) {
             pal[k] = mix(ep0, ep1, float(k - 1) / 7.0);
         }
         uint lo = r0 | (r1 << 8);
         uint hi = 0u;
         float err = 0.0;
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < int(pc.blockTexels); i++) {
             uint idx = 0u;
             if (r0 > r1) {
                 float best = 1e9;
-                for (int k = 0; k < 8; k++) {
+                for (int k = 0; k < int(pc.paletteMax); k++) {
                     float e = abs(d[i] - pal[k]);
                     if (e < best) {
                         best = e;
@@ -230,7 +230,7 @@ uvec2 encodeBc4(float d[16]) {
             float pal[8];
             pal[0] = ep0;
             pal[1] = ep1;
-            for (int k = 2; k < 6; k++) {
+            for (int k = 2; k < int(pc.paletteSmall); k++) {
                 pal[k] = mix(ep0, ep1, float(k - 1) / 5.0);
             }
             pal[6] = 0.0;
@@ -238,12 +238,12 @@ uvec2 encodeBc4(float d[16]) {
             uint lo = r0 | (r1 << 8);
             uint hi = 0u;
             float err = 0.0;
-            for (int i = 0; i < 16; i++) {
+            for (int i = 0; i < int(pc.blockTexels); i++) {
                 uint idx = 6u;
                 if (d[i] > 0.001) {
                     float best = 1e9;
                     idx = 0u;
-                    for (int k = 0; k < 6; k++) {
+                    for (int k = 0; k < int(pc.paletteSmall); k++) {
                         float e = abs(d[i] - pal[k]);
                         if (e < best) {
                             best = e;
@@ -283,8 +283,8 @@ void main() {
     vec3 normalColors[16];
     float depths[16];
     uint validMask = 0u;
-    for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
+    for (int y = 0; y < int(pc.blockTexels >> 2); y++) {
+        for (int x = 0; x < int(pc.blockTexels >> 2); x++) {
             ivec2 p = base + ivec2(x, y);
             int i = y * 4 + x;
             vec4 color = texelFetch(u_color, p, 0);
@@ -304,10 +304,11 @@ void main() {
     // instead of a per-texel whole-tile search. The BC1 cutout remains the
     // only occupancy test in the shaders.
     barrier();
-    for (int step = 16; step >= 1; step >>= 1) {
+    for (int stepIndex = 0; stepIndex < int(pc.paletteSmall) - 1; stepIndex++) {
+        int step = 16 >> stepIndex;
         int nextBest[16];
-        for (int y = 0; y < 4; y++) {
-            for (int x = 0; x < 4; x++) {
+        for (int y = 0; y < int(pc.blockTexels >> 2); y++) {
+            for (int x = 0; x < int(pc.blockTexels >> 2); x++) {
                 int i = y * 4 + x;
                 ivec2 p = relBase + ivec2(x, y);
                 int tileIndex = p.y * 32 + p.x;
@@ -318,34 +319,33 @@ void main() {
                     ivec2 d = p - c;
                     bestD2 = d.x * d.x + d.y * d.y;
                 }
-                for (int oy = -1; oy <= 1; oy++) {
-                    for (int ox = -1; ox <= 1; ox++) {
-                        if (ox == 0 && oy == 0) {
-                            continue;
-                        }
-                        ivec2 np = p + ivec2(ox, oy) * step;
-                        if (np.x < 0 || np.y < 0 || np.x >= 32 || np.y >= 32) {
-                            continue;
-                        }
-                        int cand = sBest[np.y * 32 + np.x];
-                        if (cand < 0) {
-                            continue;
-                        }
-                        ivec2 c = ivec2(cand % 32, cand / 32);
-                        ivec2 d = p - c;
-                        int d2 = d.x * d.x + d.y * d.y;
-                        if (d2 < bestD2) {
-                            bestD2 = d2;
-                            bestOwner = cand;
-                        }
+                for (int neighbor = 0; neighbor < int(pc.paletteMax) - 5; neighbor++) {
+                    ivec2 offset = ivec2(neighbor % 3, neighbor / 3) - 1;
+                    if (offset.x == 0 && offset.y == 0) {
+                        continue;
+                    }
+                    ivec2 np = p + offset * step;
+                    if (np.x < 0 || np.y < 0 || np.x >= 32 || np.y >= 32) {
+                        continue;
+                    }
+                    int cand = sBest[np.y * 32 + np.x];
+                    if (cand < 0) {
+                        continue;
+                    }
+                    ivec2 c = ivec2(cand % 32, cand / 32);
+                    ivec2 d = p - c;
+                    int d2 = d.x * d.x + d.y * d.y;
+                    if (d2 < bestD2) {
+                        bestD2 = d2;
+                        bestOwner = cand;
                     }
                 }
                 nextBest[i] = bestOwner;
             }
         }
         barrier();
-        for (int y = 0; y < 4; y++) {
-            for (int x = 0; x < 4; x++) {
+        for (int y = 0; y < int(pc.blockTexels >> 2); y++) {
+            for (int x = 0; x < int(pc.blockTexels >> 2); x++) {
                 int i = y * 4 + x;
                 sBest[(relBase.y + y) * 32 + relBase.x + x] = nextBest[i];
             }
@@ -353,7 +353,7 @@ void main() {
         barrier();
     }
     float filled[16];
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < int(pc.blockTexels); i++) {
         int owner = sBest[(relBase.y + (i >> 2)) * 32 + relBase.x + (i & 3)];
         filled[i] = owner >= 0 ? sDepth[owner] : 0.0;
     }

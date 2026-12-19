@@ -355,7 +355,9 @@ struct ViewPush {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CompressPush {
     layer: u32,
-    pad: [u32; 3],
+    block_texels: u32,
+    palette_max: u32,
+    palette_small: u32,
 }
 
 #[repr(C)]
@@ -2851,7 +2853,9 @@ unsafe fn record_impostor_batch(
         );
         let push = CompressPush {
             layer: cube_idx as u32,
-            pad: [0; 3],
+            block_texels: 16,
+            palette_max: 8,
+            palette_small: 6,
         };
         device.cmd_push_constants(
             cb,
