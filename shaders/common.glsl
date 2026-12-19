@@ -1074,6 +1074,12 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         wsum += w;
     }
     if (wsum <= 1e-6) {
+#ifdef GI_VIS_DST_BINDING
+        // GI updates must conserve actual radiance. Injecting the display
+        // ambient fallback here puts light into sealed, never-lit regions on
+        // every sweep, so they can never converge to zero.
+        return vec3(0.0);
+#endif
         return hemisphereAmbient(n);
     }
     c0 /= wsum; c1 /= wsum; c2 /= wsum; c3 /= wsum; c4 /= wsum;
