@@ -24,8 +24,9 @@ pub const FACE_NORMALS: [[f32; 3]; 6] = [
 ];
 
 /// Four corners per face (position offset within the voxel, UV).
-/// Backface culling is disabled everywhere, so winding only needs to be
-/// consistent enough for a recognizable surface orientation.
+/// Corner order makes the geometric normal match the outward `FACE_NORMALS`
+/// under the renderer's front-face convention, so the geometry passes can
+/// back-face cull while water stays double-sided.
 pub const FACE_CORNERS: [[([f32; 3], [f32; 2]); 4]; 6] = [
     // +X
     [
@@ -44,16 +45,16 @@ pub const FACE_CORNERS: [[([f32; 3], [f32; 2]); 4]; 6] = [
     // +Y
     [
         ([0.0, 1.0, 1.0], [0.0, 0.0]),
-        ([0.0, 1.0, 0.0], [0.0, 1.0]),
-        ([1.0, 1.0, 0.0], [1.0, 1.0]),
         ([1.0, 1.0, 1.0], [1.0, 0.0]),
+        ([1.0, 1.0, 0.0], [1.0, 1.0]),
+        ([0.0, 1.0, 0.0], [0.0, 1.0]),
     ],
     // -Y
     [
         ([0.0, 0.0, 0.0], [0.0, 0.0]),
-        ([0.0, 0.0, 1.0], [0.0, 1.0]),
-        ([1.0, 0.0, 1.0], [1.0, 1.0]),
         ([1.0, 0.0, 0.0], [1.0, 0.0]),
+        ([1.0, 0.0, 1.0], [1.0, 1.0]),
+        ([0.0, 0.0, 1.0], [0.0, 1.0]),
     ],
     // +Z
     [

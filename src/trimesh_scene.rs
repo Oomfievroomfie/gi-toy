@@ -136,13 +136,25 @@ fn clip_plane(poly: &mut Vec<ClipVertex>, axis: usize, plane: f32, keep_above: b
 fn push_triangle_with_normals(
     world_mesh: &mut Vec<WorldVertex>,
     cube_verts: &mut [Vec<ImpostorVertex>],
-    p: [Vec3; 3],
-    uv: [[f32; 2]; 3],
-    normals: [Vec3; 3],
+    mut p: [Vec3; 3],
+    mut uv: [[f32; 2]; 3],
+    mut normals: [Vec3; 3],
     layer: u32,
 ) {
     if (p[1] - p[0]).cross(p[2] - p[0]).length_squared() < 1e-16 {
         return;
+    }
+    // Keep triangle winding consistent with the supplied shading normals.
+    // Normal-bearing primitives are built with their own natural vertex
+    // order, which is not always counter-clockwise.
+    if (p[1] - p[0])
+        .cross(p[2] - p[0])
+        .dot(normals[0] + normals[1] + normals[2])
+        < 0.0
+    {
+        p.swap(1, 2);
+        uv.swap(1, 2);
+        normals.swap(1, 2);
     }
     for i in 0..3 {
         world_mesh.push(WorldVertex {
