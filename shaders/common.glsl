@@ -212,7 +212,8 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     if (deltaDepth <= 0.0) {
         return 1.0;
     }
-    return variance / (variance + deltaDepth * deltaDepth);
+    float cheb = variance / (variance + deltaDepth * deltaDepth);
+    return cheb * cheb * cheb * cheb;
 }
 
 struct Hit {
