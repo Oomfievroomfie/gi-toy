@@ -266,11 +266,11 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     vec2 m11 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rg;
     vec2 moments = mix(mix(m00, m10, blend.x), mix(m01, m11, blend.x), blend.y);
     float visibility = giChebyshevVisibility(moments, dist);
+    // Do not let an under-sampled moment map act as a hard occluder. Shrink
+    // its visibility toward 1 in proportion to the probe's observed ray
+    // coverage; fully covered probes keep the unmodified Chebyshev result.
     float coverage = clamp(imageLoad(gi1, cell).a, 0.0, 1.0);
-    // Downweight probes that are cramped against geometry: rejected back-face
-    // rays lower coverage. This suppresses their dark interpolation artefacts
-    // without restoring the rejected radiance or distorting depth moments.
-    return visibility * coverage;
+    return mix(1.0, visibility, coverage);
 }
 
 struct Hit {
