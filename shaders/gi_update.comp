@@ -184,11 +184,14 @@ void main() {
             destJitter,
             h
         );
-        // Back faces are never shaded into the radiance SH. They still supply
-        // their geometric depth to the moment splat below: dropping those
-        // samples leaves holes in a probe's visibility map and makes its
-        // interpolation weight jump around surfaces near the probe.
-        bool rejectedBackface = rayHit && traceType == 3 && h.backface;
+        if (rayHit && traceType == 3 && h.backface) {
+            // An unculled ray query from an interior probe exits solid
+            // geometry through a back face. Reject this ray's radiance and
+            // depth sample: do not turn the exit surface into a sunlit
+            // emitter. Other rays still integrate normally, and the
+            // visibility-weighted transfers handle any surviving bias.
+            continue;
+        }
         if (!rayHit) {
             radiance = skyRadiance(dir);
         } else {
@@ -197,41 +200,35 @@ void main() {
             if (rayDepth > 1e-5) {
                 momentDir = probeToHit / rayDepth;
             }
-            if (rejectedBackface) {
-                radiance = vec3(0.0);
-            } else {
-                vec3 n = h.normal;
-                ndlSun = max(dot(n, sunDir), 0.0);
-                float visibility = 1.0;
-                if (ndlSun > 0.0) {
-                    Hit shadowHit;
-                    // Same 0.6-world-unit bias as the surface shader: avoids false
-                    // grazing hits from neighboring impostor cells at boundaries.
-                    if (traceSceneHint(
-                        h.pos + n * 0.6,
-                        sunDir,
-                        SHADOW_MAX_DIST,
-                        sunViewHint,
-                        false,
-                        shadowHit
-                    )) {
-                        visibility = 0.0;
-                    }
+            vec3 n = h.normal;
+            ndlSun = max(dot(n, sunDir), 0.0);
+            float visibility = 1.0;
+            if (ndlSun > 0.0) {
+                Hit shadowHit;
+                // Same 0.6-world-unit bias as the surface shader: avoids false
+                // grazing hits from neighboring impostor cells at boundaries.
+                if (traceSceneHint(
+                    h.pos + n * 0.6,
+                    sunDir,
+                    SHADOW_MAX_DIST,
+                    sunViewHint,
+                    false,
+                    shadowHit
+                )) {
+                    visibility = 0.0;
                 }
-                vec3 direct = u.sun_color.rgb * (ndlSun * visibility);
-                vec3 indirect = vec3(0.0);
-                if (giOn) {
-                    indirect = sampleGiBounce(h.pos + n * 0.8, n);
-                }
-                radiance = h.albedo * (direct + indirect);
             }
+            vec3 direct = u.sun_color.rgb * (ndlSun * visibility);
+            vec3 indirect = vec3(0.0);
+            if (giOn) {
+                indirect = sampleGiBounce(h.pos + n * 0.8, n);
+            }
+            radiance = h.albedo * (direct + indirect);
         }
-        if (!rejectedBackface) {
-            s0 += radiance * (SH_C0 * weight);
-            sx += radiance * (SH_C1 * dir.x * weight);
-            sy += radiance * (SH_C1 * dir.y * weight);
-            sz += radiance * (SH_C1 * dir.z * weight);
-        }
+        s0 += radiance * (SH_C0 * weight);
+        sx += radiance * (SH_C1 * dir.x * weight);
+        sy += radiance * (SH_C1 * dir.y * weight);
+        sz += radiance * (SH_C1 * dir.z * weight);
         if (rayHit) {
             // Bilinear/triangle-weighted splat over the four neighboring
             // texels. Route seam-crossing taps to the matching texel of the
