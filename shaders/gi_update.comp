@@ -252,7 +252,7 @@ void main() {
                 int tileY = clamp(lo.y + oy, 0, GI_VIS_H - 1);
                 float wy = oy == 0 ? 1.0 - frac.y : frac.y;
                 for (int ox = 0; ox < int(u.cube_dims.w) >> 2; ox++) {
-                    int tileX = giVisibilityWrapX(lo.x + ox);
+                    int tileX = clamp(lo.x + ox, 0, GI_VIS_W - 1);
                     float wts = (ox == 0 ? 1.0 - frac.x : frac.x) * wy;
                     if (wts <= 0.0) {
                         continue;

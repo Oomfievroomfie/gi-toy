@@ -155,8 +155,9 @@ layout(set = 0, binding = SH1_BINDING, rgba16f) uniform image3D gi1;
 layout(set = 0, binding = SH2_BINDING, rgba16f) uniform image3D gi2;
 layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
 
-// Per-probe directional visibility moments on an 8x4 equirectangular map.
-// Longitude wraps horizontally; latitude clamps at the poles.
+// Per-probe directional visibility moments on an 8x4 2:1-packed octahedral
+// map: a 4x4 square for each hemisphere, side by side. Each hemisphere's
+// octahedral diamond is rotated 45 degrees to fill its square.
 const int GI_VIS_W = 8;
 const int GI_VIS_H = 4;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
@@ -165,53 +166,38 @@ layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;
 #endif
 
 vec2 giVisibilityUV(vec3 dir) {
-    float u = atan(dir.z, dir.x) * 0.15915494309189535 + 0.5;
-    float v = acos(clamp(dir.y, -1.0, 1.0)) * 0.3183098861837907;
-    return vec2(u, v);
-}
-
-vec3 giVisibilityDecode(ivec2 tile) {
-    float u = (float(tile.x) + 0.5) / float(GI_VIS_W);
-    float v = (float(tile.y) + 0.5) / float(GI_VIS_H);
-    float theta = (u - 0.5) * 6.283185307179586;
-    float phi = v * 3.141592653589793;
-    float s = sin(phi);
-    return vec3(s * cos(theta), cos(phi), s * sin(theta));
-}
-
-int giVisibilityWrapX(int x) {
-    return (x % GI_VIS_W + GI_VIS_W) % GI_VIS_W;
+    float invL1 = 1.0 / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
+    vec2 p = vec2(dir.x, dir.z) * invL1;
+    float upper = dir.y >= 0.0 ? 1.0 : 0.0;
+    if (upper < 0.5) {
+        p = (1.0 - abs(p.yx)) * sign(p);
+    }
+    vec2 q = vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
+    q.x = q.x * 0.5 + upper * 0.5;
+    return q;
 }
 
 float giProbeVisibility(ivec3 cell, vec3 point) {
     vec3 delta = point - (vec3(cell) + 0.5);
     float dist = length(delta);
-    if (dist < 1e-4) {
-        return 1.0;
-    }
+    if (dist < 1e-4) return 1.0;
     vec2 uv = giVisibilityUV(delta / dist);
     vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
     ivec2 lo = ivec2(floor(texel));
     vec2 blend = texel - vec2(lo);
-    int x0 = giVisibilityWrapX(lo.x);
-    int x1 = giVisibilityWrapX(lo.x + 1);
-    int y0 = clamp(lo.y, 0, GI_VIS_H - 1);
-    int y1 = clamp(lo.y + 1, 0, GI_VIS_H - 1);
     ivec3 origin = ivec3(cell.x * GI_VIS_W, cell.y * GI_VIS_H, cell.z);
-    vec2 m00 = imageLoad(giVis, origin + ivec3(x0, y0, 0)).rg;
-    vec2 m10 = imageLoad(giVis, origin + ivec3(x1, y0, 0)).rg;
-    vec2 m01 = imageLoad(giVis, origin + ivec3(x0, y1, 0)).rg;
-    vec2 m11 = imageLoad(giVis, origin + ivec3(x1, y1, 0)).rg;
+    ivec2 a = clamp(lo, ivec2(0), ivec2(GI_VIS_W - 1, GI_VIS_H - 1));
+    ivec2 b = clamp(lo + ivec2(1), ivec2(0), ivec2(GI_VIS_W - 1, GI_VIS_H - 1));
+    vec2 m00 = imageLoad(giVis, origin + ivec3(a.x, a.y, 0)).rg;
+    vec2 m10 = imageLoad(giVis, origin + ivec3(b.x, a.y, 0)).rg;
+    vec2 m01 = imageLoad(giVis, origin + ivec3(a.x, b.y, 0)).rg;
+    vec2 m11 = imageLoad(giVis, origin + ivec3(b.x, b.y, 0)).rg;
     vec2 moments = mix(mix(m00, m10, blend.x), mix(m01, m11, blend.x), blend.y);
     float mean = moments.x;
-    if (mean <= 0.0) {
-        return 1.0;
-    }
+    if (mean <= 0.0) return 1.0;
     float variance = max(moments.y - mean * mean, 1e-4);
     float deltaDepth = dist - mean;
-    if (deltaDepth <= 0.0) {
-        return 1.0;
-    }
+    if (deltaDepth <= 0.0) return 1.0;
     float cheb = variance / (variance + deltaDepth * deltaDepth);
     return cheb * cheb * cheb * cheb;
 }

@@ -4311,7 +4311,7 @@ unsafe fn create_render_assets(
     let gi_mib = (2.0 * 4.0 * WX as f64 * WY as f64 * WZ as f64 * 8.0) / (1024.0 * 1024.0);
     let vis_mib = (2.0 * 32.0 * WX as f64 * WY as f64 * WZ as f64 * 4.0) / (1024.0 * 1024.0);
     println!(
-        "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), 8x4 equirectangular visibility moments ({:.1} MiB), {} slices updated per frame, view-direction rays per probe per update",
+        "GI: {} probes per SH image, 2 ping-pong history sets (4 images each, {:.1} MiB), 8x4 2:1-packed octahedral visibility moments ({:.1} MiB), {} slices updated per frame, view-direction rays per probe per update",
         WX * WY * WZ, gi_mib, vis_mib, GI_SLICES_PER_FRAME
     );
     Ok(RenderAssets {
