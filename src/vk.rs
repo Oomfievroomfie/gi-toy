@@ -42,9 +42,11 @@ pub const DEFAULT_EYE: [f32; 3] = [20.0, 42.0, 106.0];
 pub const DEFAULT_YAW: f32 = -0.88;
 pub const DEFAULT_PITCH: f32 = -0.33;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
-/// Number of z slices of GI probes updated each frame.
-const GI_SLICES_PER_FRAME: i32 = 8;
-/// One complete z-slice sweep updates every GI probe once.
+/// Update the whole probe volume in one dispatch so every probe in a sweep
+/// reads the same previous field generation. Partial sweeps mix two
+/// generations and bias the accumulated bounce transport.
+const GI_SLICES_PER_FRAME: i32 = 128;
+/// One synchronous sweep updates every GI probe once.
 const GI_FRAMES_PER_SWEEP: u32 = WZ as u32 / GI_SLICES_PER_FRAME as u32;
 /// Fixed GI update budget. After this many complete sweeps, stop updating.
 const GI_SWEEP_COUNT: u32 = 16;
@@ -6834,7 +6836,7 @@ mod tests {
 
     #[test]
     fn gi_sweeps_cover_every_slice() {
-        assert_eq!(GI_FRAMES_PER_SWEEP, 16);
+        assert_eq!(GI_FRAMES_PER_SWEEP, 1);
         assert_eq!(WZ % GI_SLICES_PER_FRAME, 0);
     }
 }
