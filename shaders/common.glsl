@@ -158,8 +158,11 @@ layout(set = 0, binding = SH3_BINDING, rgba16f) uniform image3D gi3;
 // Per-probe directional visibility moments. Each probe owns a 4x4 octahedral
 // map packed into the XY dimensions of the 3D image. RG holds mean distance
 // and mean squared hit distance for that direction bin.
-const int GI_VIS_RES = 4;
+const int GI_VIS_RES = 8;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
+#ifdef GI_VIS_DST_BINDING
+layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;
+#endif
 
 ivec2 giOctEncode(vec3 dir) {
     vec3 d = dir / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
@@ -420,9 +423,8 @@ float depthToZ(float depth) {
 }
 
 bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, bool insideOrigin, int viewHint, bool alignedHint, vec2 texelJitter, out Hit hit) {
-    // Same per-metacube occupancy quick-out as pure DDA. Empty cubes have no
-    // geometry and their atlas layer stays transparent, so skip view selection
-    // and all atlas lookups for them.
+    // Per-metacube existence quick-out: an absent metacube has no impostor
+    // atlas layer containing geometry, so there is nothing to trace.
     if (chunkNonEmpty(cube) == 0) {
         return false;
     }
@@ -972,12 +974,13 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
             continue;
         }
-        if (voxelAt(cell) != 0) {
+        vec4 g0 = imageLoad(gi0, cell);
+        if (g0.a <= 0.0) {
             continue;
         }
         if (w > fallbackW) {
             fallbackW = w;
-            fallbackA0 = imageLoad(gi0, cell).rgb;
+            fallbackA0 = g0.rgb;
             fallbackAx = imageLoad(gi1, cell).rgb;
             fallbackAy = imageLoad(gi2, cell).rgb;
             fallbackAz = imageLoad(gi3, cell).rgb;
@@ -988,7 +991,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 continue;
             }
         }
-        a0 += imageLoad(gi0, cell).rgb * w;
+        a0 += g0.rgb * w;
         ax += imageLoad(gi1, cell).rgb * w;
         ay += imageLoad(gi2, cell).rgb * w;
         az += imageLoad(gi3, cell).rgb * w;

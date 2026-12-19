@@ -10,6 +10,7 @@
 // updated field is written to dst0..dst3.
 
 #define GI_VIS_BINDING 15
+#define GI_VIS_DST_BINDING 16
 #include "common.glsl"
 
 layout(set = 0, binding = 6, rgba16f) uniform image3D dst0;
@@ -92,8 +93,28 @@ void main() {
     if (c.z >= pc.range.x + pc.range.y || any(greaterThanEqual(c, dims))) {
         return;
     }
-    if (voxelAt(c) != 0) {
-        return;
+    int traceType = TRACE_TYPE;
+    vec3 probePos = vec3(c) + 0.5;
+    if (traceType == 1) {
+        if (voxelAt(c) != 0) {
+            return;
+        }
+    } else {
+        // Non-DDA modes must not consult the DDA voxel grid. A probe inside
+        // solid mesh geometry exits through a back face along an upward ray;
+        // an air probe hits only front faces, or misses to the sky.
+        vec3 classifyDir = vec3(0.0, 1.0, 0.0);
+        Hit classifyHit;
+        if (traceSceneHint(
+            probePos,
+            classifyDir,
+            GI_MAX_DIST,
+            -1,
+            false,
+            classifyHit
+        ) && dot(classifyHit.normal, classifyDir) > 0.0) {
+            return;
+        }
     }
     vec4 o0 = imageLoad(gi0, c);
     if (o0.a >= MAX_HISTORY) {
@@ -102,7 +123,6 @@ void main() {
         return;
     }
 
-    vec3 probePos = vec3(c) + 0.5;
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float ndlSun = 0.0;
 
@@ -110,10 +130,10 @@ void main() {
     vec3 sx = vec3(0.0);
     vec3 sy = vec3(0.0);
     vec3 sz = vec3(0.0);
-    float visDepthSum[16];
-    float visDepth2Sum[16];
-    int visCount[16];
-    int visBins = int(u.cube_dims.w) << 1;
+    float visDepthSum[64];
+    float visDepth2Sum[64];
+    int visCount[64];
+    int visBins = int(u.cube_dims.w) << 3;
     for (int b = 0; b < visBins; b++) {
         visDepthSum[b] = 0.0;
         visDepth2Sum[b] = 0.0;
@@ -126,7 +146,6 @@ void main() {
     // crossed cube has an exactly matching view. DDA and Raycast are the
     // exact references and instead use uniform random directions with
     // Monte Carlo 4*pi/N weights; neither needs view-aligned rays.
-    int traceType = TRACE_TYPE;
     bool uniformReference = traceType == 1 || traceType == 3;
     int rayCount = uniformReference ? DDA_RAY_COUNT : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
@@ -139,9 +158,27 @@ void main() {
         if (uniformReference) {
             dir = randomDirection(c, pc.frame, uint(r));
             weight = 12.566370614359172 / float(DDA_RAY_COUNT);
-            // Integrate the cell instead of always shooting from its center:
-            // uniform origin jitter stays just inside the air voxel.
-            rayOrigin = probePos + (cellJitter(c, pc.frame, uint(r)) * 2.0 - 1.0) * 0.499;
+            vec3 offset =
+                (cellJitter(c, pc.frame, uint(r)) * 2.0 - 1.0) * 0.499;
+#ifdef RAY_QUERY
+            if (traceType == 3) {
+                // Trimesh occupancy is not a voxel solidity field. Do not let
+                // jitter put a Raycast probe ray inside real geometry.
+                float offsetLen = length(offset);
+                if (offsetLen > 1e-4) {
+                    Hit reach;
+                    if (raycastWorld(
+                        probePos,
+                        offset / offsetLen,
+                        offsetLen,
+                        reach
+                    )) {
+                        offset = vec3(0.0);
+                    }
+                }
+            }
+#endif
+            rayOrigin = probePos + offset;
         } else {
             vec3 view_dir = u.view_n[r].xyz;
             dir = -view_dir;
@@ -157,6 +194,7 @@ void main() {
         Hit h;
         vec3 radiance;
         float rayDepth = GI_MAX_DIST;
+        vec3 momentDir = dir;
         if (!traceSceneHintJitter(
             rayOrigin,
             dir,
@@ -168,7 +206,11 @@ void main() {
         )) {
             radiance = skyRadiance(dir);
         } else {
-            rayDepth = clamp(h.t, 0.0, GI_MAX_DIST);
+            vec3 probeToHit = h.pos - probePos;
+            rayDepth = clamp(length(probeToHit), 0.0, GI_MAX_DIST);
+            if (rayDepth > 1e-5) {
+                momentDir = probeToHit / rayDepth;
+            }
             vec3 n = h.normal;
             ndlSun = max(dot(n, sunDir), 0.0);
             float visibility = 1.0;
@@ -190,7 +232,7 @@ void main() {
             vec3 direct = u.sun_color.rgb * (ndlSun * visibility);
             vec3 indirect = vec3(0.0);
             if (giOn) {
-                indirect = sampleGiBounceInternal(h.pos + n * 0.8, n, false);
+                indirect = sampleGiBounce(h.pos + n * 0.8, n);
             }
             radiance = h.albedo * (direct + indirect);
         }
@@ -198,7 +240,7 @@ void main() {
         sx += radiance * (SH_C1 * dir.x * weight);
         sy += radiance * (SH_C1 * dir.y * weight);
         sz += radiance * (SH_C1 * dir.z * weight);
-        ivec2 visCell = giOctEncode(dir);
+        ivec2 visCell = giOctEncode(momentDir);
         int visBin = visCell.y * GI_VIS_RES + visCell.x;
         visDepthSum[visBin] += rayDepth;
         visDepth2Sum[visBin] += rayDepth * rayDepth;
@@ -230,7 +272,7 @@ void main() {
         vec2 newMoments = vec2(visDepthSum[b], visDepth2Sum[b]) / float(visCount[b]);
         vec2 moments = mix(oldMoments, newMoments, alpha);
         moments.y = max(moments.y, moments.x * moments.x);
-        imageStore(giVis, coord, vec4(moments, 0.0, 0.0));
+        imageStore(giVisDst, coord, vec4(moments, 0.0, 0.0));
     }
     // L1 SH does not preserve nonnegativity: for radiance
     // L(d) = r0*Y0 + SH_C1*dot(r1,r2,r3,d), a large first-order lobe can make

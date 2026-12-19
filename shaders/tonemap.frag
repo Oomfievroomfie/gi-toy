@@ -160,18 +160,19 @@ vec3 sampleGiS0(vec3 p) {
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
             continue;
         }
-        if (voxelAt(cell) != 0) {
+        vec4 g0 = imageLoad(gi0, cell);
+        if (g0.a <= 0.0) {
             continue;
         }
         if (w > fallbackW) {
             fallbackW = w;
-            fallbackA0 = imageLoad(gi0, cell).rgb;
+            fallbackA0 = g0.rgb;
         }
         w *= giProbeVisibility(cell, p);
         if (w <= 0.0) {
             continue;
         }
-        a0 += imageLoad(gi0, cell).rgb * w;
+        a0 += g0.rgb * w;
         wsum += w;
     }
     if (wsum <= 1e-6) {
