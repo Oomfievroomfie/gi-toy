@@ -101,8 +101,11 @@ ivec3 giDims() { return ivec3(u.dims.xyz) >> 1; }
 // cannot disagree about the staggered geometry.
 vec3 giProbePosition(ivec3 cell) {
     float stagger = float(cell.y & 1);
-    return (vec3(cell) + vec3(0.5 + 0.5 * stagger, 0.5, 0.5 + 0.5 * stagger))
-        * GI_SPACING;
+    // Keep the full grid's half-cell world-space origin. The coarse cell c
+    // then corresponds to full-grid cell 2*c, not to the block boundary at
+    // (c + 0.5) * GI_SPACING. The staggered axes add half a coarse step.
+    return vec3(cell) * GI_SPACING + vec3(0.5)
+        + 0.5 * GI_SPACING * stagger * vec3(1.0, 0.0, 1.0);
 }
 
 int activeViewCount() {
@@ -1013,7 +1016,9 @@ void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
         cells[i] = ivec3(0);
         weights[i] = 0.0;
     }
-    vec3 g = p / GI_SPACING;
+    // giProbePosition(0) was moved back from 1.0 to 0.5 world units, so the
+    // normalized lattice origin moves by the same quarter coarse cell.
+    vec3 g = p / GI_SPACING + vec3(0.25);
     ivec3 dims = giDims();
     if (g.y < 0.0 || g.y >= float(dims.y) + 0.5) {
         return;
@@ -1064,8 +1069,12 @@ void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
     if (upperPyramid) {
         float dx = a - float(ai);
         float dz = b - float(bk);
-        float bu = 0.5 + dx / t;
-        float bv = 0.5 + dz / t;
+        // In the regular t<1 region the down-pyramid inequalities already
+        // keep these in [0,1]. The forced upper-layer branch can round a
+        // boundary coordinate a few ulps outside, so clamp explicitly to
+        // keep every kernel weight nonnegative.
+        float bu = clamp(0.5 + dx / t, 0.0, 1.0);
+        float bv = clamp(0.5 + dz / t, 0.0, 1.0);
         cells[0] = ivec3(ai, j, bk);
         weights[0] = 1.0 - t;
         cells[1] = ivec3(ai - 1 + parity, j + 1, bk - 1 + parity);
@@ -1167,10 +1176,14 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
             vec3 toProbe = giProbePosition(cell) - surfacePoint;
             float probeDist = length(toProbe);
             vec3 probeDir = toProbe / max(probeDist, 1e-4);
-            float normalWeight = max(dot(n, probeDir), 0.0);
-            if (normalWeight <= 0.0) {
-                continue;
-            }
+            // A sparse Delaunay cell (often only four probes near a thin
+            // wall) can lie entirely behind the local tangent plane. Hard
+            // zeroing every back-facing trial then leaves no sample at all;
+            // the old final-pass ambient fallback painted flat, hard-edged
+            // wedges into the interior. Keep the facing preference, but
+            // give back-facing probes a small positive floor so the convex
+            // kernel still has a valid normalized set to interpolate.
+            float normalWeight = max(dot(n, probeDir), 0.0) + 0.05;
             float distanceWeight = 1.0 / max(probeDist * probeDist, 1e-4);
             w *= normalWeight * distanceWeight;
             bool exactBake = false;
@@ -1219,7 +1232,11 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         c8 += vec3(g2.a, g3.a, g4.a) * w;
         wsum += w;
     }
-    if (wsum <= 1e-6) {
+    // With the positive facing floor, any valid contributing probe gives a
+    // positive weight. Only treat an actual zero/underflow as no coverage;
+    // the old 1e-6 cutoff threw away valid tiny weights and re-enabled the
+    // flat ambient fallback on a handful of pixels.
+    if (wsum <= 1e-12) {
 #ifdef GI_VIS_DST_BINDING
         // GI updates must conserve actual radiance. Injecting the display
         // ambient fallback here puts light into sealed, never-lit regions on
