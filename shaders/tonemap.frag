@@ -85,20 +85,6 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
     return 1.0 / (1.0 + lambdaL + lambdaV) / (4.0 * NdotV);
 }
 
-float waterFresnel(float cosI, bool fromWater) {
-    const float WATER_IOR = 1.333;
-    float n1 = fromWater ? WATER_IOR : 1.0;
-    float n2 = fromWater ? 1.0 : WATER_IOR;
-    float sinT2 = (n1 * n1 / (n2 * n2)) * max(0.0, 1.0 - cosI * cosI);
-    if (sinT2 >= 1.0) {
-        return 1.0; // total internal reflection from water to air
-    }
-    float cosT = sqrt(max(0.0, 1.0 - sinT2));
-    float rs = (n1 * cosI - n2 * cosT) / (n1 * cosI + n2 * cosT);
-    float rp = (n2 * cosI - n1 * cosT) / (n2 * cosI + n1 * cosT);
-    return 0.5 * (rs * rs + rp * rp);
-}
-
 vec3 shadeReflectedHit(
     Hit rh,
     bool forceDda,
@@ -318,8 +304,7 @@ void main() {
             }
 
             float f0 = 0.02;
-            bool fromWater = dot(n, viewDir) < 0.0;
-            float fresnel = waterFresnel(ndv, fromWater);
+            float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
             float alpha = 0.01;
             vec3 halfSum = viewDir + sunDir;
             float halfLen = length(halfSum);
