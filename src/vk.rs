@@ -294,7 +294,9 @@ impl SceneUbo {
         ubo.inv_view_proj = inv_view_proj.to_cols_array_2d();
         ubo.camera_pos = [eye.x, eye.y, eye.z, 1.0];
         ubo.sun_dir = [sun_dir.x, sun_dir.y, sun_dir.z, 0.0];
-        ubo.sun_color = [3.45, 3.1625, 2.5875, 0.0];
+        // With the current sun elevation and sky palette, direct horizontal
+        // sun plus cosine-weighted top-hemisphere sky is neutral RGB.
+        ubo.sun_color = [3.509531, 3.343834, 2.346634, 0.0];
         // One scalar after palette selection: darken the whole sky dome to
         // keep the sky's integrated daylight energy below the sun's.
         let sky_scale = 0.85;
