@@ -18,6 +18,7 @@ layout(location = 1) in vec3 v_normal;
 #ifdef PATH_REFLECTION_ONLY
 layout(location = 0) out vec4 out_reflection_color;
 layout(location = 1) out vec4 out_reflection_surface;
+layout(location = 2) out vec4 out_reflection_fog;
 #else
 layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec4 out_surface;
@@ -35,6 +36,7 @@ void main() {
 #ifdef PATH_REFLECTION_ONLY
     out_reflection_color = vec4(0.0);
     out_reflection_surface = vec4(0.0);
+    out_reflection_fog = vec4(0.0, 0.0, 0.0, 1.0);
     vec3 viewDir = normalize(u.camera_pos.xyz - v_pos);
     vec3 reflectionDir = reflect(-viewDir, n);
     float viewSide = dot(n, viewDir) >= 0.0 ? 1.0 : -1.0;
@@ -76,6 +78,20 @@ void main() {
             scatterNormal,
             distance(reflectedHit.pos, u.camera_pos.xyz)
         );
+        if (u.water_params.x > 0.5
+            && u.gi_params.y > 0.5 && u.gi_params.y < 1.5) {
+            float reflTransmit;
+            vec3 reflScatter;
+            pathWaterFogMarch(
+                reflectionOrigin,
+                reflectionDir,
+                distance(reflectedHit.pos, reflectionOrigin),
+                p,
+                reflTransmit,
+                reflScatter
+            );
+            out_reflection_fog = vec4(reflScatter, 1.0);
+        }
     }
 #else
     vec3 indirect = vec3(0.0);

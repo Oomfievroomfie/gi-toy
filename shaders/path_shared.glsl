@@ -92,4 +92,84 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
     return radiance;
 }
 
+vec3 pathVolumeRadiance(vec3 p, vec3 direction, uint seed) {
+    Hit hit;
+    if (!raycastWorld(p, direction, PATH_MAX_DIST, hit)) {
+        return skyRadiance(direction);
+    }
+    vec3 normal = normalize(hit.normal);
+    vec3 scatterNormal = normal;
+    if (dot(scatterNormal, -direction) < 0.0) {
+        scatterNormal = -scatterNormal;
+    }
+    uint next = pathHash(seed ^ 0x85EBCA6Bu);
+    vec2 xi = vec2(
+        float(next & 0xFFFFFFu) / 16777216.0,
+        float((next >> 8) & 0xFFFFFFu) / 16777216.0
+    );
+    vec3 indirect = pathSample(
+        hit.pos,
+        scatterNormal,
+        xi,
+        pathHash(next ^ 0xA511E9B3u)
+    );
+    return hit.albedo * (pathDirectSun(hit.pos, normal, hit.backface) + indirect);
+}
+
+vec3 pathFogS0(vec3 p, ivec2 pixel, int step) {
+    ivec3 ip = ivec3(floor(p * 8.0));
+    uint seed = pathHash(
+        uint(ip.x) * 73856093u
+        ^ uint(ip.y) * 19349663u
+        ^ uint(ip.z) * 83492791u
+        ^ uint(pixel.x) * 19349663u
+        ^ uint(pixel.y) * 83492791u
+        ^ (uint(step) + 1u) * 2654435761u
+        ^ 0x9E3779B9u
+    );
+    int samples = int(u.cube_dims.w) / 2;
+    float rotation = 6.28318530718
+        * float(pathHash(seed) & 0xFFFFFFu) / 16777216.0;
+    float cs = cos(rotation);
+    float sn = sin(rotation);
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < samples; i++) {
+        vec3 direction = giUniformProbeDirection(i, samples);
+        direction.xz = vec2(
+            direction.x * cs - direction.z * sn,
+            direction.x * sn + direction.z * cs
+        );
+        uint s = pathHash(seed ^ (uint(i) + 1u) * 0x9E3779B9u);
+        sum += pathVolumeRadiance(p, direction, s);
+    }
+    return sum / float(samples);
+}
+
+void pathWaterFogMarch(
+    vec3 start,
+    vec3 dir,
+    float dist,
+    ivec2 pixel,
+    out float transmit,
+    out vec3 inScatter
+) {
+    const float DENSITY = 0.11;
+    int steps = int(u.cube_dims.w) - 2;
+    transmit = exp(-DENSITY * dist);
+    inScatter = vec3(0.0);
+    if (dist <= 1e-5) {
+        return;
+    }
+    float stepLen = dist / float(steps);
+    float stepT = exp(-DENSITY * stepLen);
+    float runningT = 1.0;
+    for (int i = 0; i < steps; i++) {
+        float t = (float(i) + 0.5) * stepLen;
+        vec3 giS0 = pathFogS0(start + dir * t, pixel, i);
+        vec3 scatter = vec3(0.055, 0.20, 0.30) * giS0 * u.gi_params.x;
+        inScatter += scatter * runningT * (1.0 - stepT);
+        runningT *= stepT;
+    }
+}
+
 #endif
