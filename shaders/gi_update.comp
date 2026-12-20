@@ -232,16 +232,30 @@ void main() {
     // visibility moment bins.
     bool uniformReference = traceType == 1 || traceType == 3;
     int visRayCount = UNIFORM_PROBE_RAY_COUNT;
-    int rayCount = uniformReference ? visRayCount : activeViewCount();
+    int lightingRayCount = uniformReference ? visRayCount : activeViewCount();
+    // Nine extra visibility-only directions per probe per sweep. Over the
+    // 16-sweep budget their 144 directions cover all 128 moment-map bins.
+    int coverageRayCount = uniformReference ? int(u.cube_dims.w) + 1 : 0;
+    int totalRayCount = lightingRayCount + coverageRayCount;
+    int coverageDirectionCount = coverageRayCount * GI_VIS_W;
+    int coverageBase =
+        int(pc.frame % uint(GI_VIS_W)) * coverageRayCount;
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
     int acceptedRays = 0;
-    for (int r = 0; r < rayCount; r++) {
+    for (int ri = 0; ri < totalRayCount; ri++) {
+        bool coverageRay = ri >= lightingRayCount;
+        int r = coverageRay ? ri - lightingRayCount : ri;
         vec3 dir;
-        float weight;
+        float weight = 0.0;
         int viewHint = -1;
         vec2 destJitter = vec2(0.0);
         vec3 rayOrigin = probePos;
-        if (uniformReference) {
+        if (coverageRay) {
+            dir = giUniformProbeDirection(
+                coverageBase + r,
+                coverageDirectionCount
+            );
+        } else if (uniformReference) {
             dir = giUniformProbeDirection(r, visRayCount);
             dir = probeSweepRotation(c, pc.frame) * dir;
             weight = 12.566370614359172 / float(visRayCount);
@@ -261,7 +275,6 @@ void main() {
                 (probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0) / float(VIEW_RES);
         }
         Hit h;
-        vec3 radiance;
         float rayDepth = GI_MAX_DIST;
         vec3 momentDir = dir;
         bool rayHit = traceSceneHintJitter(
@@ -278,53 +291,62 @@ void main() {
         // valid transport and fills occluded canopy gaps without wall leakage.
         bool rejectedBackface =
             rayHit && (traceType == 1 || traceType == 3) && h.backface;
-        if (!rejectedBackface) acceptedRays++;
-        if (!rayHit) {
-            radiance = skyRadiance(dir);
-        } else {
+        if (!coverageRay) {
+            if (!rejectedBackface) acceptedRays++;
+            vec3 radiance;
+            if (!rayHit) {
+                radiance = skyRadiance(dir);
+            } else {
+                vec3 probeToHit = h.pos - probePos;
+                rayDepth = clamp(length(probeToHit), 0.0, GI_MAX_DIST);
+                if (rayDepth > 1e-5) {
+                    momentDir = probeToHit / rayDepth;
+                }
+                vec3 n = h.normal;
+                ndlSun = max(dot(n, sunDir), 0.0);
+                if (rejectedBackface) ndlSun = 0.0;
+                float visibility = 1.0;
+                if (ndlSun > 0.0) {
+                    Hit shadowHit;
+                    // Same 0.6-world-unit bias as the surface shader: avoids false
+                    // grazing hits from neighboring impostor cells at boundaries.
+                    if (traceSceneHint(
+                        h.pos + n * 0.6,
+                        sunDir,
+                        SHADOW_MAX_DIST,
+                        sunViewHint,
+                        false,
+                        shadowHit
+                    )) {
+                        visibility = 0.0;
+                    }
+                }
+                vec3 direct = u.sun_color.rgb * (ndlSun * visibility);
+                vec3 indirect = vec3(0.0);
+                if (giOn) {
+                    indirect = sampleGiBounce(h.pos + n * 0.8, n);
+                }
+                radiance = h.albedo * (direct + indirect);
+            }
+            float dx = dir.x;
+            float dy = dir.y;
+            float dz = dir.z;
+            c0 += radiance * (SH_C0 * weight);
+            c1 += radiance * (SH_C1 * dx * weight);
+            c2 += radiance * (SH_C1 * dy * weight);
+            c3 += radiance * (SH_C1 * dz * weight);
+            c4 += radiance * (1.09254843 * dx * dy * weight);
+            c5 += radiance * (1.09254843 * dy * dz * weight);
+            c6 += radiance * (0.315391565 * (3.0 * dz * dz - 1.0) * weight);
+            c7 += radiance * (1.09254843 * dx * dz * weight);
+            c8 += radiance * (0.546274215 * (dx * dx - dy * dy) * weight);
+        } else if (rayHit && !rejectedBackface) {
             vec3 probeToHit = h.pos - probePos;
             rayDepth = clamp(length(probeToHit), 0.0, GI_MAX_DIST);
             if (rayDepth > 1e-5) {
                 momentDir = probeToHit / rayDepth;
             }
-            vec3 n = h.normal;
-            ndlSun = max(dot(n, sunDir), 0.0);
-            if (rejectedBackface) ndlSun = 0.0;
-            float visibility = 1.0;
-            if (ndlSun > 0.0) {
-                Hit shadowHit;
-                // Same 0.6-world-unit bias as the surface shader: avoids false
-                // grazing hits from neighboring impostor cells at boundaries.
-                if (traceSceneHint(
-                    h.pos + n * 0.6,
-                    sunDir,
-                    SHADOW_MAX_DIST,
-                    sunViewHint,
-                    false,
-                    shadowHit
-                )) {
-                    visibility = 0.0;
-                }
-            }
-            vec3 direct = u.sun_color.rgb * (ndlSun * visibility);
-            vec3 indirect = vec3(0.0);
-            if (giOn) {
-                indirect = sampleGiBounce(h.pos + n * 0.8, n);
-            }
-            radiance = h.albedo * (direct + indirect);
         }
-        float dx = dir.x;
-        float dy = dir.y;
-        float dz = dir.z;
-        c0 += radiance * (SH_C0 * weight);
-        c1 += radiance * (SH_C1 * dx * weight);
-        c2 += radiance * (SH_C1 * dy * weight);
-        c3 += radiance * (SH_C1 * dz * weight);
-        c4 += radiance * (1.09254843 * dx * dy * weight);
-        c5 += radiance * (1.09254843 * dy * dz * weight);
-        c6 += radiance * (0.315391565 * (3.0 * dz * dz - 1.0) * weight);
-        c7 += radiance * (1.09254843 * dx * dz * weight);
-        c8 += radiance * (0.546274215 * (dx * dx - dy * dy) * weight);
         if (rayHit && !rejectedBackface) {
             // Bilinear/triangle-weighted splat over the four neighboring
             // texels. Route seam-crossing taps to the matching texel of the
@@ -368,7 +390,7 @@ void main() {
     // far an under-sampled probe may occlude; it is not a validity flag.
     float coverageConfidence = mix(
         o1.a,
-        float(acceptedRays) / float(rayCount),
+        float(acceptedRays) / float(lightingRayCount),
         alpha
     );
 
