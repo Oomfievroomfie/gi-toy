@@ -70,6 +70,8 @@ const GI_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Linear HDR scene color; tonemapping and gamma happen only in the final
 /// presentation shader, after all linear-space alpha blending.
 const HDR_SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+/// Linear exposure applied to scene radiance before Reinhard tonemapping.
+const SCENE_EXPOSURE: f32 = 2.0;
 const IMPOSTOR_NORMAL_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const CASCADE_COUNT: usize = 4;
 const SHADOW_MAP_SIZE: u32 = 2048;
@@ -331,7 +333,7 @@ impl SceneUbo {
         ubo.sky_horizon = [3.08 * sky_scale, 3.14 * sky_scale, 3.2 * sky_scale, 0.0];
         ubo.sky_ground = [0.055 * sky_scale, 0.075 * sky_scale, 0.11 * sky_scale, 0.0];
         ubo.gi_params = [
-            1.0,
+            SCENE_EXPOSURE,
             if gi_enabled { 1.0 } else { 0.0 },
             trace_mode.code(),
             0.0,
