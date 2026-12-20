@@ -35,7 +35,10 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 const float MAX_HISTORY = 128.0;
 const float GI_MAX_DIST = 160.0;
 const float SHADOW_MAX_DIST = 300.0;
-const int DDA_RAY_COUNT = 16;
+// DDA and Raycast use a fixed equal-area quadrature for probe rays. This is
+// independent of the 16x8 visibility-moment resolution: those moments are
+// filled by splatting each hit, not by shooting one ray per moment texel.
+const int UNIFORM_PROBE_RAY_COUNT = 32;
 
 uint hashU(uint x) {
     x ^= x >> 16;
@@ -246,11 +249,11 @@ void main() {
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
     // I/IX shoot along the orthographic impostor view directions so every
-    // crossed cube has an exactly matching view. DDA and Raycast use an
-    // equal-weight Fibonacci sphere quadrature so all probes are sampled
+    // crossed cube has an exactly matching view. DDA and Raycast use 32
+    // equal-weight Fibonacci-sphere directions so all probes are sampled
     // isotropically, then splat hits into the visibility moment bins.
     bool uniformReference = traceType == 1 || traceType == 3;
-    int visRayCount = pc.visBins;
+    int visRayCount = UNIFORM_PROBE_RAY_COUNT;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
     int acceptedRays = 0;
