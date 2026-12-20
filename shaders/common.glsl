@@ -269,14 +269,28 @@ float giChebyshevVisibility(vec2 moments, float dist) {
 }
 
 float giProbeVisibility(ivec3 cell, vec3 point) {
-    vec3 delta = point - giProbePosition(cell);
+    // Filled vertices carry the relative pointer to the valid probe whose
+    // radiance and depth moments they borrowed in gi5.a. Evaluate visibility
+    // at that source position; the moment map is not valid at the filled
+    // vertex's own position.
+    ivec3 momentCell = cell;
+    float sourceCode = imageLoad(gi5, cell).a;
+    if (sourceCode > 0.5) {
+        int code = int(sourceCode + 0.5);
+        momentCell += ivec3(
+            code % 3 - 1,
+            (code / 3) % 3 - 1,
+            code / 9 - 1
+        );
+    }
+    vec3 delta = point - giProbePosition(momentCell);
     float dist = length(delta);
     if (dist < 1e-4) return 1.0;
     vec2 uv = giVisibilityUV(delta / dist);
     vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
     ivec2 lo = ivec2(floor(texel));
     vec2 blend = texel - vec2(lo);
-    ivec3 origin = ivec3(cell.x * GI_VIS_W, cell.y * GI_VIS_H, cell.z);
+    ivec3 origin = ivec3(momentCell.x * GI_VIS_W, momentCell.y * GI_VIS_H, momentCell.z);
     vec2 m00 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo), 0)).rg;
     vec2 m10 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rg;
     vec2 m01 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rg;
@@ -286,7 +300,7 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     // Do not let an under-sampled moment map act as a hard occluder. Shrink
     // its visibility toward 1 in proportion to the probe's observed ray
     // coverage; fully covered probes keep the unmodified Chebyshev result.
-    float coverage = clamp(imageLoad(gi1, cell).a, 0.0, 1.0);
+    float coverage = clamp(imageLoad(gi1, momentCell).a, 0.0, 1.0);
     return mix(1.0, visibility, coverage);
 }
 

@@ -154,7 +154,17 @@ void fillInvalidProbe(ivec3 c, vec3 probePos) {
     imageStore(dst2, c, imageLoad(gi2, source));
     imageStore(dst3, c, imageLoad(gi3, source));
     imageStore(dst4, c, imageLoad(gi4, source));
-    imageStore(dst5, c, imageLoad(gi5, source));
+    // Pack the source probe's pointer into the otherwise unused alpha channel
+    // of gi5 (the L2 yz band). A filled vertex keeps its neighbour's radiance,
+    // but its visibility lookup must use the probe position where the borrowed
+    // depth moments were actually measured.
+    ivec3 sourceOffset = source - c;
+    float sourceCode = float(
+        (sourceOffset.x + 1)
+        + 3 * (sourceOffset.y + 1)
+        + 9 * (sourceOffset.z + 1)
+    );
+    imageStore(dst5, c, vec4(imageLoad(gi5, source).rgb, sourceCode));
     imageStore(dst6, c, imageLoad(gi6, source));
     imageStore(dst7, c, imageLoad(gi7, source));
     for (int vy = 0; vy < GI_VIS_H; vy++) {
