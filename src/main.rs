@@ -378,11 +378,11 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         if frame + 1 == opts.frames {
             renderer.request_screenshot(opts.out.clone());
         }
-        let slice_before = renderer.gi_slice();
+        let was_converged = renderer.gi_converged();
         let tick_start = Instant::now();
         renderer.render(eye, yaw, pitch)?;
         let tick_time = tick_start.elapsed();
-        if renderer.gi_slice() != slice_before {
+        if !was_converged && (renderer.gi_progress_active() || renderer.gi_converged()) {
             update_total += tick_time;
             update_frames += 1;
         }
@@ -406,7 +406,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     }
     if update_frames > 0 {
         println!(
-            "headless: GI-update frame average {:.3} ms over {} frames",
+            "headless: convergence-active render frame average {:.3} ms over {} frames",
             update_total.as_secs_f64() * 1000.0 / update_frames as f64,
             update_frames
         );

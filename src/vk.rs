@@ -407,6 +407,7 @@ struct VkCore {
     swapchain_loader: Option<khr::swapchain::Device>,
     queue_family: u32,
     queue: vk::Queue,
+    gi_queue: vk::Queue,
     command_pool: vk::CommandPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     sampler: vk::Sampler,
@@ -596,10 +597,19 @@ impl VkCore {
                 features2 = features2.push_next(&mut bda_features);
             }
 
-            let queue_priorities = [1.0f32];
+            let family_queue_count = instance
+                .get_physical_device_queue_family_properties(physical_device)
+                [queue_family as usize]
+                .queue_count;
+            let has_progress_queue = family_queue_count >= 2;
+            let queue_priorities = if has_progress_queue {
+                [1.0f32, 1.0f32]
+            } else {
+                [1.0f32, 0.0f32]
+            };
             let queue_info = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
-                .queue_priorities(&queue_priorities)];
+                .queue_priorities(&queue_priorities[..family_queue_count.min(2) as usize])];
             let mut device_extension_names: Vec<*const std::os::raw::c_char> = Vec::new();
             if surface.is_some() {
                 device_extension_names.push(khr::swapchain::NAME.as_ptr());
@@ -624,6 +634,10 @@ impl VkCore {
                 None
             };
             let queue = device.get_device_queue(queue_family, 0);
+            let gi_queue = device.get_device_queue(
+                queue_family,
+                if has_progress_queue { 1 } else { 0 },
+            );
             let mem_props = instance.get_physical_device_memory_properties(physical_device);
 
             let pool_info = vk::CommandPoolCreateInfo::default()
@@ -659,6 +673,7 @@ impl VkCore {
                 swapchain_loader,
                 queue_family,
                 queue,
+                gi_queue,
                 command_pool,
                 mem_props,
                 sampler,
@@ -3007,6 +3022,19 @@ struct GiResources {
     copy_pipeline: vk::Pipeline,
     update_pipeline: vk::Pipeline,
     update_pipeline_ray: Option<vk::Pipeline>,
+    progress_command_buffer: vk::CommandBuffer,
+    progress_fence: vk::Fence,
+    render_done_semaphore: vk::Semaphore,
+    gi_done_semaphore: vk::Semaphore,
+    progress_in_flight: bool,
+    progress_sweep_end: bool,
+    progress_next_slice: i32,
+    progress_next_frame: u32,
+    result_ready: bool,
+    gi_ubo_buffer: vk::Buffer,
+    gi_ubo_memory: vk::DeviceMemory,
+    gi_ubo_ptr: *mut SceneUbo,
+    pending_ubo: SceneUbo,
     /// Indexed [frame slot][history set currently used as readable input].
     compute_sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
 }
@@ -3214,6 +3242,39 @@ unsafe fn create_gi_resources(
     } else {
         None
     };
+    let gi_ubo_size = size_of::<SceneUbo>() as u64;
+    let (gi_ubo_buffer, gi_ubo_memory) = core.create_buffer(
+        gi_ubo_size,
+        vk::BufferUsageFlags::UNIFORM_BUFFER,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )?;
+    let gi_ubo_ptr = vk_try!(
+        core.device
+            .map_memory(gi_ubo_memory, 0, gi_ubo_size, vk::MemoryMapFlags::empty()),
+        "map GI progress UBO"
+    ) as *mut SceneUbo;
+    std::ptr::write(gi_ubo_ptr, SceneUbo::zeroed());
+    let progress_command_buffer = vk_try!(
+        core.device.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(core.command_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1)
+        ),
+        "allocate GI progress command buffer"
+    )[0];
+    let progress_fence = vk_try!(
+        core.device.create_fence(&vk::FenceCreateInfo::default(), None),
+        "create GI progress fence"
+    );
+    let render_done_semaphore = vk_try!(
+        core.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None),
+        "create GI render-done semaphore"
+    );
+    let gi_done_semaphore = vk_try!(
+        core.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None),
+        "create GI-done semaphore"
+    );
     let mut compute_sets = [[vk::DescriptorSet::null(); 2]; MAX_FRAMES_IN_FLIGHT];
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
         for front in 0..2 {
@@ -3305,9 +3366,9 @@ unsafe fn create_gi_resources(
                 set,
                 11,
                 vk::DescriptorType::UNIFORM_BUFFER,
-                scene.scene_buffers[frame],
+                gi_ubo_buffer,
                 0,
-                size_of::<SceneUbo>() as u64,
+                gi_ubo_size,
             );
             write_sampler_descriptor(
                 &core.device,
@@ -3340,6 +3401,19 @@ unsafe fn create_gi_resources(
         copy_pipeline,
         update_pipeline,
         update_pipeline_ray,
+        progress_command_buffer,
+        progress_fence,
+        render_done_semaphore,
+        gi_done_semaphore,
+        progress_in_flight: false,
+        progress_sweep_end: false,
+        progress_next_slice: 0,
+        progress_next_frame: 0,
+        result_ready: false,
+        gi_ubo_buffer,
+        gi_ubo_memory,
+        gi_ubo_ptr,
+        pending_ubo: SceneUbo::zeroed(),
         compute_sets,
     })
 }
@@ -5183,9 +5257,8 @@ impl Renderer {
         self.gi_converged
     }
 
-    /// Current staged GI slice, for in-code timing of frames that update GI.
-    pub fn gi_slice(&self) -> i32 {
-        self.gi_slice
+    pub fn gi_progress_active(&self) -> bool {
+        self.gi.progress_in_flight
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -5452,6 +5525,124 @@ impl Renderer {
         write_png_rgba(path, width, height, &rgba)
     }
 
+    /// Non-blocking completion poll for progress on the dedicated GI queue.
+    /// The graphics queue keeps rendering the previous front until this says
+    /// the producer fence is complete.
+    unsafe fn poll_gi_progress(&mut self) -> Result<(), String> {
+        if !self.gi.progress_in_flight {
+            return Ok(());
+        }
+        match self.core.device.get_fence_status(self.gi.progress_fence) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(format!("get GI progress fence status: {e:?}")),
+        }
+        vk_try!(
+            self.core.device.reset_fences(&[self.gi.progress_fence]),
+            "reset GI progress fence"
+        );
+        self.gi.progress_in_flight = false;
+        // The producer semaphore was signalled by the submitted batch. The
+        // next graphics submission must consume it before sampling whatever
+        // this batch published, even if a reset discards its history update.
+        self.gi.result_ready = true;
+        let sweep_end = self.gi.progress_sweep_end;
+        self.gi_slice = self.gi.progress_next_slice;
+        if sweep_end {
+            self.gi_front = 1 - self.gi_front;
+            self.gi_frame = self.gi.progress_next_frame;
+        }
+        if self.gi_reset_pending {
+            self.gi_converged = false;
+        } else if sweep_end && self.gi_frame >= GI_SWEEP_COUNT {
+            self.gi_converged = true;
+            println!("GI finished its fixed {}-sweep budget", self.gi_frame);
+        }
+        Ok(())
+    }
+
+    fn gi_progress_wanted(&self) -> bool {
+        let active = self.gi_enabled
+            && self.impostor.done
+            && self.billboard_mode == BillboardMode::Normal;
+        !self.gi.progress_in_flight
+            && (self.gi_reset_pending || (active && !self.gi_converged))
+    }
+
+    /// Submit one GI-update batch to the dedicated compute queue. It waits on
+    /// the graphics submission that just finished recording (which may read
+    /// the destination history from an earlier sweep), but graphics never
+    /// waits on this submission.
+    unsafe fn schedule_gi_progress(&mut self) -> Result<(), String> {
+        if !self.gi_progress_wanted() {
+            return Ok(());
+        }
+        let cb = self.gi.progress_command_buffer;
+        vk_try!(
+            self.core
+                .device
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()),
+            "reset GI progress command buffer"
+        );
+        vk_try!(
+            self.core.device.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
+            ),
+            "begin GI progress command buffer"
+        );
+        std::ptr::write(self.gi.gi_ubo_ptr, self.gi.pending_ubo);
+        let reset = self.gi_reset_pending;
+        if reset {
+            self.gi_slice = 0;
+            self.gi_frame = 0;
+            self.gi_converged = false;
+        }
+        let active = self.gi_enabled
+            && self.impostor.done
+            && self.billboard_mode == BillboardMode::Normal;
+        let (_, _, sweep_end) = self.record_gi_commands(
+            cb,
+            0,
+            self.gi_front,
+            active,
+            reset,
+            self.gi_slice,
+            self.gi_frame,
+        );
+        vk_try!(
+            self.core.device.end_command_buffer(cb),
+            "end GI progress command buffer"
+        );
+        let wait_semaphores = [self.gi.render_done_semaphore];
+        let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let command_buffers = [cb];
+        let signal_semaphores = [self.gi.gi_done_semaphore];
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(&command_buffers)
+            .signal_semaphores(&signal_semaphores);
+        vk_try!(
+            self.core
+                .device
+                .queue_submit(self.core.gi_queue, &[submit], self.gi.progress_fence),
+            "submit GI progress"
+        );
+        self.gi.progress_in_flight = true;
+        self.gi.progress_sweep_end = sweep_end;
+        self.gi.progress_next_slice = (self.gi_slice + GI_SLICES_PER_FRAME) % GI_WZ;
+        self.gi.progress_next_frame = if sweep_end {
+            self.gi_frame.wrapping_add(1)
+        } else {
+            self.gi_frame
+        };
+        self.gi.result_ready = false;
+        self.gi_reset_pending = false;
+        Ok(())
+    }
+
     /// Records one slice batch of the next probe generation. Returns
     /// `(sample_front, stepped, sweep_end)`: graphics sample the stable old
     /// generation until the final batch completes the other history set.
@@ -5632,19 +5823,6 @@ impl Renderer {
             }
         }
         self.billboards.counts[frame_slot] = n as u32;
-    }
-
-    fn commit_gi_state(&mut self, stepped: bool, sweep_end: bool) {
-        self.gi_reset_pending = false;
-        if stepped {
-            self.gi_slice = (self.gi_slice + GI_SLICES_PER_FRAME) % GI_WZ;
-            if sweep_end {
-                self.gi_front = 1 - self.gi_front;
-                // One completed staged sweep; this also selects the probe
-                // rotation sampled by every slice of the generation.
-                self.gi_frame = self.gi_frame.wrapping_add(1);
-            }
-        }
     }
 
     unsafe fn record_shadow_pass(&self, cb: vk::CommandBuffer, frame_slot: usize) {
@@ -6169,6 +6347,7 @@ impl Renderer {
             self.recreate_swapchain()?;
         }
         self.advance_impostor_generation()?;
+        self.poll_gi_progress()?;
         let sc = self
             .swapchain
             .as_ref()
@@ -6249,6 +6428,7 @@ impl Renderer {
             0.0,
         ];
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
+        self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
         if matches!(
             self.billboard_mode,
@@ -6307,24 +6487,10 @@ impl Renderer {
         let dev = &dev_owned;
         // Billboard debug view replaces all lit shading: do not spend any
         // frames updating GI history or the shadow maps while it is active.
-        let lighting_paused = self.billboard_mode != BillboardMode::Normal;
         let shadow_pass_paused = self.billboard_mode == BillboardMode::Impostor;
         if self.csm_enabled && !shadow_pass_paused {
             self.record_shadow_pass(cb, frame);
         }
-        let (next_front, gi_stepped, gi_sweep_end) = if lighting_paused {
-            (self.gi_front, false, false)
-        } else {
-            self.record_gi_commands(
-                cb,
-                frame,
-                self.gi_front,
-                gi_active,
-                self.gi_reset_pending,
-                self.gi_slice,
-                self.gi_frame,
-            )
-        };
 
         // Acquire the swapchain image (discard old content).
         barrier_image(
@@ -6340,7 +6506,7 @@ impl Renderer {
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
         );
 
-        let gfx_set = self.gfx.sets[frame][next_front];
+        let gfx_set = self.gfx.sets[frame][self.gi_front];
         self.record_final_graphics(
             cb,
             color_view,
@@ -6421,9 +6587,17 @@ impl Renderer {
 
         vk_try!(dev.end_command_buffer(cb), "end frame command buffer");
 
-        let wait_semaphores = [self.image_available[frame]];
-        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let signal_semaphores = [render_finished];
+        let mut wait_semaphores = vec![self.image_available[frame]];
+        let mut wait_stages = vec![vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+        if self.gi.result_ready {
+            wait_semaphores.push(self.gi.gi_done_semaphore);
+            wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
+        }
+        let mut signal_semaphores = vec![render_finished];
+        let schedule_progress = self.gi_progress_wanted();
+        if schedule_progress {
+            signal_semaphores.push(self.gi.render_done_semaphore);
+        }
         let submit_command_buffers = [cb];
         let submit = vk::SubmitInfo::default()
             .wait_semaphores(&wait_semaphores)
@@ -6436,11 +6610,18 @@ impl Renderer {
                 .queue_submit(self.core.queue, &[submit], fence),
             "submit frame"
         );
+        if self.gi.result_ready {
+            self.gi.result_ready = false;
+        }
+        if schedule_progress {
+            self.schedule_gi_progress()?;
+        }
 
         let swapchains = [swapchain_handle];
         let image_indices = [image_index as u32];
+        let present_wait_semaphores = [render_finished];
         let present = vk::PresentInfoKHR::default()
-            .wait_semaphores(&signal_semaphores)
+            .wait_semaphores(&present_wait_semaphores)
             .swapchains(&swapchains)
             .image_indices(&image_indices);
         let present_result = self
@@ -6461,16 +6642,6 @@ impl Renderer {
             Err(e) => return Err(format!("present: {e:?}")),
         }
 
-        if !lighting_paused {
-            self.commit_gi_state(gi_stepped, gi_sweep_end);
-            if gi_sweep_end {
-                let sweeps = self.gi_frame;
-                if sweeps >= GI_SWEEP_COUNT {
-                    self.gi_converged = true;
-                    println!("GI finished its fixed {}-sweep budget", sweeps);
-                }
-            }
-        }
         self.frame = (frame + 1) % MAX_FRAMES_IN_FLIGHT;
 
         if let Some(path) = shot {
@@ -6496,6 +6667,7 @@ impl Renderer {
 
     unsafe fn render_headless(&mut self, eye: Vec3, yaw: f32, pitch: f32) -> Result<(), String> {
         self.advance_impostor_generation()?;
+        self.poll_gi_progress()?;
         let target = self
             .headless
             .as_ref()
@@ -6560,6 +6732,7 @@ impl Renderer {
             0.0,
         ];
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
+        self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
         if matches!(
             self.billboard_mode,
@@ -6585,25 +6758,10 @@ impl Renderer {
         let dev_owned = self.core.device.clone();
         let dev = &dev_owned;
 
-        let lighting_paused = self.billboard_mode != BillboardMode::Normal;
         let shadow_pass_paused = self.billboard_mode == BillboardMode::Impostor;
         if self.csm_enabled && !shadow_pass_paused {
             self.record_shadow_pass(cb, frame_slot);
         }
-
-        let (next_front, gi_stepped, gi_sweep_end) = if lighting_paused {
-            (self.gi_front, false, false)
-        } else {
-            self.record_gi_commands(
-                cb,
-                frame_slot,
-                self.gi_front,
-                gi_active,
-                self.gi_reset_pending,
-                self.gi_slice,
-                self.gi_frame,
-            )
-        };
 
         barrier_image(
             dev,
@@ -6618,7 +6776,7 @@ impl Renderer {
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
         );
 
-        let gfx_set = self.gfx.sets[frame_slot][next_front];
+        let gfx_set = self.gfx.sets[frame_slot][self.gi_front];
         self.record_final_graphics(
             cb,
             color_view,
@@ -6674,28 +6832,38 @@ impl Renderer {
 
         vk_try!(dev.end_command_buffer(cb), "end headless command buffer");
         let submit_command_buffers = [cb];
-        let submit = vk::SubmitInfo::default().command_buffers(&submit_command_buffers);
+        let mut wait_semaphores = Vec::new();
+        let mut wait_stages = Vec::new();
+        if self.gi.result_ready {
+            wait_semaphores.push(self.gi.gi_done_semaphore);
+            wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
+        }
+        let mut signal_semaphores = Vec::new();
+        let schedule_progress = self.gi_progress_wanted();
+        if schedule_progress {
+            signal_semaphores.push(self.gi.render_done_semaphore);
+        }
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(&submit_command_buffers)
+            .signal_semaphores(&signal_semaphores);
         vk_try!(
             self.core
                 .device
                 .queue_submit(self.core.queue, &[submit], fence),
             "submit headless frame"
         );
+        if self.gi.result_ready {
+            self.gi.result_ready = false;
+        }
+        if schedule_progress {
+            self.schedule_gi_progress()?;
+        }
         vk_try!(
             self.core.device.wait_for_fences(&[fence], true, u64::MAX),
             "wait for headless frame"
         );
-
-        if !lighting_paused {
-            self.commit_gi_state(gi_stepped, gi_sweep_end);
-            if gi_sweep_end {
-                let sweeps = self.gi_frame;
-                if sweeps >= GI_SWEEP_COUNT {
-                    self.gi_converged = true;
-                    println!("GI finished its fixed {}-sweep budget", sweeps);
-                }
-            }
-        }
 
         if let Some(path) = shot {
             let save_result = self.save_readback_buffer(
@@ -6794,6 +6962,11 @@ impl Drop for Renderer {
             if let Some(pipeline) = self.gi.update_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
+            dev.destroy_fence(self.gi.progress_fence, None);
+            dev.destroy_semaphore(self.gi.render_done_semaphore, None);
+            dev.destroy_semaphore(self.gi.gi_done_semaphore, None);
+            dev.unmap_memory(self.gi.gi_ubo_memory);
+            destroy_buffer(dev, self.gi.gi_ubo_buffer, self.gi.gi_ubo_memory);
             dev.destroy_pipeline_layout(self.gi.pipeline_layout, None);
             for set in 0..2 {
                 for img in &self.gi.images[set] {
