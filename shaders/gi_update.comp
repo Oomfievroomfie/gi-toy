@@ -128,7 +128,7 @@ vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
 // fallback to the probe center.
 vec3 jitteredProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
     vec3 j = cellJitter(c, frame, 0x51ED270Bu ^ ray);
-    return center + (j * 2.0 - 1.0) * (GI_SPACING * 0.75);
+    return center + (j * 2.0 - 1.0) * (GI_SPACING * 0.25);
 }
 
 // Lattice coverage is a property of the probe field, not of each shading
