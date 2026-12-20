@@ -1281,18 +1281,12 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
             vec3 toProbe = giProbePosition(cell) - surfacePoint;
             float probeDist = length(toProbe);
             vec3 probeDir = toProbe / max(probeDist, 1e-4);
-            // A sparse Delaunay cell (often only four probes near a thin
-            // wall) can lie entirely behind the local tangent plane. Hard
-            // zeroing every back-facing trial then leaves no sample at all;
-            // the old final-pass ambient fallback painted flat, hard-edged
-            // wedges into the interior. Keep the facing preference, but
-            // give back-facing probes a small positive floor so the convex
-            // kernel still has a valid normalized set to interpolate.
-            float normalWeight = max(dot(n, probeDir), 0.0) + 0.05;
-            // Do not add an inverse-square proximity factor here. The
-            // pyramid/tetrahedron kernel already carries spatial proximity;
-            // multiplying it by 1/d^2 over-peaks near individual probes and
-            // showed up as dark splotches on walls under the staggered grid.
+            // Smooth facing preference: a probe in the surface tangent plane
+            // keeps half weight rather than collapsing to the +0.05 floor.
+            float normalWeight = max(
+                0.5 + 0.5 * dot(n, probeDir),
+                0.05
+            );
             w *= normalWeight;
             bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
