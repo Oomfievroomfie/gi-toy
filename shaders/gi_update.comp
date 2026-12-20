@@ -123,7 +123,7 @@ vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
     return vec3(ux, uy, uz);
 }
 
-// Raycast's three-dimensional sub-probe origin jitter. The center is already
+// J-TRACE's three-dimensional sub-probe origin jitter. The center is already
 // known to be in free space; a candidate displacement is valid only when the
 // segment from the center to it reaches the destination without crossing any
 // geometry. Failed candidates fall back to the center rather than letting a
@@ -246,7 +246,7 @@ void main() {
     // their spherical Voronoi solid angles. Raycast and J-TRACE use 32
     // equal-weight Fibonacci-sphere directions, then splat hits into the
     // visibility moment bins.
-    bool uniformReference = traceType == 3;
+    bool uniformReference = traceType == 1 || traceType == 3;
     int visRayCount = UNIFORM_PROBE_RAY_COUNT;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
@@ -261,7 +261,7 @@ void main() {
             dir = giUniformProbeDirection(r, visRayCount);
             dir = probeSweepRotation(c, pc.frame) * dir;
             weight = 12.566370614359172 / float(visRayCount);
-            if (traceType == 3) {
+            if (traceType == 1) {
                 rayOrigin = validRaycastProbeOrigin(c, probePos, pc.frame, uint(r));
             }
         } else {
@@ -292,7 +292,8 @@ void main() {
         // A back face is not a sunlit surface: never add direct sunlight or a
         // visibility-depth sample there. Its indirect bounce radiance is still
         // valid transport and fills occluded canopy gaps without wall leakage.
-        bool rejectedBackface = rayHit && traceType == 3 && h.backface;
+        bool rejectedBackface =
+            rayHit && (traceType == 1 || traceType == 3) && h.backface;
         if (!rejectedBackface) acceptedRays++;
         if (!rayHit) {
             radiance = skyRadiance(dir);

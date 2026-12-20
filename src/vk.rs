@@ -113,7 +113,7 @@ impl TraceMode {
     fn code(self) -> f32 {
         match self {
             TraceMode::Hybrid => 0.0,
-            TraceMode::JTrace => 3.0,
+            TraceMode::JTrace => 1.0,
             TraceMode::ImpostorAll => 2.0,
             TraceMode::Raycast => 3.0,
         }

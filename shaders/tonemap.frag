@@ -83,7 +83,7 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
 vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
     int traceType = TRACE_TYPE;
-    bool exactTrace = forceDda || traceType == 3;
+    bool exactTrace = forceDda || traceType == 1 || traceType == 3;
     vec3 biasDir = exactTrace ? rn : -normalize(rayDir);
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = LIGHTING_MODE;
@@ -136,7 +136,7 @@ vec3 sampleGiS0(vec3 p) {
         }
         // Match the probe lookup: Chebyshev moments are raycast-only because
         // DDA and I/IX depth fields are not spatially coherent.
-        if (TRACE_TYPE == 3) {
+        if (TRACE_TYPE == 1 || TRACE_TYPE == 3) {
             w *= giProbeVisibility(cell, p);
         }
         if (w <= 0.0) {
