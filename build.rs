@@ -45,6 +45,10 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("shaders");
     println!("cargo:rerun-if-changed={}", shader_dir.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        shader_dir.join("path_shared.glsl").display()
+    );
     println!("cargo:rerun-if-env-changed=GLSLC");
 
     let glslc = find_glslc();
@@ -88,6 +92,25 @@ fn main() {
             .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
         if !status.success() {
             panic!("glslc failed to compile {}", input.display());
+        }
+    }
+
+    for (dst, raw_binding, surface_binding) in [("path_blur_reflection_frag.spv", 26, 27)] {
+        let input = shader_dir.join("path_blur.frag");
+        let status = Command::new(&glslc)
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg(format!("-DPATH_BLUR_RAW_BINDING={raw_binding}"))
+            .arg(format!("-DPATH_BLUR_SURFACE_BINDING={surface_binding}"))
+            .arg("-I")
+            .arg(&shader_dir)
+            .arg(&input)
+            .arg("-o")
+            .arg(out_dir.join(dst))
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+        if !status.success() {
+            panic!("glslc failed to compile {dst}");
         }
     }
 

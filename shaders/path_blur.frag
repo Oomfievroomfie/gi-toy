@@ -1,7 +1,14 @@
 #version 460
 
-layout(set = 0, binding = 22) uniform sampler2D u_path_raw;
-layout(set = 0, binding = 25) uniform sampler2D u_path_surface;
+#ifndef PATH_BLUR_RAW_BINDING
+#define PATH_BLUR_RAW_BINDING 22
+#endif
+#ifndef PATH_BLUR_SURFACE_BINDING
+#define PATH_BLUR_SURFACE_BINDING 25
+#endif
+
+layout(set = 0, binding = PATH_BLUR_RAW_BINDING) uniform sampler2D u_path_raw;
+layout(set = 0, binding = PATH_BLUR_SURFACE_BINDING) uniform sampler2D u_path_surface;
 
 layout(location = 0) out vec4 out_color;
 
