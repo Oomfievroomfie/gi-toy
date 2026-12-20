@@ -5569,6 +5569,15 @@ impl Renderer {
             && (self.gi_reset_pending || (active && !self.gi_converged))
     }
 
+    fn gi_progress_needs_render_wait(&self) -> bool {
+        // Mid-sweep updates only touch the unpublished history set, which
+        // graphics never reads. Only the slice-zero copy can overwrite a
+        // front that earlier render frames may still be sampling; reset clears
+        // both fronts. Those two cases wait for the graphics queue. Every
+        // ordinary slice emits no wait and can overlap rendering.
+        self.gi_reset_pending || self.gi_slice == 0
+    }
+
     /// Submit one GI-update batch to the dedicated compute queue. It waits on
     /// the graphics submission that just finished recording (which may read
     /// the destination history from an earlier sweep), but graphics never
@@ -5615,13 +5624,14 @@ impl Renderer {
             self.core.device.end_command_buffer(cb),
             "end GI progress command buffer"
         );
+        let wait_for_render = self.gi_progress_needs_render_wait();
         let wait_semaphores = [self.gi.render_done_semaphore];
         let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
         let command_buffers = [cb];
         let signal_semaphores = [self.gi.gi_done_semaphore];
         let submit = vk::SubmitInfo::default()
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
+            .wait_semaphores(if wait_for_render { &wait_semaphores[..] } else { &[] })
+            .wait_dst_stage_mask(if wait_for_render { &wait_stages[..] } else { &[] })
             .command_buffers(&command_buffers)
             .signal_semaphores(&signal_semaphores);
         vk_try!(
@@ -6595,7 +6605,7 @@ impl Renderer {
         }
         let mut signal_semaphores = vec![render_finished];
         let schedule_progress = self.gi_progress_wanted();
-        if schedule_progress {
+        if schedule_progress && self.gi_progress_needs_render_wait() {
             signal_semaphores.push(self.gi.render_done_semaphore);
         }
         let submit_command_buffers = [cb];
@@ -6840,7 +6850,7 @@ impl Renderer {
         }
         let mut signal_semaphores = Vec::new();
         let schedule_progress = self.gi_progress_wanted();
-        if schedule_progress {
+        if schedule_progress && self.gi_progress_needs_render_wait() {
             signal_semaphores.push(self.gi.render_done_semaphore);
         }
         let submit = vk::SubmitInfo::default()

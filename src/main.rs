@@ -374,6 +374,8 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     let mut steady_frames = 0u32;
     let mut update_total = std::time::Duration::ZERO;
     let mut update_frames = 0u32;
+    let mut update_min = std::time::Duration::MAX;
+    let mut update_max = std::time::Duration::ZERO;
     for frame in 0..opts.frames {
         if frame + 1 == opts.frames {
             renderer.request_screenshot(opts.out.clone());
@@ -385,6 +387,8 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         if !was_converged && (renderer.gi_progress_active() || renderer.gi_converged()) {
             update_total += tick_time;
             update_frames += 1;
+            update_min = update_min.min(tick_time);
+            update_max = update_max.max(tick_time);
         }
         if renderer.gi_converged() && !convergence_reported {
             convergence_reported = true;
@@ -406,9 +410,11 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     }
     if update_frames > 0 {
         println!(
-            "headless: convergence-active render frame average {:.3} ms over {} frames",
+            "headless: convergence-active render frame average {:.3} ms over {} frames (min {:.3}, max {:.3})",
             update_total.as_secs_f64() * 1000.0 / update_frames as f64,
-            update_frames
+            update_frames,
+            update_min.as_secs_f64() * 1000.0,
+            update_max.as_secs_f64() * 1000.0
         );
     }
     println!("headless: done in {:.2?}", start.elapsed());
