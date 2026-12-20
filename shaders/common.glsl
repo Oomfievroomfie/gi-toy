@@ -76,7 +76,7 @@ struct Scene {
     vec4 sky_zenith;
     vec4 sky_horizon;
     vec4 sky_ground;
-vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI), z = trace type (1 J-TRACE, 2 IX, 3 Raycast), w = water-reflection DDA debug
+    vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI), z = trace type (1 J-TRACE, 2 IX, 3 Raycast), w = water-reflection DDA debug
     ivec4 dims;       // world width, height, depth
     ivec4 cube_dims;  // metacube counts x/y/z, cube size
     vec4 view_n[VIEW_COUNT];
@@ -351,8 +351,15 @@ vec2 faceUV(vec3 fpos, int face) {
 
 vec3 skyRadiance(vec3 d) {
     float up = clamp(d.y, 0.0, 1.0);
-    vec3 sky = mix(u.sky_horizon.rgb, u.sky_zenith.rgb, pow(up, 0.45));
-    return mix(sky, u.sky_ground.rgb, clamp(-d.y * 2.0, 0.0, 1.0));
+    vec3 sky = mix(
+        u.sky_horizon.rgb,
+        u.sky_zenith.rgb,
+        1.0 - exp(-up * 10.0)
+    );
+    // Blend from the horizon tint to the separate ground color with a smooth
+    // exponential falloff: essentially continuous across the horizon, then
+    // rapidly darkening below it rather than forming a hard band.
+    return mix(sky, u.sky_ground.rgb, 1.0 - exp(min(d.y, 0.0) * 20.0));
 }
 
 vec3 hemisphereAmbient(vec3 n) {
