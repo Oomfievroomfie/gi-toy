@@ -3023,6 +3023,7 @@ struct GiResources {
     update_pipeline: vk::Pipeline,
     update_pipeline_ray: Option<vk::Pipeline>,
     progress_command_buffer: vk::CommandBuffer,
+    progress_command_pool: vk::CommandPool,
     progress_fence: vk::Fence,
     render_done_semaphore: vk::Semaphore,
     gi_done_semaphore: vk::Semaphore,
@@ -3254,10 +3255,19 @@ unsafe fn create_gi_resources(
         "map GI progress UBO"
     ) as *mut SceneUbo;
     std::ptr::write(gi_ubo_ptr, SceneUbo::zeroed());
+    let progress_command_pool = vk_try!(
+        core.device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(core.queue_family)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+            None
+        ),
+        "create GI progress command pool"
+    );
     let progress_command_buffer = vk_try!(
         core.device.allocate_command_buffers(
             &vk::CommandBufferAllocateInfo::default()
-                .command_pool(core.command_pool)
+                .command_pool(progress_command_pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(1)
         ),
@@ -3402,6 +3412,7 @@ unsafe fn create_gi_resources(
         update_pipeline,
         update_pipeline_ray,
         progress_command_buffer,
+        progress_command_pool,
         progress_fence,
         render_done_semaphore,
         gi_done_semaphore,
@@ -4952,7 +4963,295 @@ fn readback_to_rgba(raw: &[u8], format: vk::Format) -> Vec<u8> {
     out
 }
 
-pub struct Renderer {
+struct GiWorkerState {
+    epoch: u64,
+    enabled: bool,
+    trace_mode: u8,
+    atlas_ready: bool,
+    ack_reset_epoch: u64,
+    cleared_epoch: u64,
+    ubo: SceneUbo,
+    ready_front: usize,
+    ready_generation: u64,
+    ready_epoch: u64,
+    ready_converged: bool,
+    consumed_generation: u64,
+    stop: bool,
+}
+
+struct GiWorkerShared {
+    state: std::sync::Mutex<GiWorkerState>,
+    changed: std::sync::Condvar,
+}
+
+struct GiWorkerHandles {
+    device: Device,
+    queue: vk::Queue,
+    command_buffer: vk::CommandBuffer,
+    fence: vk::Fence,
+    publish_semaphore: vk::Semaphore,
+    pipeline_layout: vk::PipelineLayout,
+    copy_pipeline: vk::Pipeline,
+    update_pipeline: vk::Pipeline,
+    update_pipeline_ray: Option<vk::Pipeline>,
+    compute_sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
+    images: [[GiImage; 8]; 2],
+    moments: [GiImage; 2],
+    ubo_pointer: usize,
+    shared: Arc<GiWorkerShared>,
+}
+
+// All members are Vulkan handles owned by the renderer plus an integer address.
+// The worker uses only its own command buffer/fence/publish semaphore and its
+// own mapped UBO. The renderer never touches those after the thread starts.
+unsafe impl Send for GiWorkerHandles {}
+
+struct GiWorker {
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+unsafe fn gi_worker_record_tick(
+    h: &GiWorkerHandles,
+    front: usize,
+    trace_mode: u8,
+    slice: i32,
+    frame: u32,
+    ubo: SceneUbo,
+) -> Result<bool, String> {
+    let dev = &h.device;
+    let cb = h.command_buffer;
+    vk_try!(
+        dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()),
+        "reset GI worker command buffer"
+    );
+    vk_try!(
+        dev.begin_command_buffer(
+            cb,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
+        ),
+        "begin GI worker command buffer"
+    );
+    std::ptr::write(h.ubo_pointer as *mut SceneUbo, ubo);
+    let next_front = 1 - front;
+    let sweep_end = slice + GI_SLICES_PER_FRAME >= GI_WZ;
+    let compute_set = h.compute_sets[0][front];
+    if slice == 0 {
+        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, h.copy_pipeline);
+        dev.cmd_bind_descriptor_sets(
+            cb,
+            vk::PipelineBindPoint::COMPUTE,
+            h.pipeline_layout,
+            0,
+            &[compute_set],
+            &[],
+        );
+        dev.cmd_dispatch(
+            cb,
+            (GI_WX as u32).div_ceil(4),
+            (GI_WY as u32).div_ceil(4),
+            (GI_WZ as u32).div_ceil(4),
+        );
+        barrier_memory(
+            dev,
+            cb,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+        );
+    }
+    let update_pipeline = if trace_mode == 3 {
+        h.update_pipeline_ray.unwrap_or(h.update_pipeline)
+    } else {
+        h.update_pipeline
+    };
+    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, update_pipeline);
+    dev.cmd_bind_descriptor_sets(
+        cb,
+        vk::PipelineBindPoint::COMPUTE,
+        h.pipeline_layout,
+        0,
+        &[compute_set],
+        &[],
+    );
+    let push = GiPush {
+        range: [slice, GI_SLICES_PER_FRAME, 0, 0],
+        frame,
+        vis_bins: GI_VIS_W * GI_VIS_H,
+        pad: [0; 2],
+    };
+    dev.cmd_push_constants(
+        cb,
+        h.pipeline_layout,
+        vk::ShaderStageFlags::COMPUTE,
+        0,
+        bytemuck::bytes_of(&push),
+    );
+    dev.cmd_dispatch(
+        cb,
+        (GI_WX as u32).div_ceil(4),
+        (GI_WY as u32).div_ceil(4),
+        (GI_SLICES_PER_FRAME as u32).div_ceil(4),
+    );
+    barrier_memory(
+        dev,
+        cb,
+        vk::PipelineStageFlags2::COMPUTE_SHADER,
+        vk::AccessFlags2::SHADER_WRITE,
+        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+    );
+    vk_try!(dev.end_command_buffer(cb), "end GI worker command buffer");
+    let submit_cb = [cb];
+    let signal = [h.publish_semaphore];
+    let submit = vk::SubmitInfo::default()
+        .command_buffers(&submit_cb)
+        .signal_semaphores(if sweep_end { &signal[..] } else { &[] });
+    vk_try!(dev.queue_submit(h.queue, &[submit], h.fence), "submit GI worker tick");
+    vk_try!(
+        dev.wait_for_fences(&[h.fence], true, u64::MAX),
+        "wait for GI worker tick"
+    );
+    vk_try!(dev.reset_fences(&[h.fence]), "reset GI worker fence");
+    let _ = next_front;
+    Ok(sweep_end)
+}
+
+unsafe fn gi_worker_clear(h: &GiWorkerHandles) -> Result<(), String> {
+    let dev = &h.device;
+    let cb = h.command_buffer;
+    vk_try!(
+        dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()),
+        "reset GI worker clear command buffer"
+    );
+    vk_try!(
+        dev.begin_command_buffer(
+            cb,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
+        ),
+        "begin GI worker clear"
+    );
+    cmd_clear_gi_set(dev, cb, &h.images[0]);
+    cmd_clear_gi_set(dev, cb, &h.images[1]);
+    cmd_clear_gi_set(dev, cb, &h.moments);
+    vk_try!(dev.end_command_buffer(cb), "end GI worker clear");
+    let submit_cb = [cb];
+    let submit = vk::SubmitInfo::default().command_buffers(&submit_cb);
+    vk_try!(dev.queue_submit(h.queue, &[submit], h.fence), "submit GI clear");
+    vk_try!(
+        dev.wait_for_fences(&[h.fence], true, u64::MAX),
+        "wait for GI clear"
+    );
+    vk_try!(dev.reset_fences(&[h.fence]), "reset GI clear fence");
+    Ok(())
+}
+
+unsafe fn gi_worker_main(h: GiWorkerHandles) {
+    let shared = Arc::clone(&h.shared);
+    let mut local_epoch = u64::MAX;
+    let mut front = 0usize;
+    let mut slice = 0i32;
+    let mut frame = 0u32;
+    let mut converged = false;
+    let mut published_generation = 0u64;
+    loop {
+        let (epoch, enabled, trace_mode, atlas_ready) = {
+            let s = shared.state.lock().unwrap();
+            if s.stop {
+                break;
+            }
+            (s.epoch, s.enabled, s.trace_mode, s.atlas_ready)
+        };
+        if local_epoch != epoch {
+            {
+                let mut s = shared.state.lock().unwrap();
+                while !s.stop && (s.ack_reset_epoch < epoch || !s.atlas_ready) {
+                    s = shared.changed.wait(s).unwrap();
+                }
+                if s.stop {
+                    break;
+                }
+                while !s.stop && s.consumed_generation < published_generation {
+                    s = shared.changed.wait(s).unwrap();
+                }
+                if s.stop {
+                    break;
+                }
+            }
+            if let Err(e) = gi_worker_clear(&h) {
+                eprintln!("GI worker clear failed: {e}");
+                break;
+            }
+            local_epoch = epoch;
+            front = 0;
+            slice = 0;
+            frame = 0;
+            converged = false;
+            {
+                let mut s = shared.state.lock().unwrap();
+                s.cleared_epoch = epoch;
+                s.ready_front = 0;
+                s.ready_epoch = epoch;
+                s.ready_converged = false;
+            }
+            shared.changed.notify_all();
+            continue;
+        }
+        if !enabled || !atlas_ready || converged {
+            let mut s = shared.state.lock().unwrap();
+            while !s.stop {
+                if s.epoch != local_epoch {
+                    break;
+                }
+                if s.enabled && s.atlas_ready && !converged {
+                    break;
+                }
+                s = shared.changed.wait(s).unwrap();
+            }
+            continue;
+        }
+        {
+            let mut s = shared.state.lock().unwrap();
+            while !s.stop && s.epoch == local_epoch && s.consumed_generation < published_generation {
+                s = shared.changed.wait(s).unwrap();
+            }
+            if s.stop || s.epoch != local_epoch {
+                continue;
+            }
+        }
+        let ubo = shared.state.lock().unwrap().ubo;
+        let sweep_end = match gi_worker_record_tick(&h, front, trace_mode, slice, frame, ubo) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("GI worker tick failed: {e}");
+                break;
+            }
+        };
+        slice += GI_SLICES_PER_FRAME;
+        if sweep_end {
+            slice = 0;
+            front = 1 - front;
+            frame = frame.wrapping_add(1);
+            converged = frame >= GI_SWEEP_COUNT;
+            published_generation += 1;
+            {
+                let mut s = shared.state.lock().unwrap();
+                s.ready_front = front;
+                s.ready_generation = published_generation;
+                s.ready_epoch = local_epoch;
+                s.ready_converged = converged;
+            }
+            if converged {
+                println!("GI finished its fixed {}-sweep budget", frame);
+            }
+            shared.changed.notify_all();
+        }
+    }
+}
+
+ pub struct Renderer {
     core: VkCore,
     ray_query_supported: bool,
     pool: vk::DescriptorPool,
@@ -4989,6 +5288,15 @@ pub struct Renderer {
     gi_frame: u32,
     gi_reset_pending: bool,
     gi_converged: bool,
+    gi_worker: Option<GiWorker>,
+    gi_shared: Arc<GiWorkerShared>,
+    gi_epoch: u64,
+    gi_cleared_epoch: u64,
+    gi_field_ready: bool,
+    gi_wait_generation: u64,
+    gi_seen_ready_generation: u64,
+    gi_pending_consume: [u64; MAX_FRAMES_IN_FLIGHT],
+    gi_acked_reset_epoch: u64,
     pending_screenshot: Option<PathBuf>,
     billboard_mode: BillboardMode,
     /// GI/sun-shadow ray tracing strategy: DDA, hybrid I, or all-impostor IX.
@@ -5040,7 +5348,7 @@ impl Renderer {
             let hud = create_hud(&core)?;
 
             let ray_query_supported = core.ray_query_supported;
-            Ok(Renderer {
+            let mut renderer = Renderer {
                 core,
                 ray_query_supported,
                 pool: assets.pool,
@@ -5083,9 +5391,37 @@ impl Renderer {
                 gi_frame: 0,
                 gi_reset_pending: false,
                 gi_converged: false,
+                gi_worker: None,
+                gi_shared: Arc::new(GiWorkerShared {
+                    state: std::sync::Mutex::new(GiWorkerState {
+                        epoch: 0,
+                        enabled: true,
+                        trace_mode: 0,
+                        atlas_ready: false,
+                        ack_reset_epoch: 0,
+                        cleared_epoch: 0,
+                        ubo: SceneUbo::zeroed(),
+                        ready_front: 0,
+                        ready_generation: 0,
+                        ready_epoch: 0,
+                        ready_converged: false,
+                        consumed_generation: 0,
+                        stop: false,
+                    }),
+                    changed: std::sync::Condvar::new(),
+                }),
+                gi_epoch: 0,
+                gi_cleared_epoch: u64::MAX,
+                gi_field_ready: false,
+                gi_wait_generation: 0,
+                gi_seen_ready_generation: 0,
+                gi_pending_consume: [0; MAX_FRAMES_IN_FLIGHT],
+                gi_acked_reset_epoch: 0,
                 pending_screenshot: None,
                 billboard_mode: BillboardMode::Normal,
-            })
+            };
+            renderer.start_gi_worker()?;
+            Ok(renderer)
         }
     }
 
@@ -5190,7 +5526,7 @@ impl Renderer {
             })?;
 
             let ray_query_supported = core.ray_query_supported;
-            Ok(Renderer {
+            let mut renderer = Renderer {
                 core,
                 ray_query_supported,
                 pool: assets.pool,
@@ -5246,10 +5582,148 @@ impl Renderer {
                 gi_frame: 0,
                 gi_reset_pending: false,
                 gi_converged: false,
+                gi_worker: None,
+                gi_shared: Arc::new(GiWorkerShared {
+                    state: std::sync::Mutex::new(GiWorkerState {
+                        epoch: 0,
+                        enabled: true,
+                        trace_mode: 0,
+                        atlas_ready: false,
+                        ack_reset_epoch: 0,
+                        cleared_epoch: 0,
+                        ubo: SceneUbo::zeroed(),
+                        ready_front: 0,
+                        ready_generation: 0,
+                        ready_epoch: 0,
+                        ready_converged: false,
+                        consumed_generation: 0,
+                        stop: false,
+                    }),
+                    changed: std::sync::Condvar::new(),
+                }),
+                gi_epoch: 0,
+                gi_cleared_epoch: u64::MAX,
+                gi_field_ready: false,
+                gi_wait_generation: 0,
+                gi_seen_ready_generation: 0,
+                gi_pending_consume: [0; MAX_FRAMES_IN_FLIGHT],
+                gi_acked_reset_epoch: 0,
                 pending_screenshot: None,
                 billboard_mode: BillboardMode::Normal,
-            })
+            };
+            renderer.start_gi_worker()?;
+            Ok(renderer)
         }
+    }
+
+    fn start_gi_worker(&mut self) -> Result<(), String> {
+        let shared = Arc::clone(&self.gi_shared);
+        {
+            let mut s = shared.state.lock().unwrap();
+            s.enabled = self.gi_enabled;
+            s.trace_mode = self.trace_mode.code() as u8;
+            s.epoch = self.gi_epoch;
+        }
+        let handles = GiWorkerHandles {
+            device: self.core.device.clone(),
+            queue: self.core.gi_queue,
+            command_buffer: self.gi.progress_command_buffer,
+            fence: self.gi.progress_fence,
+            publish_semaphore: self.gi.gi_done_semaphore,
+            pipeline_layout: self.gi.pipeline_layout,
+            copy_pipeline: self.gi.copy_pipeline,
+            update_pipeline: self.gi.update_pipeline,
+            update_pipeline_ray: self.gi.update_pipeline_ray,
+            compute_sets: self.gi.compute_sets,
+            images: self.gi.images,
+            moments: self.gi.moments,
+            ubo_pointer: self.gi.gi_ubo_ptr as usize,
+            shared: Arc::clone(&shared),
+        };
+        let join = std::thread::Builder::new()
+            .name("gitoy-gi-progress".to_string())
+            .spawn(move || unsafe { gi_worker_main(handles) })
+            .map_err(|e| format!("spawn GI progress worker: {e}"))?;
+        self.gi_worker = Some(GiWorker { join: Some(join) });
+        Ok(())
+    }
+
+    fn gi_push_control(&self) {
+        let mut s = self.gi_shared.state.lock().unwrap();
+        s.epoch = self.gi_epoch;
+        s.enabled = self.gi_enabled;
+        s.trace_mode = self.trace_mode.code() as u8;
+        self.gi_shared.changed.notify_all();
+    }
+
+    fn gi_request_restart(&mut self) {
+        self.gi_epoch = self.gi_epoch.wrapping_add(1);
+        self.gi_converged = false;
+        self.gi_slice = 0;
+        self.gi_frame = 0;
+        self.gi_reset_pending = true;
+        self.gi_field_ready = false;
+        self.gi_push_control();
+    }
+
+    unsafe fn gi_mark_consumed(&mut self, frame_slot: usize) {
+        let generation = self.gi_pending_consume[frame_slot];
+        if generation == 0 {
+            return;
+        }
+        self.gi_pending_consume[frame_slot] = 0;
+        let mut s = self.gi_shared.state.lock().unwrap();
+        s.consumed_generation = s.consumed_generation.max(generation);
+        self.gi_shared.changed.notify_all();
+    }
+
+    unsafe fn gi_sync_worker(&mut self, frame_slot: usize) -> Result<(), String> {
+        {
+            let mut s = self.gi_shared.state.lock().unwrap();
+            if self.gi_epoch != s.epoch {
+                s.epoch = self.gi_epoch;
+                s.enabled = self.gi_enabled;
+                s.trace_mode = self.trace_mode.code() as u8;
+            }
+            if self.impostor.done && !s.atlas_ready {
+                s.atlas_ready = true;
+                self.gi_shared.changed.notify_all();
+            }
+        }
+        if self.gi_acked_reset_epoch < self.gi_epoch {
+            // A reset may clear both history sets, so stop old graphics readers.
+            // This waits only for the renderer's own frames, never for GI.
+            vk_try!(
+                self.core
+                    .device
+                    .wait_for_fences(&self.in_flight, true, u64::MAX),
+                "wait old graphics readers for GI reset"
+            );
+            for slot in 0..MAX_FRAMES_IN_FLIGHT {
+                self.gi_mark_consumed(slot);
+            }
+            let mut s = self.gi_shared.state.lock().unwrap();
+            s.ack_reset_epoch = self.gi_epoch;
+            self.gi_acked_reset_epoch = self.gi_epoch;
+            self.gi_shared.changed.notify_all();
+        }
+        let mut s = self.gi_shared.state.lock().unwrap();
+        if s.cleared_epoch >= self.gi_epoch && self.gi_cleared_epoch != s.cleared_epoch {
+            self.gi_cleared_epoch = s.cleared_epoch;
+            self.gi_front = 0;
+            self.gi_field_ready = true;
+            self.gi_converged = s.ready_converged;
+        }
+        if s.ready_generation > self.gi_seen_ready_generation {
+            if s.ready_epoch == self.gi_epoch && self.gi_field_ready {
+                self.gi_front = s.ready_front;
+                self.gi_converged = s.ready_converged;
+            }
+            self.gi_wait_generation = s.ready_generation;
+            self.gi_seen_ready_generation = s.ready_generation;
+        }
+        let _ = frame_slot;
+        Ok(())
     }
 
     /// Whether the staged GI solve has completed its fixed sweep budget.
@@ -5258,7 +5732,7 @@ impl Renderer {
     }
 
     pub fn gi_progress_active(&self) -> bool {
-        self.gi.progress_in_flight
+        self.gi_enabled && self.gi_field_ready && !self.gi_converged
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -5282,16 +5756,10 @@ impl Renderer {
 
     pub fn set_lighting_mode(&mut self, mode: LightingMode) {
         let gi_enabled = mode == LightingMode::Gi;
-        if self.gi_enabled && !gi_enabled {
-            // Leaving GI discards the accumulated probe history. Both
-            // ping-pong sets are cleared on the next frame, and the slice
-            // sweep restarts from the beginning.
-            self.gi_reset_pending = true;
-            self.gi_slice = 0;
-            self.gi_frame = 0;
-            self.gi_converged = false;
+        if self.gi_enabled != gi_enabled {
+            self.gi_enabled = gi_enabled;
+            self.gi_request_restart();
         }
-        self.gi_enabled = gi_enabled;
     }
 
     pub fn cycle_lighting_mode(&mut self) -> LightingMode {
@@ -5304,10 +5772,7 @@ impl Renderer {
     }
 
     pub fn reset_gi(&mut self) {
-        self.gi_reset_pending = true;
-        self.gi_slice = 0;
-        self.gi_frame = 0;
-        self.gi_converged = false;
+        self.gi_request_restart();
     }
 
     pub fn impostor_view_count(&self) -> usize {
@@ -5340,10 +5805,7 @@ impl Renderer {
         };
         if self.impostor_view_count != count {
             self.impostor_view_count = count;
-            self.gi_reset_pending = true;
-            self.gi_slice = 0;
-            self.gi_frame = 0;
-            self.gi_converged = false;
+            self.gi_request_restart();
         }
     }
 
@@ -5395,10 +5857,7 @@ impl Renderer {
         }
         if self.trace_mode != mode {
             self.trace_mode = mode;
-            self.gi_reset_pending = true;
-            self.gi_slice = 0;
-            self.gi_frame = 0;
-            self.gi_converged = false;
+            self.gi_request_restart();
         }
     }
 
@@ -6357,7 +6816,6 @@ impl Renderer {
             self.recreate_swapchain()?;
         }
         self.advance_impostor_generation()?;
-        self.poll_gi_progress()?;
         let sc = self
             .swapchain
             .as_ref()
@@ -6375,6 +6833,8 @@ impl Renderer {
             self.core.device.wait_for_fences(&[fence], true, u64::MAX),
             "wait for frame fence"
         );
+        self.gi_mark_consumed(frame);
+        self.gi_sync_worker(frame)?;
 
         let acquire = {
             let loader = self
@@ -6410,7 +6870,7 @@ impl Renderer {
         // Update this frame slot's UBO now that its previous GPU work has finished.
         let aspect = swapchain_extent.width as f32 / swapchain_extent.height.max(1) as f32;
         let cascades = compute_csm_cascades(eye);
-        let gi_active = self.gi_enabled && self.impostor.done;
+        let gi_active = self.gi_enabled && self.impostor.done && self.gi_field_ready;
         let mut ubo = SceneUbo::new(
             eye,
             yaw,
@@ -6438,7 +6898,7 @@ impl Renderer {
             0.0,
         ];
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
-        self.gi.pending_ubo = ubo;
+        self.gi_shared.state.lock().unwrap().ubo = ubo;
         self.cascade_vps = cascades.vps;
         if matches!(
             self.billboard_mode,
@@ -6599,15 +7059,12 @@ impl Renderer {
 
         let mut wait_semaphores = vec![self.image_available[frame]];
         let mut wait_stages = vec![vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        if self.gi.result_ready {
+        let submitted_gi_generation = self.gi_wait_generation;
+        if submitted_gi_generation != 0 {
             wait_semaphores.push(self.gi.gi_done_semaphore);
             wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
         }
-        let mut signal_semaphores = vec![render_finished];
-        let schedule_progress = self.gi_progress_wanted();
-        if schedule_progress && self.gi_progress_needs_render_wait() {
-            signal_semaphores.push(self.gi.render_done_semaphore);
-        }
+        let signal_semaphores = vec![render_finished];
         let submit_command_buffers = [cb];
         let submit = vk::SubmitInfo::default()
             .wait_semaphores(&wait_semaphores)
@@ -6620,11 +7077,9 @@ impl Renderer {
                 .queue_submit(self.core.queue, &[submit], fence),
             "submit frame"
         );
-        if self.gi.result_ready {
-            self.gi.result_ready = false;
-        }
-        if schedule_progress {
-            self.schedule_gi_progress()?;
+        if submitted_gi_generation != 0 {
+            self.gi_wait_generation = 0;
+            self.gi_pending_consume[frame] = submitted_gi_generation;
         }
 
         let swapchains = [swapchain_handle];
@@ -6677,7 +7132,6 @@ impl Renderer {
 
     unsafe fn render_headless(&mut self, eye: Vec3, yaw: f32, pitch: f32) -> Result<(), String> {
         self.advance_impostor_generation()?;
-        self.poll_gi_progress()?;
         let target = self
             .headless
             .as_ref()
@@ -6701,6 +7155,8 @@ impl Renderer {
             self.core.device.wait_for_fences(&[fence], true, u64::MAX),
             "wait for headless frame fence"
         );
+        self.gi_mark_consumed(frame_slot);
+        self.gi_sync_worker(frame_slot)?;
         vk_try!(
             self.core.device.reset_fences(&[fence]),
             "reset headless fence"
@@ -6714,7 +7170,7 @@ impl Renderer {
 
         let aspect = width as f32 / height.max(1) as f32;
         let cascades = compute_csm_cascades(eye);
-        let gi_active = self.gi_enabled && self.impostor.done;
+        let gi_active = self.gi_enabled && self.impostor.done && self.gi_field_ready;
         let mut ubo = SceneUbo::new(
             eye,
             yaw,
@@ -6742,7 +7198,7 @@ impl Renderer {
             0.0,
         ];
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
-        self.gi.pending_ubo = ubo;
+        self.gi_shared.state.lock().unwrap().ubo = ubo;
         self.cascade_vps = cascades.vps;
         if matches!(
             self.billboard_mode,
@@ -6844,15 +7300,12 @@ impl Renderer {
         let submit_command_buffers = [cb];
         let mut wait_semaphores = Vec::new();
         let mut wait_stages = Vec::new();
-        if self.gi.result_ready {
+        let submitted_gi_generation = self.gi_wait_generation;
+        if submitted_gi_generation != 0 {
             wait_semaphores.push(self.gi.gi_done_semaphore);
             wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
         }
-        let mut signal_semaphores = Vec::new();
-        let schedule_progress = self.gi_progress_wanted();
-        if schedule_progress && self.gi_progress_needs_render_wait() {
-            signal_semaphores.push(self.gi.render_done_semaphore);
-        }
+        let signal_semaphores: [vk::Semaphore; 0] = [];
         let submit = vk::SubmitInfo::default()
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
@@ -6864,16 +7317,15 @@ impl Renderer {
                 .queue_submit(self.core.queue, &[submit], fence),
             "submit headless frame"
         );
-        if self.gi.result_ready {
-            self.gi.result_ready = false;
-        }
-        if schedule_progress {
-            self.schedule_gi_progress()?;
+        if submitted_gi_generation != 0 {
+            self.gi_wait_generation = 0;
+            self.gi_pending_consume[frame_slot] = submitted_gi_generation;
         }
         vk_try!(
             self.core.device.wait_for_fences(&[fence], true, u64::MAX),
             "wait for headless frame"
         );
+        self.gi_mark_consumed(frame_slot);
 
         if let Some(path) = shot {
             let save_result = self.save_readback_buffer(
@@ -6896,6 +7348,16 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
+            {
+                let mut s = self.gi_shared.state.lock().unwrap();
+                s.stop = true;
+                self.gi_shared.changed.notify_all();
+            }
+            if let Some(mut worker) = self.gi_worker.take() {
+                if let Some(join) = worker.join.take() {
+                    let _ = join.join();
+                }
+            }
             let _ = self.core.device.device_wait_idle();
             let dev = &self.core.device;
 
@@ -6973,6 +7435,7 @@ impl Drop for Renderer {
                 dev.destroy_pipeline(pipeline, None);
             }
             dev.destroy_fence(self.gi.progress_fence, None);
+            dev.destroy_command_pool(self.gi.progress_command_pool, None);
             dev.destroy_semaphore(self.gi.render_done_semaphore, None);
             dev.destroy_semaphore(self.gi.gi_done_semaphore, None);
             dev.unmap_memory(self.gi.gi_ubo_memory);
