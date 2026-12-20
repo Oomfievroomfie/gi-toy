@@ -86,7 +86,7 @@ struct Scene {
     vec4 shadow_splits;  // far view depth of each cascade
     vec4 shadow_params;  // x = sunlight mode (1 sun+shadow, 0.5 just sun, 0 ambient only), y = CSM depth-range base, z = lit billboard debug, w = active view count
     uvec4 view_lut[384]; // 6 faces * 32x32 cells, four view-index bytes per u32
-    vec4 water_params;   // x = camera center inside water volume, y = water gbuffer valid
+    vec4 water_params;   // x = camera under water, y = water gbuffer valid, z = raytrace GI uses IX-style lookup
 };
 
 layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
@@ -1288,10 +1288,13 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 0.05
             );
             w *= normalWeight;
+            // Optional IX-style lookup: keep the kernel and facing weight,
+            // but skip exact-visibility masking and distance-moment filtering.
             bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
 #ifdef RAY_QUERY
-            exactBake = TRACE_TYPE == 1 || TRACE_TYPE == 3;
+            exactBake = (TRACE_TYPE == 1 || TRACE_TYPE == 3)
+                && u.water_params.z < 0.5;
 #endif
 #endif
             if (exactBake) {
@@ -1311,7 +1314,8 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 )) {
                     continue;
                 }
-            } else if (TRACE_TYPE == 1 || TRACE_TYPE == 3) {
+            } else if ((TRACE_TYPE == 1 || TRACE_TYPE == 3)
+                && u.water_params.z < 0.5) {
                 // Chebyshev moments are meaningful only for the raycast
                 // geometry. IX impostor depths vary inside each metacube cell,
                 // so IX skips the moment factor entirely.

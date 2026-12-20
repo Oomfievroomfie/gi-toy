@@ -138,7 +138,7 @@ vec3 sampleGiS0(vec3 p) {
         }
         // Match the probe lookup: Chebyshev moments are raycast-only because
         // IX impostor depth fields are not spatially coherent.
-        if (TRACE_TYPE == 1 || TRACE_TYPE == 3) {
+        if ((TRACE_TYPE == 1 || TRACE_TYPE == 3) && u.water_params.z < 0.5) {
             w *= giProbeVisibility(cell, p);
         }
         if (w <= 0.0) {

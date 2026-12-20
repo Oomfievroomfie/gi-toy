@@ -222,6 +222,13 @@ impl AppState {
             BillboardMode::ImpostorTrace => "IMPOSTOR TRACE DEBUG",
         };
         let trace = self.renderer.trace_mode().label();
+        let gi_weight = if self.renderer.ix_style_gi_weighting()
+            && self.renderer.trace_mode().uses_ray_query()
+        {
+            " | GI IX-STYLE"
+        } else {
+            ""
+        };
         let sunlight = self.renderer.sunlight_mode().label();
         let vsync = if self.renderer.vsync_enabled() {
             "on"
@@ -229,14 +236,15 @@ impl AppState {
             "off"
         };
         self.window.set_title(&format!(
-            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  U: vsync  M: cycle sun  F12: screenshot  Esc: release mouse",
+            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {}{} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  K: toggle GI visibility weighting  U: vsync  M: cycle sun  F12: screenshot  Esc: release mouse",
             fps,
             lighting.label(),
             view,
             trace,
             self.renderer.impostor_view_count(),
             vsync,
-            sunlight
+            sunlight,
+            gi_weight
         ));
     }
 
@@ -494,6 +502,17 @@ impl ApplicationHandler for App {
                             KeyCode::KeyB => {
                                 let mode = state.renderer.cycle_trace_mode();
                                 println!("trace: {} (GI accumulation cleared)", mode.label());
+                            }
+                            KeyCode::KeyK => {
+                                let enabled = state.renderer.toggle_ix_style_gi_weighting();
+                                println!(
+                                    "ray-query GI visibility: {}",
+                                    if enabled {
+                                        "IX-style lookup (moment/exact masking skipped)"
+                                    } else {
+                                        "moment distance weighting + exact masking"
+                                    }
+                                );
                             }
                             KeyCode::KeyU => {
                                 let enabled = state.renderer.toggle_vsync();

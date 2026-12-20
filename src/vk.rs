@@ -4909,6 +4909,7 @@ fn hud_lines(
     pitch: f32,
     mode: LightingMode,
     trace_mode: TraceMode,
+    ix_style_gi_weighting: bool,
     billboard_mode: BillboardMode,
     vsync: bool,
     sunlight_mode: SunlightMode,
@@ -4924,6 +4925,11 @@ fn hud_lines(
     let view = billboard_mode.label();
     let vsync_label = if vsync { "ON" } else { "OFF" };
     let sunlight_label = sunlight_mode.hud_label();
+    let trace_suffix = if ix_style_gi_weighting && trace_mode.uses_ray_query() {
+        "*"
+    } else {
+        ""
+    };
     let mut line2 = match mode {
         LightingMode::Gi => {
             let gi_state = if impostor_completed >= impostor_total {
@@ -4932,9 +4938,10 @@ fn hud_lines(
                 "GI WAIT"
             };
             format!(
-                "{}  TRACE {}  VIEW {}  VSYNC {}  {}",
+                "{}  TRACE {}{}  VIEW {}  VSYNC {}  {}",
                 gi_state,
                 trace_mode.label(),
+                trace_suffix,
                 view,
                 vsync_label,
                 sunlight_label
@@ -5043,6 +5050,8 @@ pub struct Renderer {
     billboard_mode: BillboardMode,
     /// GI/sun-shadow ray tracing strategy: all-impostor IX, J-TRACE, or Raycast.
     trace_mode: TraceMode,
+    /// Ray-query GI lookups skip exact-hit masking and Chebyshev moment weights.
+    ix_style_gi_weighting: bool,
     vsync: bool,
     sunlight_mode: SunlightMode,
     reflection_dda_debug: bool,
@@ -5121,6 +5130,7 @@ impl Renderer {
                 swapchain_dirty: false,
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
+                ix_style_gi_weighting: false,
                 vsync: true,
                 sunlight_mode: SunlightMode::SunAndShadow,
                 reflection_dda_debug: false,
@@ -5284,6 +5294,7 @@ impl Renderer {
                 swapchain_dirty: false,
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
+                ix_style_gi_weighting: false,
                 vsync: true,
                 sunlight_mode: SunlightMode::SunAndShadow,
                 reflection_dda_debug: false,
@@ -5464,6 +5475,20 @@ impl Renderer {
         }
         self.set_trace_mode(next);
         next
+    }
+
+    pub fn ix_style_gi_weighting(&self) -> bool {
+        self.ix_style_gi_weighting
+    }
+
+    /// Make J-TRACE and Raycast GI lookups use the same kernel/facing weights
+    /// as IX, without exact-hit masking or distance-moment weighting.
+    pub fn toggle_ix_style_gi_weighting(&mut self) -> bool {
+        self.ix_style_gi_weighting = !self.ix_style_gi_weighting;
+        if self.trace_mode.uses_ray_query() {
+            self.reset_gi();
+        }
+        self.ix_style_gi_weighting
     }
 
     pub fn vsync_enabled(&self) -> bool {
@@ -6379,6 +6404,7 @@ impl Renderer {
             pitch,
             self.lighting_mode(),
             self.trace_mode,
+            self.ix_style_gi_weighting,
             self.billboard_mode,
             self.vsync,
             self.sunlight_mode,
@@ -6483,7 +6509,7 @@ impl Renderer {
             (self.billboard_mode == BillboardMode::Normal
                 && self.scene.world_vertex_count > self.scene.shadow_vertex_count) as u8
                 as f32,
-            0.0,
+            self.ix_style_gi_weighting as u8 as f32,
             0.0,
         ];
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
@@ -6787,7 +6813,7 @@ impl Renderer {
             (self.billboard_mode == BillboardMode::Normal
                 && self.scene.world_vertex_count > self.scene.shadow_vertex_count) as u8
                 as f32,
-            0.0,
+            self.ix_style_gi_weighting as u8 as f32,
             0.0,
         ];
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
