@@ -300,7 +300,7 @@ impl SceneUbo {
         let sky_scale = 0.85;
         // The zenith palette entry is an sRGB color with 60% HSV saturation;
         // the lighting UBO stores linear radiance.
-        let zenith_srgb = [0.36_f32, 0.450652, 0.9];
+        let zenith_srgb = [0.36_f32, 0.487529, 0.9];
         let zenith_linear = zenith_srgb.map(|c| {
             if c <= 0.04045 {
                 c / 12.92
