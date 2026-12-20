@@ -1280,7 +1280,11 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 )) {
                     continue;
                 }
-            } else {
+            } else if (TRACE_TYPE == 3) {
+                // Chebyshev moments are meaningful only for the raycast
+                // geometry. DDA depths are spatially incoherent from
+                // rounding, and I/IX depths vary inside each metacube cell.
+                // Skip the moment factor entirely for those trace types.
                 w *= giProbeVisibility(cell, p);
             }
             if (w <= 0.0) {
