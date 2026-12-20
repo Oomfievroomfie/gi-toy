@@ -449,6 +449,67 @@ fn push_box(
     }
 }
 
+// A segmented curtain wall with a cap and crenellations. The horizontal
+// direction need not be axis-aligned; every segment, cap and merlon shares its
+// yaw so the run can follow an oblique line.
+fn push_curtain_wall_run(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    height_at: &dyn Fn(f32, f32) -> f32,
+    start: (f32, f32),
+    direction: (f32, f32),
+    length: f32,
+    layer: u32,
+) {
+    let dir = Vec3::new(direction.0, 0.0, direction.1).normalize();
+    let mut yaw = (-dir.z).atan2(dir.x);
+    if yaw > std::f32::consts::FRAC_PI_2 {
+        yaw -= std::f32::consts::PI;
+    } else if yaw < -std::f32::consts::FRAC_PI_2 {
+        yaw += std::f32::consts::PI;
+    }
+    let mut x = 0.0f32;
+    while x < length - 0.05 {
+        let len = (length - x).min(3.8);
+        let mid = x + len * 0.5;
+        let cx = start.0 + dir.x * mid;
+        let cz = start.1 + dir.z * mid;
+        let g = height_at(cx, cz);
+        push_box(
+            world_mesh,
+            cube_verts,
+            Vec3::new(cx, g + 2.2, cz),
+            Vec3::new(len * 0.5, 2.8, 0.5),
+            yaw,
+            layer,
+            layer,
+        );
+        push_box(
+            world_mesh,
+            cube_verts,
+            Vec3::new(cx, g + 5.10, cz),
+            Vec3::new(len * 0.5 + 0.16, 0.18, 0.66),
+            yaw,
+            layer,
+            layer,
+        );
+        let battens = (len / 1.45).floor().max(1.0) as usize;
+        for k in 0..battens {
+            let m = x + (k as f32 + 0.5) * len / battens as f32;
+            push_box(
+                world_mesh,
+                cube_verts,
+                Vec3::new(start.0 + dir.x * m, g + 5.66, start.1 + dir.z * m),
+                Vec3::new(0.31, 0.38, 0.48),
+                yaw,
+                layer,
+                layer,
+            );
+        }
+        x += len;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_gable_roof(
     world_mesh: &mut Vec<WorldVertex>,
@@ -1926,51 +1987,42 @@ pub fn generate(seed: u64) -> TrimeshData {
             stone_layer,
         );
     }
+    let wall_min_x = 34.0f32;
+    let wall_max_x = 94.0f32;
     for side in [-1.0f32, 1.0] {
         let (start, end) = if side < 0.0 {
-            (34.0, gate_x - 3.45)
+            (wall_min_x, gate_x - 3.45)
         } else {
-            (gate_x + 3.45, 94.0)
+            (gate_x + 3.45, wall_max_x)
         };
-        let mut x = start;
-        while x < end - 0.05 {
-            let len = (end - x).min(3.8);
-            let cx = x + len * 0.5;
-            let g = height_at(cx, gate_z);
-            push_box(
-                &mut world_mesh,
-                &mut cube_verts,
-                Vec3::new(cx, g + 2.2, gate_z),
-                Vec3::new(len * 0.5, 2.8, 0.5),
-                0.0,
-                stone_layer,
-                stone_layer,
-            );
-            push_box(
-                &mut world_mesh,
-                &mut cube_verts,
-                Vec3::new(cx, g + 5.10, gate_z),
-                Vec3::new(len * 0.5 + 0.16, 0.18, 0.66),
-                0.0,
-                stone_layer,
-                stone_layer,
-            );
-            let battens = (len / 1.45).floor().max(1.0) as usize;
-            for k in 0..battens {
-                let mx = x + (k as f32 + 0.5) * len / battens as f32;
-                push_box(
-                    &mut world_mesh,
-                    &mut cube_verts,
-                    Vec3::new(mx, g + 5.66, gate_z),
-                    Vec3::new(0.31, 0.38, 0.48),
-                    0.0,
-                    stone_layer,
-                    stone_layer,
-                );
-            }
-            x += len;
-        }
+        push_curtain_wall_run(
+            &mut world_mesh,
+            &mut cube_verts,
+            &height_at,
+            (start, gate_z),
+            (1.0, 0.0),
+            end - start,
+            stone_layer,
+        );
     }
+
+    // The west end continues as an oblique section of the outer wall. Slightly
+    // overlap the existing end so the 10-degree turn closes without a gap.
+    let west_turn = 10.0f32.to_radians();
+    let west_dir = (-west_turn.cos(), west_turn.sin());
+    let overlap = 0.15;
+    push_curtain_wall_run(
+        &mut world_mesh,
+        &mut cube_verts,
+        &height_at,
+        (
+            wall_min_x - west_dir.0 * overlap,
+            gate_z - west_dir.1 * overlap,
+        ),
+        west_dir,
+        18.0,
+        stone_layer,
+    );
 
     // Open-sided market pavilion: overhanging roof on four posts with a table.
     let pav_x = 75.0f32;
