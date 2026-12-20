@@ -119,6 +119,30 @@ vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
     return vec3(ux, uy, uz);
 }
 
+// Raycast-only sub-probe jitter. The center is already known to be in free
+// space; a candidate displacement is valid only when the segment from the
+// center to it reaches the destination without crossing any geometry. Failed
+// candidates fall back to the center rather than letting a ray start behind
+// a surface.
+vec3 validRaycastProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
+    vec3 j = cellJitter(c, frame, 0x51ED270Bu ^ ray);
+    vec3 candidate = center + (j * 2.0 - 1.0) * (GI_SPACING * 0.75);
+    if (any(lessThan(candidate, vec3(0.0)))
+        || any(greaterThanEqual(candidate, vec3(u.dims.xyz)))) {
+        return center;
+    }
+    vec3 delta = candidate - center;
+    float dist = length(delta);
+    if (dist <= 1e-5) {
+        return center;
+    }
+    Hit blocker;
+    if (traceSceneHint(center, delta / dist, dist + 1e-3, -1, false, blocker)) {
+        return center;
+    }
+    return candidate;
+}
+
 void main() {
     ivec3 c = ivec3(gl_GlobalInvocationID);
     c.z += pc.range.x;
@@ -203,6 +227,9 @@ void main() {
             dir = giUniformProbeDirection(r, visRayCount);
             dir = probeSweepRotation(c, pc.frame) * dir;
             weight = 12.566370614359172 / float(visRayCount);
+            if (traceType == 3) {
+                rayOrigin = validRaycastProbeOrigin(c, probePos, pc.frame, uint(r));
+            }
         } else {
             vec3 view_dir = u.view_n[r].xyz;
             dir = -view_dir;
