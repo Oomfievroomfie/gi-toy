@@ -76,8 +76,8 @@ struct Scene {
     vec4 sky_zenith;
     vec4 sky_horizon;
     vec4 sky_ground;
-    vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI), z = trace type (1 J-TRACE, 2 IX, 3 Raycast), w = water-reflection DDA debug
-    ivec4 dims;       // world width, height, depth
+    vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI), z = trace type (1 J-TRACE, 2 IX, 3 Raycast, 4 PATH), w = water-reflection DDA debug
+    ivec4 dims;       // world width, height, depth; w = render width
     ivec4 cube_dims;  // metacube counts x/y/z, cube size
     vec4 view_n[VIEW_COUNT];
     vec4 view_u[VIEW_COUNT];
@@ -86,7 +86,7 @@ struct Scene {
     vec4 shadow_splits;  // far view depth of each cascade
     vec4 shadow_params;  // x = sunlight mode (1 sun+shadow, 0.5 just sun, 0 ambient only), y = CSM depth-range base, z = lit billboard debug, w = active view count
     uvec4 view_lut[384]; // 6 faces * 32x32 cells, four view-index bytes per u32
-    vec4 water_params;   // x = camera under water, y = water gbuffer valid, z = raytrace GI uses IX-style lookup
+    vec4 water_params;   // x = camera under water, y = water gbuffer valid, z = IX-style GI lookup, w = render height
 };
 
 layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
@@ -837,6 +837,7 @@ bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 //   1 = J-TRACE (hardware ray query with jittered probe origins)
 //   2 = IX (impostor views for every cube, including the origin cube)
 //   3 = Raycast (hardware ray query over the opaque triangle mesh)
+//   4 = PATH (low-resolution probe-free path tracing; using ray queries)
 // ---------------------------------------------------------------------------
 bool traceSceneHintJitter(vec3 origin, vec3 dir, float maxDist, int viewHint, bool alignedHint, vec2 texelJitter, out Hit hit) {
     hit.pos = origin;
@@ -847,7 +848,7 @@ bool traceSceneHintJitter(vec3 origin, vec3 dir, float maxDist, int viewHint, bo
 
     int traceType = TRACE_TYPE;
 #ifdef RAY_QUERY
-    if (traceType == 1 || traceType == 3) {
+    if (traceType == 1 || traceType == 3 || traceType == 4) {
         return raycastWorld(origin, dir, maxDist, hit);
     }
 #else
@@ -1307,7 +1308,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
             bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
 #ifdef RAY_QUERY
-            exactBake = TRACE_TYPE == 1 || TRACE_TYPE == 3;
+            exactBake = TRACE_TYPE == 1 || TRACE_TYPE == 3 || TRACE_TYPE == 4;
 #endif
 #endif
             if (exactBake) {
@@ -1327,7 +1328,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 )) {
                     continue;
                 }
-            } else if ((TRACE_TYPE == 1 || TRACE_TYPE == 3)
+            } else if ((TRACE_TYPE == 1 || TRACE_TYPE == 3 || TRACE_TYPE == 4)
                 && u.water_params.z < 0.5) {
                 // Chebyshev moments are meaningful only for the raycast
                 // geometry. IX impostor depths vary inside each metacube cell,

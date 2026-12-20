@@ -61,6 +61,7 @@ fn main() {
         ("impostor_trace.frag", "impostor_trace_frag.spv"),
         ("world.vert", "world_vert.spv"),
         ("world.frag", "world_frag.spv"),
+        ("path_blur.frag", "path_blur_frag.spv"),
         ("tonemap.vert", "tonemap_vert.spv"),
         ("tonemap.frag", "tonemap_frag.spv"),
         ("hud.vert", "hud_vert.spv"),
@@ -200,6 +201,7 @@ fn main() {
     for (src, dst) in [
         ("gi_update.comp", "gi_update_comp_ray.spv"),
         ("world.frag", "world_frag_ray.spv"),
+        ("world_path.frag", "world_path_ray.spv"),
         ("billboard.frag", "billboard_frag_ray.spv"),
         ("impostor_trace.frag", "impostor_trace_frag_ray.spv"),
         ("tonemap.frag", "tonemap_frag_ray.spv"),

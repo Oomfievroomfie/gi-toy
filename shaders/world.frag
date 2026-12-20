@@ -24,6 +24,7 @@
 #endif
 
 layout(set = 0, binding = 9) uniform sampler2DArrayShadow u_shadow;
+layout(set = 0, binding = 21) uniform sampler2D u_path_gi;
 
 layout(location = 0) in vec3 v_pos;
 layout(location = 1) in vec3 v_normal;
@@ -130,7 +131,12 @@ void main() {
     // cool sky ambient on upward-facing surfaces, warm ground bounce below.
     vec3 indirect = vec3(0.0);
     if (gi_enabled) {
-        indirect = sampleGiBounce(v_pos + n * 0.75, n);
+        if (TRACE_TYPE == 4) {
+            vec2 pathUV = gl_FragCoord.xy / vec2(float(u.dims.w), u.water_params.w);
+            indirect = texture(u_path_gi, pathUV).rgb;
+        } else {
+            indirect = sampleGiBounce(v_pos + n * 0.75, n);
+        }
     } else {
         indirect = hemisphereAmbient(n);
     }

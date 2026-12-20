@@ -224,6 +224,7 @@ impl AppState {
         let trace = self.renderer.trace_mode().label();
         let gi_weight = if self.renderer.ix_style_gi_weighting()
             && self.renderer.trace_mode().uses_ray_query()
+            && self.renderer.trace_mode().uses_probe_gi()
         {
             " | GI IX-STYLE"
         } else {

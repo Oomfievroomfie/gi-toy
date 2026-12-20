@@ -27,6 +27,7 @@ layout(set = 0, binding = 11) uniform sampler2D u_world_color;
 layout(set = 0, binding = 12) uniform sampler2D u_water_normal;
 layout(set = 0, binding = 15) uniform sampler2D u_world_depth;
 layout(set = 0, binding = 16) uniform sampler2D u_water_depth;
+layout(set = 0, binding = 21) uniform sampler2D u_path_gi;
 
 layout(location = 0) out vec4 out_color;
 
@@ -85,7 +86,7 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
 vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
     int traceType = TRACE_TYPE;
-    bool exactTrace = forceDda || traceType == 1 || traceType == 3;
+    bool exactTrace = forceDda || traceType == 1 || traceType == 3 || traceType == 4;
     vec3 biasDir = exactTrace ? rn : -normalize(rayDir);
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = LIGHTING_MODE;
@@ -99,7 +100,11 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 direct = USE_SUN ? u.sun_color.rgb * (ndl * visibility) : vec3(0.0);
     vec3 indirect = vec3(0.0);
     if (gi_enabled) {
-        indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
+        if (traceType == 4) {
+            indirect = hemisphereAmbient(rn);
+        } else {
+            indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
+        }
     } else {
         indirect = hemisphereAmbient(rn);
     }
@@ -110,6 +115,13 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
 // probe interpolation in sampleGiBounce but ignores the directional L1 term:
 // fog in-scatter is isotropic and only needs the zeroth-order radiance.
 vec3 sampleGiS0(vec3 p) {
+    if (TRACE_TYPE == 4) {
+        if (u.gi_params.y < 0.5 || u.gi_params.y > 1.5) {
+            return hemisphereAmbient(vec3(0.0, 1.0, 0.0));
+        }
+        vec2 pathUV = gl_FragCoord.xy / vec2(float(u.dims.w), u.water_params.w);
+        return texture(u_path_gi, pathUV).rgb;
+    }
     ivec3 dims = giDims();
     ivec3 probeCells[6];
     float kernels[6];
@@ -138,7 +150,7 @@ vec3 sampleGiS0(vec3 p) {
         }
         // Match the probe lookup: Chebyshev moments are raycast-only because
         // IX impostor depth fields are not spatially coherent.
-        if ((TRACE_TYPE == 1 || TRACE_TYPE == 3) && u.water_params.z < 0.5) {
+        if ((TRACE_TYPE == 1 || TRACE_TYPE == 3 || TRACE_TYPE == 4) && u.water_params.z < 0.5) {
             w *= giProbeVisibility(cell, p);
         }
         if (w <= 0.0) {
@@ -215,7 +227,12 @@ void main() {
             vec3 direct = USE_SUN ? u.sun_color.rgb * (ndl * visibility) : vec3(0.0);
             vec3 indirect = vec3(0.0);
             if (gi_enabled) {
-                indirect = sampleGiBounce(v_pos + n * 0.75, n);
+                if (traceType == 4) {
+                    vec2 pathUV = gl_FragCoord.xy / vec2(float(u.dims.w), u.water_params.w);
+                    indirect = texture(u_path_gi, pathUV).rgb;
+                } else {
+                    indirect = sampleGiBounce(v_pos + n * 0.75, n);
+                }
             } else {
                 indirect = hemisphereAmbient(n);
             }

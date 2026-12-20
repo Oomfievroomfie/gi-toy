@@ -240,7 +240,7 @@ void main() {
     // their spherical Voronoi solid angles. Raycast and J-TRACE use 32
     // equal-weight Fibonacci-sphere directions, then splat hits into the
     // visibility moment bins.
-    bool uniformReference = traceType == 1 || traceType == 3;
+    bool uniformReference = traceType == 1 || traceType == 3 || traceType == 4;
     int visRayCount = UNIFORM_PROBE_RAY_COUNT;
     int lightingRayCount = uniformReference ? visRayCount : activeViewCount();
     // Nine extra visibility-only directions per probe per sweep. Over the
@@ -300,7 +300,7 @@ void main() {
         // visibility-depth sample there. Its indirect bounce radiance is still
         // valid transport and fills occluded canopy gaps without wall leakage.
         bool rejectedBackface =
-            rayHit && (traceType == 1 || traceType == 3) && h.backface;
+            rayHit && (traceType == 1 || traceType == 3 || traceType == 4) && h.backface;
         if (!coverageRay) {
             if (!rejectedBackface) acceptedRays++;
             vec3 radiance;

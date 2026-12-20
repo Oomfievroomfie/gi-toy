@@ -143,6 +143,8 @@ pub enum TraceMode {
     ImpostorAll,
     /// 3 = hardware ray query over the opaque triangle mesh.
     Raycast,
+    /// 4 = low-resolution, probe-free brute-force path tracing.
+    PathTrace,
 }
 
 impl TraceMode {
@@ -151,6 +153,7 @@ impl TraceMode {
             TraceMode::JTrace => "J-TRACE",
             TraceMode::ImpostorAll => "IX",
             TraceMode::Raycast => "RAYCAST",
+            TraceMode::PathTrace => "PATH",
         }
     }
 
@@ -159,11 +162,16 @@ impl TraceMode {
             TraceMode::JTrace => 1.0,
             TraceMode::ImpostorAll => 2.0,
             TraceMode::Raycast => 3.0,
+            TraceMode::PathTrace => 4.0,
         }
     }
 
     pub fn uses_ray_query(self) -> bool {
-        matches!(self, TraceMode::JTrace | TraceMode::Raycast)
+        matches!(self, TraceMode::JTrace | TraceMode::Raycast | TraceMode::PathTrace)
+    }
+
+    pub fn uses_probe_gi(self) -> bool {
+        self != TraceMode::PathTrace
     }
 }
 
@@ -214,6 +222,7 @@ struct SceneUbo {
     sky_horizon: [f32; 4],
     sky_ground: [f32; 4],
     gi_params: [f32; 4],
+    /// World dimensions in xyz; w = full-resolution render width.
     dims: [i32; 4],
     cube_dims: [i32; 4],
     view_n: [[f32; 4]; VIEW_COUNT],
@@ -225,7 +234,8 @@ struct SceneUbo {
     shadow_params: [f32; 4],
     /// 6 cube faces * 32 * 32 direction cells, four view-index bytes per u32.
     view_lut: [u32; 1536],
-    /// x = camera center is inside a water volume, y = water pass was drawn.
+    /// x = camera center is inside a water volume, y = water pass was drawn,
+    /// z = IX-style final GI weighting, w = full-resolution render height.
     water_params: [f32; 4],
 }
 const _: () = assert!(size_of::<SceneUbo>() == 8352);
@@ -480,6 +490,7 @@ struct VkCore {
     command_pool: vk::CommandPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     sampler: vk::Sampler,
+    linear_sampler: vk::Sampler,
     device_name: String,
     ray_query_supported: bool,
 }
@@ -756,6 +767,23 @@ impl VkCore {
                 .max_lod(0.0)
                 .border_color(vk::BorderColor::FLOAT_OPAQUE_BLACK);
             let sampler = vk_try!(device.create_sampler(&sampler_info, None), "create sampler");
+            let linear_sampler_info = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .anisotropy_enable(false)
+                .max_anisotropy(1.0)
+                .compare_enable(false)
+                .min_lod(0.0)
+                .max_lod(0.0)
+                .border_color(vk::BorderColor::FLOAT_OPAQUE_BLACK);
+            let linear_sampler = vk_try!(
+                device.create_sampler(&linear_sampler_info, None),
+                "create linear sampler"
+            );
 
             Ok(Self {
                 _entry: entry,
@@ -772,6 +800,7 @@ impl VkCore {
                 command_pool,
                 mem_props,
                 sampler,
+                linear_sampler,
                 device_name,
                 ray_query_supported,
             })
@@ -984,6 +1013,7 @@ impl Drop for VkCore {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_sampler(self.sampler, None);
+            self.device.destroy_sampler(self.linear_sampler, None);
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
             if let (Some(loader), Some(surface)) = (&self.surface_loader, self.surface) {
@@ -1087,6 +1117,7 @@ struct Swapchain {
     hdr_memory: vk::DeviceMemory,
     hdr_view: vk::ImageView,
     water: WaterGbuffer,
+    path: PathGbuffer,
     render_finished: Vec<vk::Semaphore>,
 }
 
@@ -1196,6 +1227,180 @@ unsafe fn destroy_water_gbuffer(core: &VkCore, water: &WaterGbuffer) {
     core.device.destroy_image_view(water.depth_view, None);
     core.device.destroy_image(water.depth_image, None);
     core.device.free_memory(water.depth_memory, None);
+}
+
+struct PathGbuffer {
+    width: u32,
+    height: u32,
+    raw_image: vk::Image,
+    raw_memory: vk::DeviceMemory,
+    raw_view: vk::ImageView,
+    filtered_image: vk::Image,
+    filtered_memory: vk::DeviceMemory,
+    filtered_view: vk::ImageView,
+    surface_image: vk::Image,
+    surface_memory: vk::DeviceMemory,
+    surface_view: vk::ImageView,
+    depth_image: vk::Image,
+    depth_memory: vk::DeviceMemory,
+    depth_view: vk::ImageView,
+}
+
+#[derive(Clone, Copy)]
+struct PathHandles {
+    width: u32,
+    height: u32,
+    raw_image: vk::Image,
+    raw_view: vk::ImageView,
+    filtered_image: vk::Image,
+    filtered_view: vk::ImageView,
+    surface_image: vk::Image,
+    surface_view: vk::ImageView,
+    depth_view: vk::ImageView,
+}
+
+impl PathGbuffer {
+    fn handles(&self) -> PathHandles {
+        PathHandles {
+            width: self.width,
+            height: self.height,
+            raw_image: self.raw_image,
+            raw_view: self.raw_view,
+            filtered_image: self.filtered_image,
+            filtered_view: self.filtered_view,
+            surface_image: self.surface_image,
+            surface_view: self.surface_view,
+            depth_view: self.depth_view,
+        }
+    }
+}
+
+unsafe fn create_path_color_image(
+    core: &VkCore,
+    extent: vk::Extent3D,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+    let (image, memory) = core.create_image(
+        vk::ImageType::TYPE_2D,
+        HDR_SCENE_FORMAT,
+        extent,
+        1,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageTiling::OPTIMAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let view = core.create_image_view(
+        image,
+        vk::ImageViewType::TYPE_2D,
+        HDR_SCENE_FORMAT,
+        vk::ImageAspectFlags::COLOR,
+        0,
+        1,
+    )?;
+    Ok((image, memory, view))
+}
+
+unsafe fn create_path_gbuffer(
+    core: &VkCore,
+    width: u32,
+    height: u32,
+) -> Result<PathGbuffer, String> {
+    let path_width = (width / 4).max(1);
+    let path_height = (height / 4).max(1);
+    let extent = vk::Extent3D {
+        width: path_width,
+        height: path_height,
+        depth: 1,
+    };
+    let (raw_image, raw_memory, raw_view) = create_path_color_image(core, extent)?;
+    let (filtered_image, filtered_memory, filtered_view) =
+        create_path_color_image(core, extent)?;
+    let (surface_image, surface_memory, surface_view) =
+        create_path_color_image(core, extent)?;
+    let (depth_image, depth_memory) = core.create_image(
+        vk::ImageType::TYPE_2D,
+        DEPTH_FORMAT,
+        extent,
+        1,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageTiling::OPTIMAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let depth_view = core.create_image_view(
+        depth_image,
+        vk::ImageViewType::TYPE_2D,
+        DEPTH_FORMAT,
+        vk::ImageAspectFlags::DEPTH,
+        0,
+        1,
+    )?;
+    core.one_time(|device, cb| {
+        for image in [raw_image, filtered_image, surface_image] {
+            barrier_image(
+                device,
+                cb,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+        }
+        barrier_image(
+            device,
+            cb,
+            depth_image,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+        );
+    })?;
+    Ok(PathGbuffer {
+        width: path_width,
+        height: path_height,
+        raw_image,
+        raw_memory,
+        raw_view,
+        filtered_image,
+        filtered_memory,
+        filtered_view,
+        surface_image,
+        surface_memory,
+        surface_view,
+        depth_image,
+        depth_memory,
+        depth_view,
+    })
+}
+
+unsafe fn destroy_path_gbuffer(core: &VkCore, path: &PathGbuffer) {
+    for (image, memory, view) in [
+        (path.raw_image, path.raw_memory, path.raw_view),
+        (
+            path.filtered_image,
+            path.filtered_memory,
+            path.filtered_view,
+        ),
+        (
+            path.surface_image,
+            path.surface_memory,
+            path.surface_view,
+        ),
+    ] {
+        core.device.destroy_image_view(view, None);
+        core.device.destroy_image(image, None);
+        core.device.free_memory(memory, None);
+    }
+    core.device.destroy_image_view(path.depth_view, None);
+    core.device.destroy_image(path.depth_image, None);
+    core.device.free_memory(path.depth_memory, None);
 }
 
 fn preferred_surface_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
@@ -1411,6 +1616,7 @@ unsafe fn create_swapchain(
     })?;
 
     let water = create_water_gbuffer(core, width, height)?;
+    let path = create_path_gbuffer(core, width, height)?;
     Ok(Swapchain {
         handle,
         format: surface_format.format,
@@ -1425,6 +1631,7 @@ unsafe fn create_swapchain(
         hdr_memory,
         hdr_view,
         water,
+        path,
         render_finished,
     })
 }
@@ -1449,6 +1656,7 @@ impl Swapchain {
             core.device.free_memory(self.hdr_memory, None);
         }
         destroy_water_gbuffer(core, &self.water);
+        destroy_path_gbuffer(core, &self.path);
         for &v in &self.views {
             core.device.destroy_image_view(v, None);
         }
@@ -3609,6 +3817,10 @@ struct GraphicsResources {
     world_water_ix_fast: vk::Pipeline,
     world_pipeline_ray: Option<vk::Pipeline>,
     world_water_ray: Option<vk::Pipeline>,
+    /// Quarter-resolution brute-force path-traced indirect lighting.
+    world_path_pipeline_ray: Option<vk::Pipeline>,
+    /// Surface-aware spatial filter for the quarter-resolution path buffer.
+    path_blur_pipeline: Option<vk::Pipeline>,
     /// Rasterized impostor billboards (debug view).
     billboard_pipeline: vk::Pipeline,
     billboard_pipeline_unlit: vk::Pipeline,
@@ -3749,6 +3961,44 @@ unsafe fn create_graphics_resources(
                 depth_test: true,
                 blend: true,
                 cull_mode: vk::CullModeFlags::BACK,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
+    let world_path_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_path_ray.spv")),
+                vertex_bindings: &world_bindings,
+                vertex_attributes: &world_attributes,
+                color_formats: &[HDR_SCENE_FORMAT, HDR_SCENE_FORMAT],
+                depth_format: DEPTH_FORMAT,
+                depth_test: true,
+                blend: false,
+                cull_mode: vk::CullModeFlags::BACK,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
+    let path_blur_pipeline = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/path_blur_frag.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &[HDR_SCENE_FORMAT],
+                depth_format: vk::Format::UNDEFINED,
+                depth_test: false,
+                blend: false,
+                cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline_layout,
             },
         )?)
@@ -4159,6 +4409,8 @@ unsafe fn create_graphics_resources(
         world_water_ix_fast,
         world_pipeline_ray,
         world_water_ray,
+        world_path_pipeline_ray,
+        path_blur_pipeline,
         billboard_pipeline,
         billboard_pipeline_unlit,
         billboard_pipeline_ray,
@@ -4202,6 +4454,21 @@ unsafe fn create_gfx_set_layout(
     bindings.push(binding(23, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(24, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(18, vk::DescriptorType::STORAGE_BUFFER, frag));
+    bindings.push(binding(
+        21,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        frag,
+    ));
+    bindings.push(binding(
+        22,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        frag,
+    ));
+    bindings.push(binding(
+        25,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        frag,
+    ));
     bindings.push(binding(
         15,
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -4474,11 +4741,15 @@ struct RenderAssets {
 unsafe fn write_target_gfx_descriptors(
     device: &Device,
     sampler: vk::Sampler,
+    linear_sampler: vk::Sampler,
     sets: &[[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
     world_color_view: vk::ImageView,
     world_depth_view: vk::ImageView,
     water_normal_view: vk::ImageView,
     water_depth_view: vk::ImageView,
+    path_filtered_view: vk::ImageView,
+    path_raw_view: vk::ImageView,
+    path_surface_view: vk::ImageView,
 ) {
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
         for front in 0..2 {
@@ -4515,6 +4786,30 @@ unsafe fn write_target_gfx_descriptors(
                 sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
+            write_sampler_descriptor(
+                device,
+                set,
+                21,
+                path_filtered_view,
+                linear_sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            write_sampler_descriptor(
+                device,
+                set,
+                22,
+                path_raw_view,
+                linear_sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            write_sampler_descriptor(
+                device,
+                set,
+                25,
+                path_surface_view,
+                linear_sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
         }
     }
 }
@@ -4526,6 +4821,7 @@ unsafe fn create_render_assets(
     hdr_view: vk::ImageView,
     depth_view: vk::ImageView,
     water: &WaterGbuffer,
+    path: PathHandles,
 ) -> Result<RenderAssets, String> {
     let pool = create_descriptor_pool(&core.device)?;
     let gfx_set_layout = create_gfx_set_layout(&core.device, core.ray_query_supported)?;
@@ -4559,11 +4855,15 @@ unsafe fn create_render_assets(
     write_target_gfx_descriptors(
         &core.device,
         core.sampler,
+        core.linear_sampler,
         &gfx.sets,
         hdr_view,
         depth_view,
         water.normal_view,
         water.depth_view,
+        path.filtered_view,
+        path.raw_view,
+        path.surface_view,
     );
     let gi_mib = (2.0 * 8.0 * GI_WX as f64 * GI_WY as f64 * GI_WZ as f64 * 8.0) / (1024.0 * 1024.0);
     let vis_mib = (2.0
@@ -4645,6 +4945,7 @@ struct HeadlessTarget {
     hdr_memory: vk::DeviceMemory,
     hdr_view: vk::ImageView,
     water: WaterGbuffer,
+    path: PathGbuffer,
 }
 
 // ---- Debug impostor billboards ---------------------------------------------
@@ -4961,7 +5262,10 @@ fn hud_lines(
     let view = billboard_mode.label();
     let vsync_label = if vsync { "ON" } else { "OFF" };
     let sunlight_label = sunlight_mode.hud_label();
-    let trace_suffix = if ix_style_gi_weighting && trace_mode.uses_ray_query() {
+    let trace_suffix = if ix_style_gi_weighting
+        && trace_mode.uses_ray_query()
+        && trace_mode.uses_probe_gi()
+    {
         "*"
     } else {
         ""
@@ -5087,7 +5391,7 @@ pub struct Renderer {
     gi_converged: bool,
     pending_screenshot: Option<PathBuf>,
     billboard_mode: BillboardMode,
-    /// GI/sun-shadow ray tracing strategy: all-impostor IX, J-TRACE, or Raycast.
+    /// GI/sun-shadow tracing strategy: IX, J-TRACE, Raycast, or low-res PATH.
     trace_mode: TraceMode,
     /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
@@ -5134,6 +5438,7 @@ impl Renderer {
                 swapchain.hdr_view,
                 swapchain.depth_view,
                 &swapchain.water,
+                swapchain.path.handles(),
             )?;
             let (image_available, in_flight, command_buffers) = create_frame_sync(&core)?;
             let billboards = create_billboards(&core)?;
@@ -5272,7 +5577,16 @@ impl Renderer {
                 1,
             )?;
             let water = create_water_gbuffer(&core, width, height)?;
-            let assets = create_render_assets(&core, &data, format, hdr_view, depth_view, &water)?;
+            let path = create_path_gbuffer(&core, width, height)?;
+            let assets = create_render_assets(
+                &core,
+                &data,
+                format,
+                hdr_view,
+                depth_view,
+                &water,
+                path.handles(),
+            )?;
             let (image_available, in_flight, command_buffers) = create_frame_sync(&core)?;
             let billboards = create_billboards(&core)?;
             core.one_time(|device, cb| {
@@ -5312,6 +5626,7 @@ impl Renderer {
                     hdr_memory,
                     hdr_view,
                     water,
+                    path,
                 }),
                 scene: assets.scene,
                 impostor: assets.impostor,
@@ -5356,9 +5671,14 @@ impl Renderer {
         }
     }
 
-    /// Whether the staged GI solve has completed its fixed sweep budget.
+    /// Whether the staged probe GI solve has completed its sweep budget, or
+    /// PATH mode has drained its one-time probe reset and can shade per frame.
     pub fn gi_converged(&self) -> bool {
-        self.gi_converged
+        if self.trace_mode == TraceMode::PathTrace && self.gi_enabled {
+            !self.gi_reset_pending && !self.gi.progress_in_flight
+        } else {
+            self.gi_converged
+        }
     }
 
     pub fn gi_progress_active(&self) -> bool {
@@ -5491,9 +5811,8 @@ impl Renderer {
         self.ray_query_supported
     }
 
-    /// Switch GI/sun-shadow ray tracing between all-impostor IX, jittered
-    /// hardware raytracing (J-TRACE), and Raycast. Switching clears the
-    /// accumulated GI field.
+    /// Switch GI/sun-shadow tracing between IX, J-TRACE, Raycast, and PATH.
+    /// Switching clears the accumulated probe field.
     pub fn set_trace_mode(&mut self, mode: TraceMode) {
         if mode.uses_ray_query() && !self.ray_query_supported {
             return;
@@ -5510,7 +5829,8 @@ impl Renderer {
     pub fn cycle_trace_mode(&mut self) -> TraceMode {
         let mut next = match self.trace_mode {
             TraceMode::JTrace => TraceMode::Raycast,
-            TraceMode::Raycast => TraceMode::ImpostorAll,
+            TraceMode::Raycast => TraceMode::PathTrace,
+            TraceMode::PathTrace => TraceMode::ImpostorAll,
             TraceMode::ImpostorAll => TraceMode::JTrace,
         };
         if next.uses_ray_query() && !self.ray_query_supported {
@@ -5688,7 +6008,8 @@ impl Renderer {
     fn gi_progress_wanted(&self) -> bool {
         let active = self.gi_enabled
             && self.impostor.done
-            && self.billboard_mode == BillboardMode::Normal;
+            && self.billboard_mode == BillboardMode::Normal
+            && self.trace_mode.uses_probe_gi();
         !self.gi.progress_in_flight
             && (self.gi_reset_pending || (active && !self.gi_converged))
     }
@@ -5734,7 +6055,8 @@ impl Renderer {
         }
         let active = self.gi_enabled
             && self.impostor.done
-            && self.billboard_mode == BillboardMode::Normal;
+            && self.billboard_mode == BillboardMode::Normal
+            && self.trace_mode.uses_probe_gi();
         let (_, _, sweep_end) = self.record_gi_commands(
             cb,
             0,
@@ -6050,6 +6372,7 @@ impl Renderer {
         hdr_image: vk::Image,
         hdr_view: vk::ImageView,
         water: WaterHandles,
+        path: PathHandles,
         extent: vk::Extent2D,
         gfx_set: vk::DescriptorSet,
         billboard_mode: BillboardMode,
@@ -6100,6 +6423,141 @@ impl Renderer {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent,
         };
+
+        if billboard_mode == BillboardMode::Normal
+            && self.gi_enabled
+            && self.trace_mode == TraceMode::PathTrace
+        {
+            let path_clear_color = vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 0.0],
+                },
+            };
+            let path_area = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: path.width,
+                    height: path.height,
+                },
+            };
+            let path_viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: path.width as f32,
+                height: path.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let path_color_attachments = [
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(path.raw_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(path_clear_color),
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(path.surface_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(path_clear_color),
+            ];
+            let path_depth_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(path.depth_view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear_depth);
+            let path_rendering_info = vk::RenderingInfo::default()
+                .render_area(path_area)
+                .layer_count(1)
+                .color_attachments(&path_color_attachments)
+                .depth_attachment(&path_depth_attachment);
+            for image in [path.raw_image, path.surface_image, path.filtered_image] {
+                barrier_image(
+                    dev,
+                    cb,
+                    image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+            }
+            dev.cmd_begin_rendering(cb, &path_rendering_info);
+            dev.cmd_set_viewport(cb, 0, &[path_viewport]);
+            dev.cmd_set_scissor(cb, 0, &[path_area]);
+            if let Some(path_pipeline) = self.gfx.world_path_pipeline_ray {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, path_pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gfx.pipeline_layout,
+                    0,
+                    &[gfx_set],
+                    &[],
+                );
+                dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
+                dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
+            }
+            dev.cmd_end_rendering(cb);
+            for image in [path.raw_image, path.surface_image] {
+                barrier_image(
+                    dev,
+                    cb,
+                    image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                );
+            }
+
+            let blur_color_attachments = [vk::RenderingAttachmentInfo::default()
+                .image_view(path.filtered_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(path_clear_color)];
+            let blur_rendering_info = vk::RenderingInfo::default()
+                .render_area(path_area)
+                .layer_count(1)
+                .color_attachments(&blur_color_attachments);
+            dev.cmd_begin_rendering(cb, &blur_rendering_info);
+            dev.cmd_set_viewport(cb, 0, &[path_viewport]);
+            dev.cmd_set_scissor(cb, 0, &[path_area]);
+            if let Some(blur_pipeline) = self.gfx.path_blur_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, blur_pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gfx.pipeline_layout,
+                    0,
+                    &[gfx_set],
+                    &[],
+                );
+                dev.cmd_draw(cb, 3, 1, 0, 0);
+            }
+            dev.cmd_end_rendering(cb);
+            barrier_image(
+                dev,
+                cb,
+                path.filtered_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+        }
 
         barrier_image(
             dev,
@@ -6425,11 +6883,15 @@ impl Renderer {
         write_target_gfx_descriptors(
             &self.core.device,
             self.core.sampler,
+            self.core.linear_sampler,
             &self.gfx.sets,
             new_swapchain.hdr_view,
             new_swapchain.depth_view,
             new_swapchain.water.normal_view,
             new_swapchain.water.depth_view,
+            new_swapchain.path.filtered_view,
+            new_swapchain.path.raw_view,
+            new_swapchain.path.surface_view,
         );
         self.swapchain = Some(new_swapchain);
         self.swapchain_dirty = false;
@@ -6550,7 +7012,8 @@ impl Renderer {
         // Update this frame slot's UBO now that its previous GPU work has finished.
         let aspect = swapchain_extent.width as f32 / swapchain_extent.height.max(1) as f32;
         let cascades = compute_csm_cascades(eye);
-        let gi_active = self.gi_enabled && self.impostor.done;
+        let gi_active = self.gi_enabled
+            && (self.impostor.done || !self.trace_mode.uses_probe_gi());
         let mut ubo = SceneUbo::new(
             eye,
             yaw,
@@ -6569,13 +7032,14 @@ impl Renderer {
             0.0
         };
         ubo.shadow_params[3] = self.impostor_view_count as f32;
+        ubo.dims[3] = swapchain_extent.width as i32;
         ubo.water_params = [
             self.camera_underwater as u8 as f32,
             (self.billboard_mode == BillboardMode::Normal
                 && self.scene.world_vertex_count > self.scene.shadow_vertex_count) as u8
                 as f32,
             self.ix_style_gi_weighting as u8 as f32,
-            0.0,
+            swapchain_extent.height as f32,
         ];
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.gi.pending_ubo = ubo;
@@ -6611,6 +7075,7 @@ impl Renderer {
             hdr_image,
             hdr_view,
             water_handles,
+            path_handles,
             render_finished,
         ) = {
             let sc = self.swapchain.as_ref().unwrap();
@@ -6622,6 +7087,7 @@ impl Renderer {
                 sc.hdr_image,
                 sc.hdr_view,
                 sc.water.handles(),
+                sc.path.handles(),
                 sc.render_finished[image_index],
             )
         };
@@ -6665,6 +7131,7 @@ impl Renderer {
             hdr_image,
             hdr_view,
             water_handles,
+            path_handles,
             swapchain_extent,
             gfx_set,
             self.billboard_mode,
@@ -6831,6 +7298,7 @@ impl Renderer {
         let hdr_image = target.hdr_image;
         let hdr_view = target.hdr_view;
         let water_handles = target.water.handles();
+        let path_handles = target.path.handles();
         let extent = vk::Extent2D { width, height };
 
         let frame_slot = 0usize;
@@ -6854,7 +7322,8 @@ impl Renderer {
 
         let aspect = width as f32 / height.max(1) as f32;
         let cascades = compute_csm_cascades(eye);
-        let gi_active = self.gi_enabled && self.impostor.done;
+        let gi_active = self.gi_enabled
+            && (self.impostor.done || !self.trace_mode.uses_probe_gi());
         let mut ubo = SceneUbo::new(
             eye,
             yaw,
@@ -6873,13 +7342,14 @@ impl Renderer {
             0.0
         };
         ubo.shadow_params[3] = self.impostor_view_count as f32;
+        ubo.dims[3] = width as i32;
         ubo.water_params = [
             self.camera_underwater as u8 as f32,
             (self.billboard_mode == BillboardMode::Normal
                 && self.scene.world_vertex_count > self.scene.shadow_vertex_count) as u8
                 as f32,
             self.ix_style_gi_weighting as u8 as f32,
-            0.0,
+            height as f32,
         ];
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.gi.pending_ubo = ubo;
@@ -6935,6 +7405,7 @@ impl Renderer {
             hdr_image,
             hdr_view,
             water_handles,
+            path_handles,
             extent,
             gfx_set,
             self.billboard_mode,
@@ -7057,6 +7528,7 @@ impl Drop for Renderer {
                 );
                 destroy_image(dev, target.hdr_image, target.hdr_memory, target.hdr_view);
                 destroy_water_gbuffer(&self.core, &target.water);
+                destroy_path_gbuffer(&self.core, &target.path);
             }
             for sem in self.image_available {
                 dev.destroy_semaphore(sem, None);
@@ -7076,6 +7548,12 @@ impl Drop for Renderer {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.world_water_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline) = self.gfx.world_path_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline) = self.gfx.path_blur_pipeline {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.billboard_pipeline_ray {
