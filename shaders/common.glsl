@@ -1254,8 +1254,11 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
             // give back-facing probes a small positive floor so the convex
             // kernel still has a valid normalized set to interpolate.
             float normalWeight = max(dot(n, probeDir), 0.0) + 0.05;
-            float distanceWeight = 1.0 / max(probeDist * probeDist, 1e-4);
-            w *= normalWeight * distanceWeight;
+            // Do not add an inverse-square proximity factor here. The
+            // pyramid/tetrahedron kernel already carries spatial proximity;
+            // multiplying it by 1/d^2 over-peaks near individual probes and
+            // showed up as dark splotches on walls under the staggered grid.
+            w *= normalWeight;
             bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
 #ifdef RAY_QUERY
