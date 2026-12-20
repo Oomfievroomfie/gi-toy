@@ -131,12 +131,11 @@ void main() {
         }
     }
     float ndl = max(dot(shadingN, sunDir), 0.0);
-    vec3 skyAmbient = mix(u.sky_horizon.rgb, u.sky_zenith.rgb, 0.5) * 0.65;
-    vec3 ambient = litDebug
-        ? mix(u.sky_ground.rgb * 0.65, skyAmbient, 0.5 + 0.5 * shadingN.y)
-        : skyAmbient;
+    // This debug view intentionally does not read the GI probe field. Use the
+    // same no-GI hemisphere ambient and unattenuated direct sun as world.frag.
+    vec3 ambient = hemisphereAmbient(shadingN);
     vec3 direct = sunEnabled
-        ? u.sun_color.rgb * (ndl * 0.55 * visibility)
+        ? u.sun_color.rgb * (ndl * visibility)
         : vec3(0.0);
     vec3 lit = color * (direct + ambient);
     lit *= u.gi_params.x;
