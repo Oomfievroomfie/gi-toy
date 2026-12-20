@@ -88,46 +88,30 @@ fn main() {
         }
     }
 
-    // Keep GI update on its runtime trace-type branch. Specializing this
-    // shader four ways made the driver spend roughly 27 s compiling the GI
-    // update pipelines at startup. The eager generic pair has the same
-    // behavior for every selectable trace mode.
-    for (src, prefix) in [
-        ("tonemap.frag", "tonemap_t"),
-    ] {
-        let input = shader_dir.join(src);
-        for trace_type in 0..=2 {
-            let output = out_dir.join(format!("{prefix}{trace_type}.spv"));
-            let status = Command::new(&glslc)
-                .arg("--target-env=vulkan1.3")
-                .arg("-O")
-                .arg(format!("-DFIXED_TRACE_TYPE={trace_type}"))
-                .arg("-I")
-                .arg(&shader_dir)
-                .arg(&input)
-                .arg("-o")
-                .arg(&output)
-                .status()
-                .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
-            if !status.success() {
-                panic!("glslc failed to compile {prefix}{trace_type}");
-            }
-        }
-        let output = out_dir.join(format!("{prefix}3.spv"));
-        let status = Command::new(&glslc)
+    // IX has a fixed impostor trace type. J-TRACE and Raycast share the
+    // ray-query variant, which traces the mesh without the impostor path.
+    for (dst, trace_type, ray_query) in [("tonemap_ix.spv", 2, false), ("tonemap_ray.spv", 3, true)]
+    {
+        let input = shader_dir.join("tonemap.frag");
+        let output = out_dir.join(dst);
+        let mut command = Command::new(&glslc);
+        command
             .arg("--target-env=vulkan1.3")
             .arg("-O")
-            .arg("-DRAY_QUERY=1")
-            .arg("-DFIXED_TRACE_TYPE=3")
+            .arg(format!("-DFIXED_TRACE_TYPE={trace_type}"))
             .arg("-I")
             .arg(&shader_dir)
             .arg(&input)
             .arg("-o")
-            .arg(&output)
+            .arg(&output);
+        if ray_query {
+            command.arg("-DRAY_QUERY=1");
+        }
+        let status = command
             .status()
             .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
         if !status.success() {
-            panic!("glslc failed to compile {prefix}3");
+            panic!("glslc failed to compile {dst}");
         }
     }
 
@@ -147,31 +131,6 @@ fn main() {
             .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
         if !status.success() {
             panic!("glslc failed to compile {dst}");
-        }
-    }
-
-    // Generic opaque/water variants share one non-specialized trace-mode
-    // pipeline layout. Splitting the two draws lets the water pass read the
-    // opaque scene depth without writing over it.
-    for (dst, extra) in [
-        ("world_frag_opaque.spv", "OPAQUE_ONLY"),
-        ("world_frag_water.spv", "WATER_ONLY"),
-    ] {
-        let input = shader_dir.join("world.frag");
-        let output = out_dir.join(dst);
-        let status = Command::new(&glslc)
-            .arg("--target-env=vulkan1.3")
-            .arg("-O")
-            .arg(format!("-D{extra}"))
-            .arg("-I")
-            .arg(&shader_dir)
-            .arg(&input)
-            .arg("-o")
-            .arg(&output)
-            .status()
-            .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
-        if !status.success() {
-            panic!("glslc failed to compile generic world variant {dst}");
         }
     }
 

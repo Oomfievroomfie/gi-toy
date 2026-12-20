@@ -54,7 +54,7 @@ WINDOW CONTROLS:
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug -> impostor trace debug
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
-  B                   Cycle GI trace type: J-TRACE -> Raycast -> I (hybrid) -> IX, clears GI history
+  B                   Cycle GI trace type: J-TRACE -> Raycast -> IX, clears GI history
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Toggle cascaded shadow maps for direct sun
   T                   Toggle water reflections: GI probe field <-> brute-force DDA debug
@@ -119,7 +119,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut camera = None;
     let mut gi = true;
     let mut billboard_mode = vk::BillboardMode::Normal;
-    let mut trace_mode = vk::TraceMode::Hybrid;
+    let mut trace_mode = vk::TraceMode::ImpostorAll;
     let mut csm = true;
     let mut reflection_dda_debug = false;
     let mut views26 = false;
@@ -351,14 +351,11 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
             "procedural trimesh scene (IX all-impostor tracing)"
         });
     }
-    if effective_trace != vk::TraceMode::Hybrid {
-        modes.push(match effective_trace {
-            vk::TraceMode::JTrace => "trace J-TRACE (jittered hardware ray query)",
-            vk::TraceMode::ImpostorAll => "trace IX (all impostor)",
-            vk::TraceMode::Hybrid => "trace I (hybrid)",
-            vk::TraceMode::Raycast => "trace Raycast (hardware ray query)",
-        });
-    }
+    modes.push(match effective_trace {
+        vk::TraceMode::JTrace => "trace J-TRACE (jittered hardware ray query)",
+        vk::TraceMode::ImpostorAll => "trace IX (all impostor)",
+        vk::TraceMode::Raycast => "trace Raycast (hardware ray query)",
+    });
     println!(
         "headless: rendering {} frames at {}x{} ({}), output {}",
         opts.frames,

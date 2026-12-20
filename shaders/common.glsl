@@ -76,7 +76,7 @@ struct Scene {
     vec4 sky_zenith;
     vec4 sky_horizon;
     vec4 sky_ground;
-vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI), z = trace type (0 I, 1 DDA, 2 IX, 3 Raycast), w = water-reflection DDA debug
+vec4 gi_params;   // x = exposure, y = lighting mode (0 noGI, 1 GI), z = trace type (1 J-TRACE, 2 IX, 3 Raycast), w = water-reflection DDA debug
     ivec4 dims;       // world width, height, depth
     ivec4 cube_dims;  // metacube counts x/y/z, cube size
     vec4 view_n[VIEW_COUNT];
@@ -362,81 +362,6 @@ vec3 hemisphereAmbient(vec3 n) {
 }
 
 // ---------------------------------------------------------------------------
-// Intra-cube voxel DDA (used for rays that start inside a metacube and as the
-// exact fallback where the impostor views cannot represent the geometry).
-// ---------------------------------------------------------------------------
-bool ddaVoxels(ivec3 cube, float tStart, float tEnd, vec3 origin, vec3 dir, out Hit hit) {
-    ivec3 cmin = cube * CUBE_SIZE;
-    ivec3 cmax = cmin + CUBE_SIZE;
-    vec3 p = origin + dir * (tStart + 1e-4);
-    ivec3 v = clamp(ivec3(floor(p)), cmin, cmax - ivec3(1));
-    ivec3 stepv = ivec3(sign(dir));
-
-    vec3 tMax;
-    vec3 tDelta;
-    for (int a = 0; a < int(u.cube_dims.w) - 5; a++) {
-        if (abs(dir[a]) > 1e-7) {
-            float boundary = float(v[a] + (stepv[a] > 0 ? 1 : 0));
-            tMax[a] = (boundary - origin[a]) / dir[a];
-            tDelta[a] = 1.0 / abs(dir[a]);
-        } else {
-            tMax[a] = 1e30;
-            tDelta[a] = 1e30;
-        }
-    }
-
-    float tCur = tStart;
-    int lastAxis = -1;
-    int maxSteps = u.cube_dims.w * 6;
-    for (int i = 0; i < maxSteps; i++) {
-        int block = voxelAt(v);
-        if (block != 0) {
-            vec3 n;
-            int face;
-            if (lastAxis < 0) {
-                // Origin started inside geometry; this normally only happens
-                // for shadow rays after a bad offset. Pick the facing side.
-                n = -normalize(dir);
-                vec3 an = abs(n);
-                if (an.x >= an.y && an.x >= an.z) {
-                    face = n.x > 0.0 ? 0 : 1;
-                } else if (an.y >= an.z) {
-                    face = n.y > 0.0 ? 2 : 3;
-                } else {
-                    face = n.z > 0.0 ? 4 : 5;
-                }
-            } else {
-                n = vec3(0.0);
-                n[lastAxis] = -float(stepv[lastAxis]);
-                face = lastAxis * 2 + (stepv[lastAxis] > 0 ? 1 : 0);
-            }
-            hit.t = tCur;
-            hit.pos = origin + dir * tCur;
-            hit.normal = n;
-            int layer = blockLayer(block, face);
-            hit.albedo = textureLod(u_atlas, vec3(faceUV(hit.pos, face), float(layer)), 0.0).rgb;
-            return true;
-        }
-
-        int axis = 0;
-        if (tMax[1] < tMax[axis]) axis = 1;
-        if (tMax[2] < tMax[axis]) axis = 2;
-        float tNext = tMax[axis];
-        if (tNext > tEnd + 1e-4) {
-            break;
-        }
-        v[axis] += stepv[axis];
-        if (v[axis] < cmin[axis] || v[axis] >= cmax[axis]) {
-            break;
-        }
-        tCur = tNext;
-        tMax[axis] += tDelta[axis];
-        lastAxis = axis;
-    }
-    return false;
-}
-
-// ---------------------------------------------------------------------------
 // Impostor sampling: choose one of the active views from the ray's absolute direction,
 // project the ray/entry point into that view and read one texel of the BC1
 // color and BC4 depth atlases. Each view set is tiled 17 columns by 2 rows
@@ -686,8 +611,8 @@ bool traceImpostor(ivec3 cube, vec3 origin, vec3 dir, float tStart, float tEnd, 
 
 // ---------------------------------------------------------------------------
 // Pure-DDA debug fallback: exact voxel traversal through the entire world, with
-// no impostors. This is the ground-truth reference for checking GI/sun-shadow
-// light leaks. It is selected at runtime by gi_params.z == 1 (DDA trace type).
+// no impostors. This is the ground-truth reference for water reflections and is
+// selected at runtime by gi_params.w.
 // ---------------------------------------------------------------------------
 bool ddaWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     hit.pos = origin;
@@ -888,7 +813,6 @@ bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 
 // ---------------------------------------------------------------------------
 // Scene trace used for GI and sun shadows. gi_params.z selects the trace type:
-//   0 = I  (hybrid: exact DDA inside the origin cube, impostors after that)
 //   1 = J-TRACE (hardware ray query with jittered probe origins)
 //   2 = IX (impostor views for every cube, including the origin cube)
 //   3 = Raycast (hardware ray query over the opaque triangle mesh)
@@ -931,17 +855,12 @@ bool traceSceneHintJitter(vec3 origin, vec3 dir, float maxDist, int viewHint, bo
         }
     }
 
-    // 1. Origin metacube: exact DDA for the hybrid mode, the cube's own
-    // impostor views for IX.
+    // 1. Origin metacube: test the cube's own impostor views.
     float tExit = min(tMaxC.x, min(tMaxC.y, tMaxC.z));
     float firstEnd = min(tExit, maxDist);
     if (firstEnd > 1e-5) {
         if (traceType == 2) {
             if (traceImpostor(c, origin, dir, 1e-4, firstEnd, true, viewHint, alignedHint, texelJitter, hit)) {
-                return true;
-            }
-        } else {
-            if (ddaVoxels(c, 0.0, firstEnd, origin, dir, hit)) {
                 return true;
             }
         }
@@ -1375,8 +1294,8 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
 #endif
 #endif
             if (exactBake) {
-                // The raytracing modes test the bounce against the actual
-                // geometry. Other modes use their visibility moments below.
+                // Hardware-traced GI tests the bounce against the actual
+                // geometry instead of using its visibility moments.
                 vec3 rayOrigin = surfacePoint + n * 0.05;
                 vec3 toProbeRay = giProbePosition(cell) - rayOrigin;
                 float rayLen = length(toProbeRay);
@@ -1393,8 +1312,8 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 }
             } else if (TRACE_TYPE == 1 || TRACE_TYPE == 3) {
                 // Chebyshev moments are meaningful only for the raycast
-                // geometry. I/IX depths vary inside each metacube cell.
-                // Skip the moment factor entirely for those trace types.
+                // geometry. IX impostor depths vary inside each metacube cell,
+                // so IX skips the moment factor entirely.
                 w *= giProbeVisibility(cell, p);
             }
             if (w <= 0.0) {

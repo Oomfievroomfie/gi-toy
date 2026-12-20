@@ -90,8 +90,6 @@ impl LightingMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TraceMode {
-    /// 0 = I: exact DDA inside the origin cube, impostors afterwards.
-    Hybrid,
     /// 1 = J-TRACE: jittered hardware ray query over the opaque mesh.
     JTrace,
     /// 2 = IX: impostor views for every cube, including the origin cube.
@@ -103,7 +101,6 @@ pub enum TraceMode {
 impl TraceMode {
     pub fn label(self) -> &'static str {
         match self {
-            TraceMode::Hybrid => "I",
             TraceMode::JTrace => "J-TRACE",
             TraceMode::ImpostorAll => "IX",
             TraceMode::Raycast => "RAYCAST",
@@ -112,7 +109,6 @@ impl TraceMode {
 
     fn code(self) -> f32 {
         match self {
-            TraceMode::Hybrid => 0.0,
             TraceMode::JTrace => 1.0,
             TraceMode::ImpostorAll => 2.0,
             TraceMode::Raycast => 3.0,
@@ -3533,8 +3529,6 @@ unsafe fn cmd_clear_gi_set(device: &Device, cb: vk::CommandBuffer, images: &[GiI
 struct GraphicsResources {
     pipeline_layout: vk::PipelineLayout,
     sky_pipeline: vk::Pipeline,
-    world_pipeline: vk::Pipeline,
-    world_water: vk::Pipeline,
     world_opaque_ix: vk::Pipeline,
     world_water_ix: vk::Pipeline,
     world_opaque_ix_fast: vk::Pipeline,
@@ -3553,7 +3547,7 @@ struct GraphicsResources {
     /// Depth-only world pass for the cascaded shadow map.
     shadow_pipeline: vk::Pipeline,
     /// Linear HDR scene -> tonemapped/gamma-encoded presentation target.
-    tonemap_pipelines: [vk::Pipeline; 3],
+    tonemap_pipeline_ix: vk::Pipeline,
     tonemap_pipeline_ray: Option<vk::Pipeline>,
     /// Indexed [frame slot][GI history set to read].
     sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
@@ -3585,59 +3579,27 @@ unsafe fn create_graphics_resources(
 
     let color_formats = [swapchain_format];
     let water_color_formats = [HDR_SCENE_FORMAT, vk::Format::R32_SFLOAT];
-    let tonemap_pipelines = [
-        create_graphics_pipeline(
-            &core.device,
-            &GraphicsPipelineDesc {
-                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
-                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_t0.spv")),
-                vertex_bindings: &[],
-                vertex_attributes: &[],
-                color_formats: &color_formats,
-                depth_format: vk::Format::UNDEFINED,
-                depth_test: false,
-                blend: false,
-                cull_mode: vk::CullModeFlags::NONE,
-                layout: pipeline_layout,
-            },
-        )?,
-        create_graphics_pipeline(
-            &core.device,
-            &GraphicsPipelineDesc {
-                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
-                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_t1.spv")),
-                vertex_bindings: &[],
-                vertex_attributes: &[],
-                color_formats: &color_formats,
-                depth_format: vk::Format::UNDEFINED,
-                depth_test: false,
-                blend: false,
-                cull_mode: vk::CullModeFlags::NONE,
-                layout: pipeline_layout,
-            },
-        )?,
-        create_graphics_pipeline(
-            &core.device,
-            &GraphicsPipelineDesc {
-                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
-                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_t2.spv")),
-                vertex_bindings: &[],
-                vertex_attributes: &[],
-                color_formats: &color_formats,
-                depth_format: vk::Format::UNDEFINED,
-                depth_test: false,
-                blend: false,
-                cull_mode: vk::CullModeFlags::NONE,
-                layout: pipeline_layout,
-            },
-        )?,
-    ];
+    let tonemap_pipeline_ix = create_graphics_pipeline(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_ix.spv")),
+            vertex_bindings: &[],
+            vertex_attributes: &[],
+            color_formats: &color_formats,
+            depth_format: vk::Format::UNDEFINED,
+            depth_test: false,
+            blend: false,
+            cull_mode: vk::CullModeFlags::NONE,
+            layout: pipeline_layout,
+        },
+    )?;
     let tonemap_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
-                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_t3.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_ray.spv")),
                 vertex_bindings: &[],
                 vertex_attributes: &[],
                 color_formats: &color_formats,
@@ -3698,37 +3660,6 @@ unsafe fn create_graphics_resources(
             offset: 32,
         },
     ];
-    let world_pipeline = create_graphics_pipeline(
-        &core.device,
-        &GraphicsPipelineDesc {
-            vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
-            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_opaque.spv")),
-            vertex_bindings: &world_bindings,
-            vertex_attributes: &world_attributes,
-            color_formats: &color_formats,
-            depth_format: DEPTH_FORMAT,
-            depth_test: true,
-            blend: true,
-            cull_mode: vk::CullModeFlags::BACK,
-            layout: pipeline_layout,
-        },
-    )?;
-    let world_water = create_graphics_pipeline_depth_write(
-        &core.device,
-        &GraphicsPipelineDesc {
-            vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
-            frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_frag_water.spv")),
-            vertex_bindings: &world_bindings,
-            vertex_attributes: &world_attributes,
-            color_formats: &water_color_formats,
-            depth_format: DEPTH_FORMAT,
-            depth_test: true,
-            blend: false,
-            cull_mode: vk::CullModeFlags::NONE,
-            layout: pipeline_layout,
-        },
-        false,
-    )?;
     let world_pipeline_ray = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
@@ -4125,8 +4056,6 @@ unsafe fn create_graphics_resources(
     Ok(GraphicsResources {
         pipeline_layout,
         sky_pipeline,
-        world_pipeline,
-        world_water,
         world_opaque_ix,
         world_water_ix,
         world_opaque_ix_fast,
@@ -4140,7 +4069,7 @@ unsafe fn create_graphics_resources(
         impostor_trace_pipeline_ray,
         hud_pipeline,
         shadow_pipeline,
-        tonemap_pipelines,
+        tonemap_pipeline_ix,
         tonemap_pipeline_ray,
         sets,
     })
@@ -5051,7 +4980,7 @@ pub struct Renderer {
     gi_converged: bool,
     pending_screenshot: Option<PathBuf>,
     billboard_mode: BillboardMode,
-    /// GI/sun-shadow ray tracing strategy: DDA, hybrid I, or all-impostor IX.
+    /// GI/sun-shadow ray tracing strategy: all-impostor IX, J-TRACE, or Raycast.
     trace_mode: TraceMode,
     vsync: bool,
     csm_enabled: bool,
@@ -5130,7 +5059,7 @@ impl Renderer {
                 requested_height,
                 swapchain_dirty: false,
                 gi_enabled: true,
-                trace_mode: TraceMode::Hybrid,
+                trace_mode: TraceMode::ImpostorAll,
                 vsync: true,
                 csm_enabled: false,
                 reflection_dda_debug: false,
@@ -5293,7 +5222,7 @@ impl Renderer {
                 requested_height: height,
                 swapchain_dirty: false,
                 gi_enabled: true,
-                trace_mode: TraceMode::Hybrid,
+                trace_mode: TraceMode::ImpostorAll,
                 vsync: true,
                 csm_enabled: false,
                 reflection_dda_debug: false,
@@ -5447,9 +5376,9 @@ impl Renderer {
         self.ray_query_supported
     }
 
-    /// Switch GI/sun-shadow ray tracing between hybrid I, jittered hardware
-    /// raytracing (J-TRACE), all-impostor IX, and Raycast. Switching clears
-    /// the accumulated GI field.
+    /// Switch GI/sun-shadow ray tracing between all-impostor IX, jittered
+    /// hardware raytracing (J-TRACE), and Raycast. Switching clears the
+    /// accumulated GI field.
     pub fn set_trace_mode(&mut self, mode: TraceMode) {
         if mode.uses_ray_query() && !self.ray_query_supported {
             return;
@@ -5466,12 +5395,11 @@ impl Renderer {
     pub fn cycle_trace_mode(&mut self) -> TraceMode {
         let mut next = match self.trace_mode {
             TraceMode::JTrace => TraceMode::Raycast,
-            TraceMode::Raycast => TraceMode::Hybrid,
-            TraceMode::Hybrid => TraceMode::ImpostorAll,
+            TraceMode::Raycast => TraceMode::ImpostorAll,
             TraceMode::ImpostorAll => TraceMode::JTrace,
         };
         if next.uses_ray_query() && !self.ray_query_supported {
-            next = TraceMode::Hybrid;
+            next = TraceMode::ImpostorAll;
         }
         self.set_trace_mode(next);
         next
@@ -6113,15 +6041,13 @@ impl Renderer {
                 } else {
                     (self.gfx.world_opaque_ix, self.gfx.world_water_ix)
                 }
-            } else if self.trace_mode.uses_ray_query() {
+            } else {
                 (
                     self.gfx
                         .world_pipeline_ray
-                        .unwrap_or(self.gfx.world_pipeline),
-                    self.gfx.world_water_ray.unwrap_or(self.gfx.world_water),
+                        .unwrap_or(self.gfx.world_opaque_ix),
+                    self.gfx.world_water_ray.unwrap_or(self.gfx.world_water_ix),
                 )
-            } else {
-                (self.gfx.world_pipeline, self.gfx.world_water)
             };
             dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline);
@@ -6274,9 +6200,9 @@ impl Renderer {
         let tonemap_pipeline = if self.trace_mode.uses_ray_query() {
             self.gfx
                 .tonemap_pipeline_ray
-                .unwrap_or(self.gfx.tonemap_pipelines[2])
+                .unwrap_or(self.gfx.tonemap_pipeline_ix)
         } else {
-            self.gfx.tonemap_pipelines[self.trace_mode.code() as usize]
+            self.gfx.tonemap_pipeline_ix
         };
         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, tonemap_pipeline);
         dev.cmd_bind_descriptor_sets(
@@ -6987,8 +6913,6 @@ impl Drop for Renderer {
             }
 
             dev.destroy_pipeline(self.gfx.sky_pipeline, None);
-            dev.destroy_pipeline(self.gfx.world_pipeline, None);
-            dev.destroy_pipeline(self.gfx.world_water, None);
             dev.destroy_pipeline(self.gfx.world_opaque_ix, None);
             dev.destroy_pipeline(self.gfx.world_water_ix, None);
             dev.destroy_pipeline(self.gfx.world_opaque_ix_fast, None);
@@ -7010,9 +6934,7 @@ impl Drop for Renderer {
             }
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
-            for pipeline in self.gfx.tonemap_pipelines {
-                dev.destroy_pipeline(pipeline, None);
-            }
+            dev.destroy_pipeline(self.gfx.tonemap_pipeline_ix, None);
             if let Some(pipeline) = self.gfx.tonemap_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }

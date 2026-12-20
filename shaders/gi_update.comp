@@ -226,7 +226,7 @@ void main() {
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
-    // I/IX shoot along the active orthographic view directions, weighted by
+    // IX shoots along the active orthographic view directions, weighted by
     // their spherical Voronoi solid angles. Raycast and J-TRACE use 32
     // equal-weight Fibonacci-sphere directions, then splat hits into the
     // visibility moment bins.

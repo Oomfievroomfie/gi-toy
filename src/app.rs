@@ -1,6 +1,6 @@
 //! Window, first-person noclip camera and input handling (winit 0.30).
 
-use crate::vk::{BillboardMode, LightingMode, Renderer, TraceMode};
+use crate::vk::{BillboardMode, LightingMode, Renderer};
 use glam::Vec3;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -362,11 +362,8 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        if self.trimesh {
-            renderer.set_trace_mode(TraceMode::ImpostorAll);
-        }
         renderer.set_csm_enabled(true);
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / I / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
         let now = Instant::now();

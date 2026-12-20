@@ -72,7 +72,7 @@ void main() {
     vec4 farPoint = u.inv_view_proj * vec4(v_ndc, 1.0, 1.0);
     vec3 dir = normalize(farPoint.xyz / farPoint.w - u.camera_pos.xyz);
     int traceType = int(u.gi_params.z + 0.5);
-    bool impostorTrace = traceType == 0 || traceType == 2;
+    bool impostorTrace = traceType == 2;
     bool reflectionDda = u.gi_params.w > 0.5;
     int viewHint = (!reflectionDda && impostorTrace) ? viewLookup(dir) : -1;
     Hit hit;
