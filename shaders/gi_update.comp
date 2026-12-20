@@ -108,17 +108,6 @@ vec2 probeJitter(ivec3 probe, uint frame, uint ray) {
     return vec2(ux, uy);
 }
 
-// J-TRACE's direction jitter has the same per-probe, per-frame, per-ray
-// uniform offsets as IX, but they are applied in a tangent frame around the
-// actual ray-tracing direction. There is no view raster, texel, impostor
-// radius or probe-size scaling in the offset.
-vec3 jitterDirection(vec3 dir, vec2 jitter) {
-    vec3 up = abs(dir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 tangent = normalize(cross(up, dir));
-    vec3 bitangent = cross(dir, tangent);
-    return normalize(dir + tangent * jitter.x + bitangent * jitter.y);
-}
-
 vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
     uint h = uint(probe.x) * 73856093u
            ^ uint(probe.y) * 19349663u
@@ -257,7 +246,7 @@ void main() {
     // their spherical Voronoi solid angles. Raycast and J-TRACE use 32
     // equal-weight Fibonacci-sphere directions, then splat hits into the
     // visibility moment bins.
-    bool uniformReference = traceType == 1 || traceType == 3;
+    bool uniformReference = traceType == 3;
     int visRayCount = UNIFORM_PROBE_RAY_COUNT;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
@@ -274,11 +263,6 @@ void main() {
             weight = 12.566370614359172 / float(visRayCount);
             if (traceType == 3) {
                 rayOrigin = validRaycastProbeOrigin(c, probePos, pc.frame, uint(r));
-            } else {
-                dir = jitterDirection(
-                    dir,
-                    probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0
-                );
             }
         } else {
             vec3 view_dir = u.view_n[r].xyz;
@@ -308,8 +292,7 @@ void main() {
         // A back face is not a sunlit surface: never add direct sunlight or a
         // visibility-depth sample there. Its indirect bounce radiance is still
         // valid transport and fills occluded canopy gaps without wall leakage.
-        bool rejectedBackface =
-            rayHit && (traceType == 1 || traceType == 3) && h.backface;
+        bool rejectedBackface = rayHit && traceType == 3 && h.backface;
         if (!rejectedBackface) acceptedRays++;
         if (!rayHit) {
             radiance = skyRadiance(dir);
