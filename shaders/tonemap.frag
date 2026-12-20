@@ -136,7 +136,7 @@ vec3 sampleGiS0(vec3 p) {
         }
         // Match the probe lookup: Chebyshev moments are raycast-only because
         // DDA and I/IX depth fields are not spatially coherent.
-        if (TRACE_TYPE == 3) {
+        if (TRACE_TYPE == 1 || TRACE_TYPE == 3) {
             w *= giProbeVisibility(cell, p);
         }
         if (w <= 0.0) {

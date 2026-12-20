@@ -92,8 +92,8 @@ impl LightingMode {
 pub enum TraceMode {
     /// 0 = I: exact DDA inside the origin cube, impostors afterwards.
     Hybrid,
-    /// 1 = DDA: exact voxel DDA for the whole ray.
-    Dda,
+    /// 1 = J-TRACE: jittered hardware ray query over the opaque mesh.
+    JTrace,
     /// 2 = IX: impostor views for every cube, including the origin cube.
     ImpostorAll,
     /// 3 = hardware ray query over the opaque triangle mesh.
@@ -104,7 +104,7 @@ impl TraceMode {
     pub fn label(self) -> &'static str {
         match self {
             TraceMode::Hybrid => "I",
-            TraceMode::Dda => "DDA",
+            TraceMode::JTrace => "J-TRACE",
             TraceMode::ImpostorAll => "IX",
             TraceMode::Raycast => "RAYCAST",
         }
@@ -113,10 +113,14 @@ impl TraceMode {
     fn code(self) -> f32 {
         match self {
             TraceMode::Hybrid => 0.0,
-            TraceMode::Dda => 1.0,
+            TraceMode::JTrace => 1.0,
             TraceMode::ImpostorAll => 2.0,
             TraceMode::Raycast => 3.0,
         }
+    }
+
+    pub fn uses_ray_query(self) -> bool {
+        matches!(self, TraceMode::JTrace | TraceMode::Raycast)
     }
 }
 
@@ -5443,10 +5447,11 @@ impl Renderer {
         self.ray_query_supported
     }
 
-    /// Switch GI/sun-shadow ray tracing between hybrid I, pure-DDA reference,
-    /// and all-impostor IX. Switching clears the accumulated GI field.
+    /// Switch GI/sun-shadow ray tracing between hybrid I, jittered hardware
+    /// raytracing (J-TRACE), all-impostor IX, and Raycast. Switching clears
+    /// the accumulated GI field.
     pub fn set_trace_mode(&mut self, mode: TraceMode) {
-        if mode == TraceMode::Raycast && !self.ray_query_supported {
+        if mode.uses_ray_query() && !self.ray_query_supported {
             return;
         }
         if self.trace_mode != mode {
@@ -5460,12 +5465,12 @@ impl Renderer {
 
     pub fn cycle_trace_mode(&mut self) -> TraceMode {
         let mut next = match self.trace_mode {
-            TraceMode::Dda => TraceMode::Raycast,
+            TraceMode::JTrace => TraceMode::Raycast,
             TraceMode::Raycast => TraceMode::Hybrid,
             TraceMode::Hybrid => TraceMode::ImpostorAll,
-            TraceMode::ImpostorAll => TraceMode::Dda,
+            TraceMode::ImpostorAll => TraceMode::JTrace,
         };
-        if next == TraceMode::Raycast && !self.ray_query_supported {
+        if next.uses_ray_query() && !self.ray_query_supported {
             next = TraceMode::Hybrid;
         }
         self.set_trace_mode(next);
@@ -5787,7 +5792,7 @@ impl Renderer {
         }
 
         // Update the selected probe slices from the old history.
-        let update_pipeline = if self.trace_mode == TraceMode::Raycast {
+        let update_pipeline = if self.trace_mode.uses_ray_query() {
             self.gi
                 .update_pipeline_ray
                 .unwrap_or(self.gi.update_pipeline)
@@ -6064,7 +6069,7 @@ impl Renderer {
         dev.cmd_draw(cb, 3, 1, 0, 0);
 
         let billboard_pipeline = if billboard_mode == BillboardMode::ImpostorLit
-            && self.trace_mode == TraceMode::Raycast
+            && self.trace_mode.uses_ray_query()
         {
             self.gfx
                 .billboard_pipeline_ray
@@ -6079,7 +6084,7 @@ impl Renderer {
         if billboard_mode == BillboardMode::ImpostorTrace {
             // Fullscreen debug trace with the same non-aligned view lookup,
             // reprojection, and hit shading used by water reflections.
-            let trace_pipeline = if self.trace_mode == TraceMode::Raycast {
+            let trace_pipeline = if self.trace_mode.uses_ray_query() {
                 self.gfx
                     .impostor_trace_pipeline_ray
                     .unwrap_or(self.gfx.impostor_trace_pipeline)
@@ -6108,7 +6113,7 @@ impl Renderer {
                 } else {
                     (self.gfx.world_opaque_ix, self.gfx.world_water_ix)
                 }
-            } else if self.trace_mode == TraceMode::Raycast {
+            } else if self.trace_mode.uses_ray_query() {
                 (
                     self.gfx
                         .world_pipeline_ray
@@ -6266,7 +6271,7 @@ impl Renderer {
         dev.cmd_begin_rendering(cb, &final_rendering_info);
         dev.cmd_set_viewport(cb, 0, &[viewport]);
         dev.cmd_set_scissor(cb, 0, &[scissor]);
-        let tonemap_pipeline = if self.trace_mode == TraceMode::Raycast {
+        let tonemap_pipeline = if self.trace_mode.uses_ray_query() {
             self.gfx
                 .tonemap_pipeline_ray
                 .unwrap_or(self.gfx.tonemap_pipelines[2])

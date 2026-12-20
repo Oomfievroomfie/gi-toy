@@ -1,6 +1,6 @@
 # gitoy project context
 
-gitoy is a small Rust/Vulkan 1.3 voxel renderer and procedural game world using `winit`, procedural terrain/caves/trees, atlas textures, and an impostor-based global illumination system. The normal scene is 128 × 48 × 128 cubes, grouped into 8³ metacubes whose impostors are rasterized into BC1 color/normal and BC4 depth texture arrays. Trace modes are DDA, hybrid impostors I, all-impostor IX, and hardware Raycast through Vulkan ray queries over the triangle mesh. Shaders are GLSL under `shaders/` and are compiled to SPIR-V by `build.rs`.
+gitoy is a small Rust/Vulkan 1.3 voxel renderer and procedural game world using `winit`, procedural terrain/caves/trees, atlas textures, and an impostor-based global illumination system. The normal scene is 128 × 48 × 128 cubes, grouped into 8³ metacubes whose impostors are rasterized into BC1 color/normal and BC4 depth texture arrays. Trace modes are hybrid impostors I, jittered hardware raytracing J-TRACE, all-impostor IX, and hardware Raycast through Vulkan ray queries over the triangle mesh. Shaders are GLSL under `shaders/` and are compiled to SPIR-V by `build.rs`.
 
 Important code:
 
@@ -14,13 +14,14 @@ The current GI grid is the half-density staggered grid: 64 × 24 × 64 probes, a
 
 GI is progressively accumulated over a fixed 16-sweep budget. The main render thread submits graphics work and GI progress is scheduled on the compute-only queue family when available; shared buffers are created for both families. Do not add blocking render waits or collapse this scheduling back onto the graphics queue.
 
-Raycast GI rays use deterministic per-ray sub-probe origin jitter. A candidate must remain in bounds and the whole segment from the known-air probe center to it must be unobstructed; otherwise it falls back to the center. DDA/I/IX origins are not jittered. Do not change Chebyshev visibility while working on jitter.
+GI origin jitter is validated: a candidate must remain in bounds and the whole segment from the known-air probe center to it must be unobstructed; otherwise it falls back to the center. Raycast uses deterministic per-ray 3D sub-probe origin jitter. J-TRACE uses IX's per-probe/per-frame/per-ray `probeJitter` values and view tangent axes to offset the actual ray origin in the view plane at probe-cell scale (`GI_SPACING * 0.5`), with no `R_BOUND` or `VIEW_RES` scaling. I/IX origins are not jittered; they jitter the destination impostor lookup. Do not change Chebyshev visibility while working on jitter.
 
 ## Settled GI decisions and historical boundaries
 
 - The staggered half grid is the only current GI density. Probe origins are anchored at `(c + 0.5) * 2` coarse-relative coordinates plus the half-step horizontal offset on odd layers; do not restore the earlier origin that placed probes on integer boundaries. The accepted full-density direct-grid reference is historical commit `dd108ee`; it is useful for image comparison only, not the shipping layout.
 - Per-probe visibility moments are RG16F 16×8 texels. `GI_VIS_W=16` and `GI_VIS_H=8` are exclusively for the low-density half grid and their 96 MiB footprint. Never combine the full-density grid with 16×8 moments; full-density moments stay 8×4. This restriction is documented in the shader constants and consumers.
-- Chebyshev moment weighting is gated to runtime `TRACE_TYPE == 3` in the radiance lookup and water-fog lookup. DDA/I/IX do not use those incoherent depth moments. Do not add fixed-trace GI specializations: the eager generic update pipeline plus eager Raycast variant are the accepted boot-time arrangement.
+- Chebyshev moment weighting is gated to runtime `TRACE_TYPE == 1` (J-TRACE) or `TRACE_TYPE == 3` (Raycast) in the radiance lookup and water-fog lookup. I/IX do not use those incoherent depth moments. Do not add fixed-trace GI specializations: the eager generic update pipeline plus eager ray-query variant are the accepted boot-time arrangement.
+- The standalone DDA trace mode is removed. DDA traversal remains for the origin cube in hybrid I and for the water-reflection DDA debug toggle; do not restore it as a GI trace mode.
 - The current five-node square-pyramid coordinates are closed-form scalar barycentric weights around the pyramid centroid; the separate gap tetrahedra stay ordinary four-node barycentric. Earlier tensor-product weights, tetrahedral splits of pyramids, mean-value coordinates, quadrant coordinates, and the smooth two-layer slab were rejected experiments, not fallbacks to reintroduce.
 - Facing preference is `max(dot(n, probeDir), 0) + 0.05`. The inverse-square distance weight was removed because the interpolation kernel already carries proximity; do not restore it. The accepted fallback architecture uses fixed per-vertex validity filling before interpolation, with negative coverage marking filled vertices so GI update rays still reject them.
 - Missing-probe neighbors prefer the four axially adjacent horizontal probes first, then the closest remaining valid probe by actual lattice position. This ordering differs between staggered and regular lattices because their physical neighbor distances differ. The current implementation checks the immediate 3×3×3 neighborhood only; the wider radius-2 search was inherited and removed.
@@ -75,10 +76,10 @@ Render a fixed camera with `--headless --trimesh --raycast`, preserve that flat 
 
 To isolate the source of a GI shape, save one output per step:
 
-1. **Pure interpolation baseline:** in `sampleGiBounceInternal`, temporarily use `if (false && g0.a <= 0.0)`, `float normalWeight = 1.0;`, `exactBake = false;`, and `} else if (false && TRACE_TYPE == 3) {`. Do not alter the interpolation weights themselves. Black missing-probe holes are expected and are the point of this baseline; do not fill them.
+1. **Pure interpolation baseline:** in `sampleGiBounceInternal`, temporarily use `if (false && g0.a <= 0.0)`, `float normalWeight = 1.0;`, `exactBake = false;`, and `} else if (false && (TRACE_TYPE == 1 || TRACE_TYPE == 3)) {`. Do not alter the interpolation weights themselves. Black missing-probe holes are expected and are the point of this baseline; do not fill them.
 2. Re-enable invalid-probe validity coverage. Compare plain skipping/renormalization with fixed per-vertex filling; plain skipping can change the interpolation basis and reintroduce angular bands.
 3. Re-enable only the facing `normalWeight`.
-4. Re-enable only `exactBake = TRACE_TYPE == 3`.
+4. Re-enable only `exactBake = TRACE_TYPE == 1 || TRACE_TYPE == 3`.
 5. Re-enable only the Chebyshev visibility-moment multiplier.
 6. Restore full shading (atlas albedo, final direct sun, CSM) only afterward as a separate step.
 

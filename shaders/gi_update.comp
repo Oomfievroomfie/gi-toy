@@ -35,7 +35,7 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 const float MAX_HISTORY = 128.0;
 const float GI_MAX_DIST = 160.0;
 const float SHADOW_MAX_DIST = 300.0;
-// DDA and Raycast use a fixed equal-area quadrature for probe rays. This is
+// Raycast uses a fixed equal-area quadrature for probe rays. This is
 // independent of the 16x8 visibility-moment resolution: those moments are
 // filled by splatting each hit, not by shooting one ray per moment texel.
 const int UNIFORM_PROBE_RAY_COUNT = 32;
@@ -122,14 +122,11 @@ vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
     return vec3(ux, uy, uz);
 }
 
-// Raycast-only sub-probe jitter. The center is already known to be in free
-// space; a candidate displacement is valid only when the segment from the
-// center to it reaches the destination without crossing any geometry. Failed
-// candidates fall back to the center rather than letting a ray start behind
-// a surface.
-vec3 validRaycastProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
-    vec3 j = cellJitter(c, frame, 0x51ED270Bu ^ ray);
-    vec3 candidate = center + (j * 2.0 - 1.0) * (GI_SPACING * 0.75);
+// The center is already known to be in free space; a candidate displacement
+// is valid only when the segment from the center to it reaches the
+// destination without crossing any geometry. Failed candidates fall back to
+// the center rather than letting a ray start behind a surface.
+vec3 validatedProbeOrigin(vec3 center, vec3 candidate) {
     if (any(lessThan(candidate, vec3(0.0)))
         || any(greaterThanEqual(candidate, vec3(u.dims.xyz)))) {
         return center;
@@ -144,6 +141,30 @@ vec3 validRaycastProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
         return center;
     }
     return candidate;
+}
+
+// Raycast's three-dimensional sub-probe origin jitter.
+vec3 validRaycastProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
+    vec3 j = cellJitter(c, frame, 0x51ED270Bu ^ ray);
+    vec3 candidate = center + (j * 2.0 - 1.0) * (GI_SPACING * 0.75);
+    return validatedProbeOrigin(center, candidate);
+}
+
+// J-TRACE uses IX's per-probe, per-frame, per-ray view-plane jitter sequence
+// and tangent axes. The offsets are interpreted at the probe-cell scale, not
+// as a fraction of an impostor view tile or cube bound.
+vec3 validJTraceProbeOrigin(
+    ivec3 c,
+    vec3 center,
+    uint frame,
+    uint ray,
+    int view
+) {
+    vec2 j = probeJitter(c, frame, ray) * 2.0 - 1.0;
+    vec3 candidate = center
+        + (u.view_u[view].xyz * j.x + u.view_v[view].xyz * j.y)
+            * (GI_SPACING * 0.5);
+    return validatedProbeOrigin(center, candidate);
 }
 
 // Lattice coverage is a property of the probe field, not of each shading
@@ -190,28 +211,21 @@ void main() {
     }
     int traceType = TRACE_TYPE;
     vec3 probePos = giProbePosition(c);
-    if (traceType == 1) {
-        if (voxelAt(c) != 0) {
-            fillInvalidProbe(c, probePos);
-            return;
-        }
-    } else {
-        // Non-DDA modes must not consult the DDA voxel grid. A probe inside
-        // solid mesh geometry exits through a back face along an upward ray;
-        // an air probe hits only front faces, or misses to the sky.
-        vec3 classifyDir = vec3(0.0, 1.0, 0.0);
-        Hit classifyHit;
-        if (traceSceneHint(
-            probePos,
-            classifyDir,
-            GI_MAX_DIST,
-            -1,
-            false,
-            classifyHit
-        ) && dot(classifyHit.normal, classifyDir) > 0.0) {
-            fillInvalidProbe(c, probePos);
-            return;
-        }
+    // Probe validity is geometry-derived, not read from the DDA voxel grid.
+    // A probe inside solid mesh geometry exits through a back face along an
+    // upward ray; an air probe hits only front faces, or misses to the sky.
+    vec3 classifyDir = vec3(0.0, 1.0, 0.0);
+    Hit classifyHit;
+    if (traceSceneHint(
+        probePos,
+        classifyDir,
+        GI_MAX_DIST,
+        -1,
+        false,
+        classifyHit
+    ) && dot(classifyHit.normal, classifyDir) > 0.0) {
+        fillInvalidProbe(c, probePos);
+        return;
     }
     vec4 o0 = imageLoad(gi0, c);
     if (o0.a >= MAX_HISTORY) {
@@ -248,11 +262,11 @@ void main() {
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
-    // I/IX shoot along the orthographic impostor view directions so every
-    // crossed cube has an exactly matching view. DDA and Raycast use 32
+    // I, IX and J-TRACE shoot along the active orthographic view directions,
+    // weighted by their spherical Voronoi solid angles. Raycast uses 32
     // equal-weight Fibonacci-sphere directions so all probes are sampled
     // isotropically, then splat hits into the visibility moment bins.
-    bool uniformReference = traceType == 1 || traceType == 3;
+    bool uniformReference = traceType == 3;
     int visRayCount = UNIFORM_PROBE_RAY_COUNT;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
@@ -275,12 +289,23 @@ void main() {
             dir = -view_dir;
             weight = u.view_n[r].w; // spherical Voronoi solid angle
             viewHint = r;
-            // Jitter the destination impostor lookup by up to half a texel
-            // instead of moving the source origin. The trace radius is
-            // normalized to [-1, 1], so one texel is 2 / VIEW_RES and half
-            // a texel is 1 / VIEW_RES.
-            destJitter =
-                (probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0) / float(VIEW_RES);
+            if (traceType == 1) {
+                rayOrigin = validJTraceProbeOrigin(
+                    c,
+                    probePos,
+                    pc.frame,
+                    uint(r),
+                    r
+                );
+            } else {
+                // Jitter the destination impostor lookup by up to half a
+                // texel instead of moving the source origin. The trace radius
+                // is normalized to [-1, 1], so one texel is 2 / VIEW_RES and
+                // half a texel is 1 / VIEW_RES.
+                destJitter =
+                    (probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0)
+                        / float(VIEW_RES);
+            }
         }
         Hit h;
         vec3 radiance;
@@ -298,7 +323,8 @@ void main() {
         // A back face is not a sunlit surface: never add direct sunlight or a
         // visibility-depth sample there. Its indirect bounce radiance is still
         // valid transport and fills occluded canopy gaps without wall leakage.
-        bool rejectedBackface = rayHit && traceType == 3 && h.backface;
+        bool rejectedBackface =
+            rayHit && (traceType == 1 || traceType == 3) && h.backface;
         if (!rejectedBackface) acceptedRays++;
         if (!rayHit) {
             radiance = skyRadiance(dir);

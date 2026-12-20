@@ -31,7 +31,7 @@ HEADLESS OPTIONS:
   --impostor-debug          Billboards showing each metacube's selected impostor view (debug view)
   --impostor-lit-debug      Billboards with impostor normals and current sun-shadow mode
   --impostor-trace-debug    Fullscreen water-style non-aligned impostor/GI trace debug view
-  --dda-debug               GI trace type DDA: pure voxel tracing for GI rays
+  --j-trace                 GI trace type J-TRACE: jittered hardware raytracing over the opaque world mesh
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
   --raycast                 GI trace type Raycast: hardware ray queries over the opaque world mesh
   --csm                     Enable cascaded shadow maps for direct-sun shadows
@@ -54,7 +54,7 @@ WINDOW CONTROLS:
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug -> impostor trace debug
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
-  B                   Cycle GI trace type: DDA -> I (hybrid) -> IX (all impostor), clears GI history
+  B                   Cycle GI trace type: J-TRACE -> Raycast -> I (hybrid) -> IX, clears GI history
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Toggle cascaded shadow maps for direct sun
   T                   Toggle water reflections: GI probe field <-> brute-force DDA debug
@@ -189,8 +189,8 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 billboard_mode = vk::BillboardMode::ImpostorTrace;
                 saw_headless_only_option = true;
             }
-            "--dda-debug" => {
-                trace_mode = vk::TraceMode::Dda;
+            "--j-trace" => {
+                trace_mode = vk::TraceMode::JTrace;
                 saw_headless_only_option = true;
             }
             "--csm" => {
@@ -255,7 +255,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     } else {
         if saw_headless_only_option {
             return Err(
-                "options such as --out/--frames/--camera/--gi-off/--impostor-debug/--dda-debug are only valid with --headless"
+                "options such as --out/--frames/--camera/--gi-off/--impostor-debug/--j-trace are only valid with --headless"
                     .to_string(),
             );
         }
@@ -284,13 +284,13 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     };
     renderer.set_lighting_mode(mode);
     renderer.set_billboard_mode(opts.billboard_mode);
-    if opts.trace_mode == vk::TraceMode::Raycast && !renderer.ray_query_supported() {
+    if opts.trace_mode.uses_ray_query() && !renderer.ray_query_supported() {
         return Err(
-            "this GPU/driver does not support VK_KHR_ray_query; the Raycast GI mode is unavailable"
+            "this GPU/driver does not support VK_KHR_ray_query; the J-TRACE and Raycast GI modes are unavailable"
                 .to_string(),
         );
     }
-    let effective_trace = if opts.trimesh && opts.trace_mode != vk::TraceMode::Raycast {
+    let effective_trace = if opts.trimesh && !opts.trace_mode.uses_ray_query() {
         vk::TraceMode::ImpostorAll
     } else {
         opts.trace_mode
@@ -345,7 +345,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         "tilted 34 impostor views"
     });
     if opts.trimesh {
-        modes.push(if effective_trace == vk::TraceMode::Raycast {
+        modes.push(if effective_trace.uses_ray_query() {
             "procedural trimesh scene (hardware raycast tracing)"
         } else {
             "procedural trimesh scene (IX all-impostor tracing)"
@@ -353,7 +353,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     }
     if effective_trace != vk::TraceMode::Hybrid {
         modes.push(match effective_trace {
-            vk::TraceMode::Dda => "trace DDA",
+            vk::TraceMode::JTrace => "trace J-TRACE (jittered hardware ray query)",
             vk::TraceMode::ImpostorAll => "trace IX (all impostor)",
             vk::TraceMode::Hybrid => "trace I (hybrid)",
             vk::TraceMode::Raycast => "trace Raycast (hardware ray query)",
