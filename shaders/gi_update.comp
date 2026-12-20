@@ -122,11 +122,14 @@ vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
     return vec3(ux, uy, uz);
 }
 
-// The center is already known to be in free space; a candidate displacement
-// is valid only when the segment from the center to it reaches the
-// destination without crossing any geometry. Failed candidates fall back to
-// the center rather than letting a ray start behind a surface.
-vec3 validatedProbeOrigin(vec3 center, vec3 candidate) {
+// Raycast's three-dimensional sub-probe origin jitter. The center is already
+// known to be in free space; a candidate displacement is valid only when the
+// segment from the center to it reaches the destination without crossing any
+// geometry. Failed candidates fall back to the center rather than letting a
+// ray start behind a surface.
+vec3 validRaycastProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
+    vec3 j = cellJitter(c, frame, 0x51ED270Bu ^ ray);
+    vec3 candidate = center + (j * 2.0 - 1.0) * (GI_SPACING * 0.75);
     if (any(lessThan(candidate, vec3(0.0)))
         || any(greaterThanEqual(candidate, vec3(u.dims.xyz)))) {
         return center;
@@ -141,30 +144,6 @@ vec3 validatedProbeOrigin(vec3 center, vec3 candidate) {
         return center;
     }
     return candidate;
-}
-
-// Raycast's three-dimensional sub-probe origin jitter.
-vec3 validRaycastProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
-    vec3 j = cellJitter(c, frame, 0x51ED270Bu ^ ray);
-    vec3 candidate = center + (j * 2.0 - 1.0) * (GI_SPACING * 0.75);
-    return validatedProbeOrigin(center, candidate);
-}
-
-// J-TRACE uses IX's per-probe, per-frame, per-ray view-plane jitter sequence
-// and tangent axes. The offsets are interpreted at the probe-cell scale, not
-// as a fraction of an impostor view tile or cube bound.
-vec3 validJTraceProbeOrigin(
-    ivec3 c,
-    vec3 center,
-    uint frame,
-    uint ray,
-    int view
-) {
-    vec2 j = probeJitter(c, frame, ray) * 2.0 - 1.0;
-    vec3 candidate = center
-        + (u.view_u[view].xyz * j.x + u.view_v[view].xyz * j.y)
-            * (GI_SPACING * 0.5);
-    return validatedProbeOrigin(center, candidate);
 }
 
 // Lattice coverage is a property of the probe field, not of each shading
@@ -289,22 +268,20 @@ void main() {
             dir = -view_dir;
             weight = u.view_n[r].w; // spherical Voronoi solid angle
             viewHint = r;
+            // IX's destination-lookup jitter is a per-ray, view-plane sample
+            // offset. J-TRACE applies the same normalized offset to the ray
+            // direction; there is no impostor radius or tile size in it.
+            vec2 jitter =
+                (probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0)
+                    / float(VIEW_RES);
             if (traceType == 1) {
-                rayOrigin = validJTraceProbeOrigin(
-                    c,
-                    probePos,
-                    pc.frame,
-                    uint(r),
-                    r
+                dir = normalize(
+                    dir
+                        + u.view_u[r].xyz * jitter.x
+                        + u.view_v[r].xyz * jitter.y
                 );
             } else {
-                // Jitter the destination impostor lookup by up to half a
-                // texel instead of moving the source origin. The trace radius
-                // is normalized to [-1, 1], so one texel is 2 / VIEW_RES and
-                // half a texel is 1 / VIEW_RES.
-                destJitter =
-                    (probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0)
-                        / float(VIEW_RES);
+                destJitter = jitter;
             }
         }
         Hit h;

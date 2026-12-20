@@ -14,7 +14,7 @@ The current GI grid is the half-density staggered grid: 64 × 24 × 64 probes, a
 
 GI is progressively accumulated over a fixed 16-sweep budget. The main render thread submits graphics work and GI progress is scheduled on the compute-only queue family when available; shared buffers are created for both families. Do not add blocking render waits or collapse this scheduling back onto the graphics queue.
 
-GI origin jitter is validated: a candidate must remain in bounds and the whole segment from the known-air probe center to it must be unobstructed; otherwise it falls back to the center. Raycast uses deterministic per-ray 3D sub-probe origin jitter. J-TRACE uses IX's per-probe/per-frame/per-ray `probeJitter` values and view tangent axes to offset the actual ray origin in the view plane at probe-cell scale (`GI_SPACING * 0.5`), with no `R_BOUND` or `VIEW_RES` scaling. I/IX origins are not jittered; they jitter the destination impostor lookup. Do not change Chebyshev visibility while working on jitter.
+GI origin jitter is validated: a candidate must remain in bounds and the whole segment from the known-air probe center to it must be unobstructed; otherwise it falls back to the center. Raycast uses deterministic per-ray 3D sub-probe origin jitter. J-TRACE keeps the ray centered on the probe and jitters its direction in the view tangent plane, using the same per-probe/per-frame/per-ray `probeJitter` values and normalized offsets as IX's destination-lookup jitter. It has no impostor radius or tile-size world-space scaling, and no origin validation. I/IX origins are not jittered; they jitter the destination impostor lookup. Do not change Chebyshev visibility while working on jitter.
 
 ## Settled GI decisions and historical boundaries
 
