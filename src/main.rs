@@ -370,18 +370,32 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     println!("headless: initialization in {:.2?}", initialization);
     let start = Instant::now();
     let mut convergence_reported = false;
+    let mut steady_total = std::time::Duration::ZERO;
+    let mut steady_frames = 0u32;
     for frame in 0..opts.frames {
         if frame + 1 == opts.frames {
             renderer.request_screenshot(opts.out.clone());
         }
+        let tick_start = Instant::now();
         renderer.render(eye, yaw, pitch)?;
+        let tick_time = tick_start.elapsed();
         if renderer.gi_converged() && !convergence_reported {
             convergence_reported = true;
             println!(
                 "headless: GI convergence reached in {:.3?}",
                 initialization_start.elapsed()
             );
+        } else if renderer.gi_converged() && frame + 1 < opts.frames {
+            steady_total += tick_time;
+            steady_frames += 1;
         }
+    }
+    if steady_frames > 0 {
+        println!(
+            "headless: post-convergence frame average {:.3} ms over {} frames",
+            steady_total.as_secs_f64() * 1000.0 / steady_frames as f64,
+            steady_frames
+        );
     }
     println!("headless: done in {:.2?}", start.elapsed());
     Ok(())
