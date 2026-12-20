@@ -16,6 +16,19 @@ GI is progressively accumulated over a fixed 16-sweep budget. The main render th
 
 Raycast GI rays use deterministic per-ray sub-probe origin jitter. A candidate must remain in bounds and the whole segment from the known-air probe center to it must be unobstructed; otherwise it falls back to the center. DDA/I/IX origins are not jittered. Do not change Chebyshev visibility while working on jitter.
 
+## Settled GI decisions and historical boundaries
+
+- The staggered half grid is the only current GI density. Probe origins are anchored at `(c + 0.5) * 2` coarse-relative coordinates plus the half-step horizontal offset on odd layers; do not restore the earlier origin that placed probes on integer boundaries. The accepted full-density direct-grid reference is historical commit `dd108ee`; it is useful for image comparison only, not the shipping layout.
+- Per-probe visibility moments are RG16F 16×8 texels. `GI_VIS_W=16` and `GI_VIS_H=8` are exclusively for the low-density half grid and their 96 MiB footprint. Never combine the full-density grid with 16×8 moments; full-density moments stay 8×4. This restriction is documented in the shader constants and consumers.
+- Chebyshev moment weighting is gated to runtime `TRACE_TYPE == 3` in the radiance lookup and water-fog lookup. DDA/I/IX do not use those incoherent depth moments. Do not add fixed-trace GI specializations: the eager generic update pipeline plus eager Raycast variant are the accepted boot-time arrangement.
+- The current five-node square-pyramid coordinates are closed-form scalar barycentric weights around the pyramid centroid; the separate gap tetrahedra stay ordinary four-node barycentric. Earlier tensor-product weights, tetrahedral splits of pyramids, mean-value coordinates, quadrant coordinates, and the smooth two-layer slab were rejected experiments, not fallbacks to reintroduce.
+- Facing preference is `max(dot(n, probeDir), 0) + 0.05`. The inverse-square distance weight was removed because the interpolation kernel already carries proximity; do not restore it. The accepted fallback architecture uses fixed per-vertex validity filling before interpolation, with negative coverage marking filled vertices so GI update rays still reject them.
+- Missing-probe neighbors prefer the four axially adjacent horizontal probes first, then the closest remaining valid probe by actual lattice position. This ordering differs between staggered and regular lattices because their physical neighbor distances differ. The current implementation checks the immediate 3×3×3 neighborhood only; the wider radius-2 search was inherited and removed.
+- GI progress runs on the compute-only queue family, driven by main-thread permits with an in-flight fence and no independent worker thread or generation/permit handshake. Shared buffers/images use concurrent sharing when the graphics and GI families differ. The older same-family and worker measurements are obsolete; do not undo this scheduling to chase old timings.
+- The fixed 16-sweep budget is intentional. Do not make convergence use extra sweeps, lazy pipelines, or special diagnostic-only shader variants to hide a cost.
+
+Useful historical measurements, not repeated-benchmark targets: the accepted full-density reference was roughly 1.8 ms post-convergence and about 12.5 s to converge in the old benchmark; staggered half grid cut probe count and post tick time. After the compute-only queue fix, a 2500-frame Raycast trial measured about 3.37 ms active frames and 13.26 s convergence. Cold pipeline creation had been reduced from about 30 s to 7.5 s by rolling loops and restoring eager generic update pipelines. The barycentric candidate's measured baseline in the same session was about 10.8–11.4 s initialization versus the untouched `9dd07b8` reference at 11.41 s; use fresh cold measurements each time, not these numbers as a substitute.
+
 ## Build and run
 
 From the repository root on Windows:
@@ -40,9 +53,11 @@ Other regression cameras include door `70.64,21.13,82.01,-1.978,0.372`, thick fo
 
 - **IMPORTANT: Do not search for unrelated information, and do not leave the project directory.** Work from the repository and the context already available in it.
 - Keep fixes focused; do not mix diagnostic edits or unrelated cleanup into a candidate. Preserve experiments as commits and keep generated renders/output binaries under untracked `target/` or `renders/`. Never delete `.cargo-home`.
+- Commit every completed experiment and deliverable immediately. Do not leave finished source or instruction changes uncommitted, and do not commit generated renders. Commit messages and committed text must contain no profanity.
 - Use the in-code timers (`headless: initialization`, `GI convergence reached`, `convergence-active`, `post-convergence`, `headless: done`); wall-clock timing outside the program is not useful. Do not repeat benchmark trials hoping for a favorable sample.
 - Read shader changes against `git diff` before judging them. Track every temporary diagnostic switch and restore it before shipping. Do not revert a candidate merely because the user rejects an explanation of an experiment; discard only the specific invalid experiment.
 - Shader code size and constant-bound loops strongly affect cold pipeline compilation. After changing `common.glsl`, check the cold-boot gate below before calling the work finished.
+- Do not add todo lists, overengineer, or repeat benchmark trials. Questions from the user are real questions: answer them directly and do not treat them as implicit change requests.
 
 ## GI indirect-lighting diagnostics
 
