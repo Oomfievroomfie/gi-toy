@@ -1252,6 +1252,9 @@ struct PathGbuffer {
     reflection_surface_image: vk::Image,
     reflection_surface_memory: vk::DeviceMemory,
     reflection_surface_view: vk::ImageView,
+    fog_image: vk::Image,
+    fog_memory: vk::DeviceMemory,
+    fog_view: vk::ImageView,
     depth_image: vk::Image,
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
@@ -1273,6 +1276,8 @@ struct PathHandles {
     reflection_filtered_view: vk::ImageView,
     reflection_surface_image: vk::Image,
     reflection_surface_view: vk::ImageView,
+    fog_image: vk::Image,
+    fog_view: vk::ImageView,
     depth_view: vk::ImageView,
 }
 
@@ -1293,6 +1298,8 @@ impl PathGbuffer {
             reflection_filtered_view: self.reflection_filtered_view,
             reflection_surface_image: self.reflection_surface_image,
             reflection_surface_view: self.reflection_surface_view,
+            fog_image: self.fog_image,
+            fog_view: self.fog_view,
             depth_view: self.depth_view,
         }
     }
@@ -1351,6 +1358,7 @@ unsafe fn create_path_gbuffer(
         reflection_surface_memory,
         reflection_surface_view,
     ) = create_path_color_image(core, extent)?;
+    let (fog_image, fog_memory, fog_view) = create_path_color_image(core, extent)?;
     let (depth_image, depth_memory) = core.create_image(
         vk::ImageType::TYPE_2D,
         DEPTH_FORMAT,
@@ -1376,6 +1384,7 @@ unsafe fn create_path_gbuffer(
             reflection_raw_image,
             reflection_filtered_image,
             reflection_surface_image,
+            fog_image,
         ] {
             barrier_image(
                 device,
@@ -1425,6 +1434,9 @@ unsafe fn create_path_gbuffer(
         reflection_surface_image,
         reflection_surface_memory,
         reflection_surface_view,
+        fog_image,
+        fog_memory,
+        fog_view,
         depth_image,
         depth_memory,
         depth_view,
@@ -1459,6 +1471,7 @@ unsafe fn destroy_path_gbuffer(core: &VkCore, path: &PathGbuffer) {
             path.reflection_surface_memory,
             path.reflection_surface_view,
         ),
+        (path.fog_image, path.fog_memory, path.fog_view),
     ] {
         core.device.destroy_image_view(view, None);
         core.device.destroy_image(image, None);
@@ -3891,6 +3904,8 @@ struct GraphicsResources {
     path_blur_pipeline: Option<vk::Pipeline>,
     /// Surface-aware filter for the quarter-resolution reflection buffer.
     path_reflection_blur_pipeline: Option<vk::Pipeline>,
+    /// Quarter-resolution, locally path-traced water-fog in-scatter.
+    path_fog_pipeline: Option<vk::Pipeline>,
     /// Rasterized impostor billboards (debug view).
     billboard_pipeline: vk::Pipeline,
     billboard_pipeline_unlit: vk::Pipeline,
@@ -4126,6 +4141,25 @@ unsafe fn create_graphics_resources(
                     env!("OUT_DIR"),
                     "/path_blur_reflection_frag.spv"
                 )),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &[HDR_SCENE_FORMAT],
+                depth_format: vk::Format::UNDEFINED,
+                depth_test: false,
+                blend: false,
+                cull_mode: vk::CullModeFlags::NONE,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
+    let path_fog_pipeline = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/path_fog_ray.spv")),
                 vertex_bindings: &[],
                 vertex_attributes: &[],
                 color_formats: &[HDR_SCENE_FORMAT],
@@ -4547,6 +4581,7 @@ unsafe fn create_graphics_resources(
         world_path_reflection_pipeline_ray,
         path_blur_pipeline,
         path_reflection_blur_pipeline,
+        path_fog_pipeline,
         billboard_pipeline,
         billboard_pipeline_unlit,
         billboard_pipeline_ray,
@@ -4613,6 +4648,11 @@ unsafe fn create_gfx_set_layout(
             frag,
         ));
     }
+    bindings.push(binding(
+        29,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        frag,
+    ));
     bindings.push(binding(
         15,
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -4897,6 +4937,7 @@ unsafe fn write_target_gfx_descriptors(
     path_reflection_filtered_view: vk::ImageView,
     path_reflection_raw_view: vk::ImageView,
     path_reflection_surface_view: vk::ImageView,
+    path_fog_view: vk::ImageView,
 ) {
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
         for front in 0..2 {
@@ -4981,6 +5022,14 @@ unsafe fn write_target_gfx_descriptors(
                 linear_sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
+            write_sampler_descriptor(
+                device,
+                set,
+                29,
+                path_fog_view,
+                linear_sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
         }
     }
 }
@@ -5038,6 +5087,7 @@ unsafe fn create_render_assets(
         path.reflection_filtered_view,
         path.reflection_raw_view,
         path.reflection_surface_view,
+        path.fog_view,
     );
     let gi_mib = (2.0 * 8.0 * GI_WX as f64 * GI_WY as f64 * GI_WZ as f64 * 8.0) / (1024.0 * 1024.0);
     let vis_mib = (2.0
@@ -7079,6 +7129,82 @@ impl Renderer {
             vk::AccessFlags2::SHADER_READ,
         );
 
+        if billboard_mode == BillboardMode::Normal
+            && self.gi_enabled
+            && self.trace_mode == TraceMode::PathTrace
+        {
+            let fog_area = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: path.width,
+                    height: path.height,
+                },
+            };
+            let fog_viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: path.width as f32,
+                height: path.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let fog_clear = vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+            };
+            let fog_color_attachments = [vk::RenderingAttachmentInfo::default()
+                .image_view(path.fog_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(fog_clear)];
+            let fog_rendering_info = vk::RenderingInfo::default()
+                .render_area(fog_area)
+                .layer_count(1)
+                .color_attachments(&fog_color_attachments);
+            barrier_image(
+                dev,
+                cb,
+                path.fog_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+            dev.cmd_begin_rendering(cb, &fog_rendering_info);
+            dev.cmd_set_viewport(cb, 0, &[fog_viewport]);
+            dev.cmd_set_scissor(cb, 0, &[fog_area]);
+            if let Some(fog_pipeline) = self.gfx.path_fog_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, fog_pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gfx.pipeline_layout,
+                    0,
+                    &[gfx_set],
+                    &[],
+                );
+                dev.cmd_draw(cb, 3, 1, 0, 0);
+            }
+            dev.cmd_end_rendering(cb);
+            barrier_image(
+                dev,
+                cb,
+                path.fog_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+        }
+
         let final_color_attachments = [vk::RenderingAttachmentInfo::default()
             .image_view(color_view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -7186,6 +7312,7 @@ impl Renderer {
             new_swapchain.path.reflection_filtered_view,
             new_swapchain.path.reflection_raw_view,
             new_swapchain.path.reflection_surface_view,
+            new_swapchain.path.fog_view,
         );
         self.swapchain = Some(new_swapchain);
         self.swapchain_dirty = false;
@@ -7854,6 +7981,9 @@ impl Drop for Renderer {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.path_reflection_blur_pipeline {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline) = self.gfx.path_fog_pipeline {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.billboard_pipeline_ray {

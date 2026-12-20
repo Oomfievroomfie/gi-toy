@@ -291,4 +291,20 @@ fn main() {
     if !status.success() {
         panic!("glslc failed to compile ray-query reflection path variant");
     }
+    let input = shader_dir.join("path_fog.frag");
+    let status = Command::new(&glslc)
+        .arg("--target-env=vulkan1.3")
+        .arg("-O")
+        .arg("-DRAY_QUERY=1")
+        .arg("-DFIXED_TRACE_TYPE=4")
+        .arg("-I")
+        .arg(&shader_dir)
+        .arg(&input)
+        .arg("-o")
+        .arg(out_dir.join("path_fog_ray.spv"))
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+    if !status.success() {
+        panic!("glslc failed to compile ray-query PATH fog variant");
+    }
 }

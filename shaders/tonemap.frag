@@ -29,6 +29,7 @@ layout(set = 0, binding = 15) uniform sampler2D u_world_depth;
 layout(set = 0, binding = 16) uniform sampler2D u_water_depth;
 layout(set = 0, binding = 21) uniform sampler2D u_path_gi;
 layout(set = 0, binding = 28) uniform sampler2D u_path_reflection;
+layout(set = 0, binding = 29) uniform sampler2D u_path_fog;
 
 layout(location = 0) out vec4 out_color;
 
@@ -193,6 +194,21 @@ void waterFogMarch(vec3 start, vec3 dir, float dist, out float transmit, out vec
     }
 }
 
+vec4 samplePathFog() {
+    vec2 uv = gl_FragCoord.xy / vec2(float(u.dims.w), u.water_params.w);
+    vec2 texel = 1.0 / vec2(textureSize(u_path_fog, 0));
+    vec4 sum = vec4(0.0);
+    float weightSum = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float weight = float((dx == 0 ? 2 : 1) * (dy == 0 ? 2 : 1));
+            sum += texture(u_path_fog, uv + vec2(dx, dy) * texel) * weight;
+            weightSum += weight;
+        }
+    }
+    return sum / weightSum;
+}
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     vec3 world = texelFetch(u_world_color, px, 0).rgb;
@@ -211,6 +227,8 @@ void main() {
         float waterDist = texelFetch(u_water_depth, px, 0).r;
         bool hasWater = waterNormal.a > 0.5 && waterDist > 0.0;
         float exposure = u.gi_params.x;
+        bool pathFog = TRACE_TYPE == 4
+            && LIGHTING_MODE > 0.5 && LIGHTING_MODE < 1.5;
 
         vec3 waterPremul = vec3(0.0);
         float waterAlpha = 0.0;
@@ -262,7 +280,7 @@ void main() {
                     rh
                 );
             if (hit) {
-                if (TRACE_TYPE == 4 && gi_enabled) {
+                if (pathFog) {
                     vec2 reflectionUV = gl_FragCoord.xy
                         / vec2(float(u.dims.w), u.water_params.w);
                     reflection = shadeReflectedHit(
@@ -311,12 +329,28 @@ void main() {
                 vec3 combined = waterPremul + (1.0 - waterAlpha) * world;
                 float transmit;
                 vec3 inScatter;
-                waterFogMarch(u.camera_pos.xyz, rayDir, waterDist, transmit, inScatter);
+                if (pathFog) {
+                    vec4 fog = samplePathFog();
+                    transmit = fog.a;
+                    inScatter = fog.rgb;
+                } else {
+                    waterFogMarch(
+                        u.camera_pos.xyz, rayDir, waterDist, transmit, inScatter
+                    );
+                }
                 col = inScatter + combined * transmit;
             } else {
                 float transmit;
                 vec3 inScatter;
-                waterFogMarch(u.camera_pos.xyz, rayDir, worldDist, transmit, inScatter);
+                if (pathFog) {
+                    vec4 fog = samplePathFog();
+                    transmit = fog.a;
+                    inScatter = fog.rgb;
+                } else {
+                    waterFogMarch(
+                        u.camera_pos.xyz, rayDir, worldDist, transmit, inScatter
+                    );
+                }
                 col = inScatter + world * transmit;
             }
         } else if (hasWater) {
@@ -324,7 +358,13 @@ void main() {
             vec3 surfacePoint = u.camera_pos.xyz + rayDir * waterDist;
             float transmit;
             vec3 inScatter;
-            waterFogMarch(surfacePoint, rayDir, path, transmit, inScatter);
+            if (pathFog) {
+                vec4 fog = samplePathFog();
+                transmit = fog.a;
+                inScatter = fog.rgb;
+            } else {
+                waterFogMarch(surfacePoint, rayDir, path, transmit, inScatter);
+            }
             vec3 fogged = inScatter + world * transmit;
             col = waterPremul + (1.0 - waterAlpha) * fogged;
         }
