@@ -274,7 +274,9 @@ fn run_window(trimesh: bool) {
 }
 
 fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
+    let initialization_start = Instant::now();
     let mut renderer = vk::Renderer::new_headless(opts.width, opts.height, opts.trimesh)?;
+    let initialization = initialization_start.elapsed();
     let mode = if opts.gi {
         vk::LightingMode::Gi
     } else {
@@ -365,12 +367,21 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         modes.join(", "),
         opts.out.display()
     );
+    println!("headless: initialization in {:.2?}", initialization);
     let start = Instant::now();
+    let mut convergence_reported = false;
     for frame in 0..opts.frames {
         if frame + 1 == opts.frames {
             renderer.request_screenshot(opts.out.clone());
         }
         renderer.render(eye, yaw, pitch)?;
+        if renderer.gi_converged() && !convergence_reported {
+            convergence_reported = true;
+            println!(
+                "headless: GI convergence reached in {:.3?}",
+                initialization_start.elapsed()
+            );
+        }
     }
     println!("headless: done in {:.2?}", start.elapsed());
     Ok(())

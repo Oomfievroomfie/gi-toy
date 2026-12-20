@@ -5178,6 +5178,11 @@ impl Renderer {
         }
     }
 
+    /// Whether the staged GI solve has completed its fixed sweep budget.
+    pub fn gi_converged(&self) -> bool {
+        self.gi_converged
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if self.headless.is_some() {
             return;
