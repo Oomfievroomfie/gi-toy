@@ -407,6 +407,7 @@ struct VkCore {
     swapchain_loader: Option<khr::swapchain::Device>,
     queue_family: u32,
     queue: vk::Queue,
+    gi_queue_family: u32,
     gi_queue: vk::Queue,
     command_pool: vk::CommandPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -597,19 +598,37 @@ impl VkCore {
                 features2 = features2.push_next(&mut bda_features);
             }
 
-            let family_queue_count = instance
-                .get_physical_device_queue_family_properties(physical_device)
-                [queue_family as usize]
-                .queue_count;
-            let has_progress_queue = family_queue_count >= 2;
-            let queue_priorities = if has_progress_queue {
-                [1.0f32, 1.0f32]
-            } else {
-                [1.0f32, 0.0f32]
-            };
-            let queue_info = [vk::DeviceQueueCreateInfo::default()
+            let all_queue_families =
+                instance.get_physical_device_queue_family_properties(physical_device);
+            let family_queue_count = all_queue_families[queue_family as usize].queue_count;
+            let compute_only_family = all_queue_families
+                .iter()
+                .enumerate()
+                .find_map(|(i, q)| {
+                    (i as u32 != queue_family
+                        && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                        && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                        && q.queue_count > 0)
+                        .then_some(i as u32)
+                });
+            let has_progress_queue =
+                compute_only_family.is_some() || family_queue_count >= 2;
+            let graphics_priorities = [1.0f32, 1.0f32];
+            let gi_priorities = [1.0f32];
+            let mut queue_info = vec![vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
-                .queue_priorities(&queue_priorities[..family_queue_count.min(2) as usize])];
+                .queue_priorities(if compute_only_family.is_some() {
+                    &graphics_priorities[..1]
+                } else {
+                    &graphics_priorities[..family_queue_count.min(2) as usize]
+                })];
+            if let Some(compute_family) = compute_only_family {
+                queue_info.push(
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(compute_family)
+                        .queue_priorities(&gi_priorities),
+                );
+            }
             let mut device_extension_names: Vec<*const std::os::raw::c_char> = Vec::new();
             if surface.is_some() {
                 device_extension_names.push(khr::swapchain::NAME.as_ptr());
@@ -634,9 +653,10 @@ impl VkCore {
                 None
             };
             let queue = device.get_device_queue(queue_family, 0);
+            let gi_queue_family = compute_only_family.unwrap_or(queue_family);
             let gi_queue = device.get_device_queue(
-                queue_family,
-                if has_progress_queue { 1 } else { 0 },
+                gi_queue_family,
+                if compute_only_family.is_some() { 0 } else if has_progress_queue { 1 } else { 0 },
             );
             let mem_props = instance.get_physical_device_memory_properties(physical_device);
 
@@ -673,6 +693,7 @@ impl VkCore {
                 swapchain_loader,
                 queue_family,
                 queue,
+                gi_queue_family,
                 gi_queue,
                 command_pool,
                 mem_props,
@@ -709,10 +730,19 @@ impl VkCore {
         usage: vk::BufferUsageFlags,
         properties: vk::MemoryPropertyFlags,
     ) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
-        let info = vk::BufferCreateInfo::default()
+        let families = [self.queue_family, self.gi_queue_family];
+        let concurrent = self.queue_family != self.gi_queue_family;
+        let mut info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            .sharing_mode(if concurrent {
+                vk::SharingMode::CONCURRENT
+            } else {
+                vk::SharingMode::EXCLUSIVE
+            });
+        if concurrent {
+            info = info.queue_family_indices(&families);
+        }
         let buffer = vk_try!(self.device.create_buffer(&info, None), "create buffer");
         let req = self.device.get_buffer_memory_requirements(buffer);
         let memory_type = self.find_memory_type(req.memory_type_bits, properties)?;
@@ -743,7 +773,9 @@ impl VkCore {
         tiling: vk::ImageTiling,
         properties: vk::MemoryPropertyFlags,
     ) -> Result<(vk::Image, vk::DeviceMemory), String> {
-        let info = vk::ImageCreateInfo::default()
+        let families = [self.queue_family, self.gi_queue_family];
+        let concurrent = self.queue_family != self.gi_queue_family;
+        let mut info = vk::ImageCreateInfo::default()
             .image_type(image_type)
             .format(format)
             .extent(extent)
@@ -752,8 +784,15 @@ impl VkCore {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(tiling)
             .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .sharing_mode(if concurrent {
+                vk::SharingMode::CONCURRENT
+            } else {
+                vk::SharingMode::EXCLUSIVE
+            })
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if concurrent {
+            info = info.queue_family_indices(&families);
+        }
         let image = vk_try!(self.device.create_image(&info, None), "create image");
         let req = self.device.get_image_memory_requirements(image);
         let memory_type = self.find_memory_type(req.memory_type_bits, properties)?;
@@ -3258,11 +3297,11 @@ unsafe fn create_gi_resources(
     let progress_command_pool = vk_try!(
         core.device.create_command_pool(
             &vk::CommandPoolCreateInfo::default()
-                .queue_family_index(core.queue_family)
+                .queue_family_index(core.gi_queue_family)
                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
             None
         ),
-        "create GI progress command pool"
+        "create GI compute-family command pool"
     );
     let progress_command_buffer = vk_try!(
         core.device.allocate_command_buffers(
@@ -4976,6 +5015,7 @@ struct GiWorkerState {
     ready_epoch: u64,
     ready_converged: bool,
     consumed_generation: u64,
+    tick_permit: bool,
     stop: bool,
 }
 
@@ -5195,6 +5235,7 @@ unsafe fn gi_worker_main(h: GiWorkerHandles) {
                 s.ready_front = 0;
                 s.ready_epoch = epoch;
                 s.ready_converged = false;
+                s.tick_permit = false;
             }
             shared.changed.notify_all();
             continue;
@@ -5214,12 +5255,16 @@ unsafe fn gi_worker_main(h: GiWorkerHandles) {
         }
         {
             let mut s = shared.state.lock().unwrap();
-            while !s.stop && s.epoch == local_epoch && s.consumed_generation < published_generation {
+            while !s.stop
+                && s.epoch == local_epoch
+                && (s.consumed_generation < published_generation || !s.tick_permit)
+            {
                 s = shared.changed.wait(s).unwrap();
             }
             if s.stop || s.epoch != local_epoch {
                 continue;
             }
+            s.tick_permit = false;
         }
         let ubo = shared.state.lock().unwrap().ubo;
         let sweep_end = match gi_worker_record_tick(&h, front, trace_mode, slice, frame, ubo) {
@@ -5406,6 +5451,7 @@ impl Renderer {
                         ready_epoch: 0,
                         ready_converged: false,
                         consumed_generation: 0,
+                        tick_permit: false,
                         stop: false,
                     }),
                     changed: std::sync::Condvar::new(),
@@ -5597,6 +5643,7 @@ impl Renderer {
                         ready_epoch: 0,
                         ready_converged: false,
                         consumed_generation: 0,
+                        tick_permit: false,
                         stop: false,
                     }),
                     changed: std::sync::Condvar::new(),
@@ -5721,6 +5768,14 @@ impl Renderer {
             }
             self.gi_wait_generation = s.ready_generation;
             self.gi_seen_ready_generation = s.ready_generation;
+        }
+        if self.gi_enabled
+            && self.gi_field_ready
+            && !self.gi_converged
+            && s.cleared_epoch == self.gi_epoch
+        {
+            s.tick_permit = true;
+            self.gi_shared.changed.notify_all();
         }
         let _ = frame_slot;
         Ok(())
