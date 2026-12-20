@@ -298,8 +298,22 @@ impl SceneUbo {
         // One scalar after palette selection: darken the whole sky dome to
         // keep the sky's integrated daylight energy below the sun's.
         let sky_scale = 0.85;
-        // At this exposure the displayed zenith is about 60% HSV saturation.
-        ubo.sky_zenith = [0.072 * sky_scale, 0.211 * sky_scale, 0.9 * sky_scale, 0.0];
+        // The zenith palette entry is an sRGB color with 60% HSV saturation;
+        // the lighting UBO stores linear radiance.
+        let zenith_srgb = [0.36_f32, 0.450652, 0.9];
+        let zenith_linear = zenith_srgb.map(|c| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        ubo.sky_zenith = [
+            zenith_linear[0] * sky_scale,
+            zenith_linear[1] * sky_scale,
+            zenith_linear[2] * sky_scale,
+            0.0,
+        ];
         ubo.sky_horizon = [3.08 * sky_scale, 3.14 * sky_scale, 3.2 * sky_scale, 0.0];
         ubo.sky_ground = [0.055 * sky_scale, 0.075 * sky_scale, 0.11 * sky_scale, 0.0];
         ubo.gi_params = [
