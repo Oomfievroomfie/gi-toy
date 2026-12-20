@@ -229,6 +229,11 @@ impl AppState {
         } else {
             ""
         };
+        let probes = if self.renderer.probe_spheres_visible() {
+            " | PROBES"
+        } else {
+            ""
+        };
         let sunlight = self.renderer.sunlight_mode().label();
         let vsync = if self.renderer.vsync_enabled() {
             "on"
@@ -236,7 +241,7 @@ impl AppState {
             "off"
         };
         self.window.set_title(&format!(
-            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {}{} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  K: toggle GI visibility weighting  U: vsync  M: cycle sun  F12: screenshot  Esc: release mouse",
+            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {}{}{} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  K: toggle GI visibility weighting  P: toggle probe spheres  U: vsync  M: cycle sun  F12: screenshot  Esc: release mouse",
             fps,
             lighting.label(),
             view,
@@ -244,7 +249,8 @@ impl AppState {
             self.renderer.impostor_view_count(),
             vsync,
             sunlight,
-            gi_weight
+            gi_weight,
+            probes
         ));
     }
 
@@ -512,6 +518,13 @@ impl ApplicationHandler for App {
                                     } else {
                                         "final lookup uses moment distance weighting"
                                     }
+                                );
+                            }
+                            KeyCode::KeyP => {
+                                let visible = state.renderer.toggle_probe_spheres();
+                                println!(
+                                    "probe spheres: {}",
+                                    if visible { "on" } else { "off" }
                                 );
                             }
                             KeyCode::KeyU => {

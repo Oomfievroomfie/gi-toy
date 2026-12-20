@@ -65,6 +65,8 @@ fn main() {
         ("tonemap.frag", "tonemap_frag.spv"),
         ("hud.vert", "hud_vert.spv"),
         ("hud.frag", "hud_frag.spv"),
+        ("probe_sphere.vert", "probe_sphere_vert.spv"),
+        ("probe_sphere.frag", "probe_sphere_frag.spv"),
         ("shadow.vert", "shadow_vert.spv"),
         ("shadow.frag", "shadow_frag.spv"),
     ];

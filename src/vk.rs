@@ -52,6 +52,8 @@ const GI_WZ: i32 = WZ / 2;
 /// half-grid's previous texel count; each hemisphere is an 8x8 square.
 const GI_VIS_W: i32 = 16;
 const GI_VIS_H: i32 = 8;
+/// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
+const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
 /// Number of z slices written per frame while building the next generation.
 /// A sweep reads a frozen source field and swaps generations only when all
 /// slices are complete, so spreading the work does not mix generations.
@@ -1653,13 +1655,19 @@ unsafe fn create_graphics_pipeline(
     device: &Device,
     desc: &GraphicsPipelineDesc,
 ) -> Result<vk::Pipeline, String> {
-    create_graphics_pipeline_depth_write(device, desc, desc.depth_test)
+    create_graphics_pipeline_depth_write(
+        device,
+        desc,
+        desc.depth_test,
+        vk::PrimitiveTopology::TRIANGLE_LIST,
+    )
 }
 
 unsafe fn create_graphics_pipeline_depth_write(
     device: &Device,
     desc: &GraphicsPipelineDesc,
     depth_write: bool,
+    topology: vk::PrimitiveTopology,
 ) -> Result<vk::Pipeline, String> {
     let vert_module = create_shader_module(device, desc.vert)?;
     let frag_module = match create_shader_module(device, desc.frag) {
@@ -1683,7 +1691,7 @@ unsafe fn create_graphics_pipeline_depth_write(
         .vertex_binding_descriptions(desc.vertex_bindings)
         .vertex_attribute_descriptions(desc.vertex_attributes);
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
+        .topology(topology)
         .primitive_restart_enable(false);
     let viewport_state = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
@@ -3610,6 +3618,8 @@ struct GraphicsResources {
     impostor_trace_pipeline_ray: Option<vk::Pipeline>,
     /// Top-left bitmap-font camera/state readout.
     hud_pipeline: vk::Pipeline,
+    /// Unlit, depth-tested wireframe spheres at DDGI probe centers.
+    probe_pipeline: vk::Pipeline,
     /// Depth-only world pass for the cascaded shadow map.
     shadow_pipeline: vk::Pipeline,
     /// Linear HDR scene -> tonemapped/gamma-encoded presentation target.
@@ -3761,6 +3771,7 @@ unsafe fn create_graphics_resources(
                 layout: pipeline_layout,
             },
             false,
+            vk::PrimitiveTopology::TRIANGLE_LIST,
         )?)
     } else {
         None
@@ -3795,6 +3806,7 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
         false,
+        vk::PrimitiveTopology::TRIANGLE_LIST,
     )?;
     let world_opaque_ix_fast = create_graphics_pipeline(
         &core.device,
@@ -3826,6 +3838,7 @@ unsafe fn create_graphics_resources(
             layout: pipeline_layout,
         },
         false,
+        vk::PrimitiveTopology::TRIANGLE_LIST,
     )?;
 
     let billboard_bindings = [vk::VertexInputBindingDescription {
@@ -3971,6 +3984,24 @@ unsafe fn create_graphics_resources(
             cull_mode: vk::CullModeFlags::NONE,
             layout: pipeline_layout,
         },
+    )?;
+    let probe_color_formats = [HDR_SCENE_FORMAT];
+    let probe_pipeline = create_graphics_pipeline_depth_write(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/probe_sphere_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/probe_sphere_frag.spv")),
+            vertex_bindings: &[],
+            vertex_attributes: &[],
+            color_formats: &probe_color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: false,
+            cull_mode: vk::CullModeFlags::NONE,
+            layout: pipeline_layout,
+        },
+        false,
+        vk::PrimitiveTopology::LINE_LIST,
     )?;
     let shadow_pipeline = create_graphics_pipeline(
         &core.device,
@@ -4134,6 +4165,7 @@ unsafe fn create_graphics_resources(
         impostor_trace_pipeline,
         impostor_trace_pipeline_ray,
         hud_pipeline,
+        probe_pipeline,
         shadow_pipeline,
         tonemap_pipeline_ix,
         tonemap_pipeline_ray,
@@ -4913,6 +4945,7 @@ fn hud_lines(
     mode: LightingMode,
     trace_mode: TraceMode,
     ix_style_gi_weighting: bool,
+    probe_spheres: bool,
     billboard_mode: BillboardMode,
     vsync: bool,
     sunlight_mode: SunlightMode,
@@ -4957,6 +4990,9 @@ fn hud_lines(
             )
         }
     };
+    if probe_spheres {
+        line2 = format!("PROBES  {}", line2);
+    }
     line2.push_str(&format!("  FPS {:.0}", fps));
     if impostor_completed < impostor_total {
         line2.push_str(&format!(
@@ -5055,6 +5091,8 @@ pub struct Renderer {
     trace_mode: TraceMode,
     /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
+    /// Draw unlit wireframe spheres at every GI probe center.
+    show_probe_spheres: bool,
     vsync: bool,
     sunlight_mode: SunlightMode,
     reflection_dda_debug: bool,
@@ -5134,6 +5172,7 @@ impl Renderer {
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
                 ix_style_gi_weighting: false,
+                show_probe_spheres: false,
                 vsync: true,
                 sunlight_mode: SunlightMode::SunAndShadow,
                 reflection_dda_debug: false,
@@ -5298,6 +5337,7 @@ impl Renderer {
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
                 ix_style_gi_weighting: false,
+                show_probe_spheres: false,
                 vsync: true,
                 sunlight_mode: SunlightMode::SunAndShadow,
                 reflection_dda_debug: false,
@@ -5490,6 +5530,15 @@ impl Renderer {
     pub fn toggle_ix_style_gi_weighting(&mut self) -> bool {
         self.ix_style_gi_weighting = !self.ix_style_gi_weighting;
         self.ix_style_gi_weighting
+    }
+
+    pub fn probe_spheres_visible(&self) -> bool {
+        self.show_probe_spheres
+    }
+
+    pub fn toggle_probe_spheres(&mut self) -> bool {
+        self.show_probe_spheres = !self.show_probe_spheres;
+        self.show_probe_spheres
     }
 
     pub fn vsync_enabled(&self) -> bool {
@@ -6140,6 +6189,20 @@ impl Renderer {
             dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline);
             dev.cmd_draw(cb, self.scene.shadow_vertex_count, 1, 0, 0);
+            if self.show_probe_spheres {
+                dev.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gfx.probe_pipeline,
+                );
+                dev.cmd_draw(
+                    cb,
+                    PROBE_SPHERE_VERTEX_COUNT,
+                    (GI_WX * GI_WY * GI_WZ) as u32,
+                    0,
+                    0,
+                );
+            }
             dev.cmd_end_rendering(cb);
 
             if water_vertex_count > 0 {
@@ -6406,6 +6469,7 @@ impl Renderer {
             self.lighting_mode(),
             self.trace_mode,
             self.ix_style_gi_weighting,
+            self.show_probe_spheres,
             self.billboard_mode,
             self.vsync,
             self.sunlight_mode,
@@ -7022,6 +7086,7 @@ impl Drop for Renderer {
                 dev.destroy_pipeline(pipeline, None);
             }
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
+            dev.destroy_pipeline(self.gfx.probe_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
             dev.destroy_pipeline(self.gfx.tonemap_pipeline_ix, None);
             if let Some(pipeline) = self.gfx.tonemap_pipeline_ray {
