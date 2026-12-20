@@ -35,9 +35,10 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 const float MAX_HISTORY = 128.0;
 const float GI_MAX_DIST = 160.0;
 const float SHADOW_MAX_DIST = 300.0;
-// Raycast uses a fixed equal-area quadrature for probe rays. This is
-// independent of the 16x8 visibility-moment resolution: those moments are
-// filled by splatting each hit, not by shooting one ray per moment texel.
+// Raycast and J-TRACE use a fixed equal-area quadrature as the base for probe
+// rays. This is independent of the 16x8 visibility-moment resolution: those
+// moments are filled by splatting each hit, not by shooting one ray per
+// moment texel.
 const int UNIFORM_PROBE_RAY_COUNT = 32;
 
 uint hashU(uint x) {
@@ -105,6 +106,17 @@ vec2 probeJitter(ivec3 probe, uint frame, uint ray) {
     h = hashU(h);
     float uy = float(h & 0xFFFFFFu) / 16777216.0;
     return vec2(ux, uy);
+}
+
+// J-TRACE's direction jitter has the same per-probe, per-frame, per-ray
+// uniform offsets as IX, but they are applied in a tangent frame around the
+// actual ray-tracing direction. There is no view raster, texel, impostor
+// radius or probe-size scaling in the offset.
+vec3 jitterDirection(vec3 dir, vec2 jitter) {
+    vec3 up = abs(dir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, dir));
+    vec3 bitangent = cross(dir, tangent);
+    return normalize(dir + tangent * jitter.x + bitangent * jitter.y);
 }
 
 vec3 cellJitter(ivec3 probe, uint frame, uint ray) {
@@ -241,11 +253,11 @@ void main() {
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
 
-    // I, IX and J-TRACE shoot along the active orthographic view directions,
-    // weighted by their spherical Voronoi solid angles. Raycast uses 32
-    // equal-weight Fibonacci-sphere directions so all probes are sampled
-    // isotropically, then splat hits into the visibility moment bins.
-    bool uniformReference = traceType == 3;
+    // I/IX shoot along the active orthographic view directions, weighted by
+    // their spherical Voronoi solid angles. Raycast and J-TRACE use 32
+    // equal-weight Fibonacci-sphere directions, then splat hits into the
+    // visibility moment bins.
+    bool uniformReference = traceType == 1 || traceType == 3;
     int visRayCount = UNIFORM_PROBE_RAY_COUNT;
     int rayCount = uniformReference ? visRayCount : activeViewCount();
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
@@ -262,27 +274,23 @@ void main() {
             weight = 12.566370614359172 / float(visRayCount);
             if (traceType == 3) {
                 rayOrigin = validRaycastProbeOrigin(c, probePos, pc.frame, uint(r));
+            } else {
+                dir = jitterDirection(
+                    dir,
+                    probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0
+                );
             }
         } else {
             vec3 view_dir = u.view_n[r].xyz;
             dir = -view_dir;
             weight = u.view_n[r].w; // spherical Voronoi solid angle
             viewHint = r;
-            // IX's destination-lookup jitter is a per-ray, view-plane sample
-            // offset. J-TRACE applies the same normalized offset to the ray
-            // direction; there is no impostor radius or tile size in it.
-            vec2 jitter =
-                (probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0)
-                    / float(VIEW_RES);
-            if (traceType == 1) {
-                dir = normalize(
-                    dir
-                        + u.view_u[r].xyz * jitter.x
-                        + u.view_v[r].xyz * jitter.y
-                );
-            } else {
-                destJitter = jitter;
-            }
+            // Jitter the destination impostor lookup by up to half a texel
+            // instead of moving the source origin. The trace radius is
+            // normalized to [-1, 1], so one texel is 2 / VIEW_RES and half
+            // a texel is 1 / VIEW_RES.
+            destJitter =
+                (probeJitter(c, pc.frame, uint(r)) * 2.0 - 1.0) / float(VIEW_RES);
         }
         Hit h;
         vec3 radiance;

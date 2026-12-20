@@ -1371,13 +1371,13 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
             bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
 #ifdef RAY_QUERY
-            exactBake = TRACE_TYPE == 1 || TRACE_TYPE == 3;
+            exactBake = TRACE_TYPE == 3;
 #endif
 #endif
             if (exactBake) {
-                // J-TRACE and Raycast probe baking only: test the bounce
-                // against the actual geometry. Other modes use their
-                // visibility moments below, just like final shading.
+                // Raycast probe baking only: test the bounce against the
+                // actual geometry. J-TRACE and the other modes use their
+                // visibility moments below.
                 vec3 rayOrigin = surfacePoint + n * 0.05;
                 vec3 toProbeRay = giProbePosition(cell) - rayOrigin;
                 float rayLen = length(toProbeRay);
@@ -1393,10 +1393,10 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                     continue;
                 }
             } else if (TRACE_TYPE == 1 || TRACE_TYPE == 3) {
-                // Chebyshev moments are meaningful only for the raycast
-                // geometry. DDA depths are spatially incoherent from
-                // rounding, and I/IX depths vary inside each metacube cell.
-                // Skip the moment factor entirely for those trace types.
+                // J-TRACE's moment map is built from its jittered probe
+                // directions. Raycast moments come from the exact triangle
+                // geometry. I/IX depths vary inside each metacube cell, so
+                // skip the moment factor for those trace types.
                 w *= giProbeVisibility(cell, p);
             }
             if (w <= 0.0) {

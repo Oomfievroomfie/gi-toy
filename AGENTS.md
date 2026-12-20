@@ -14,7 +14,7 @@ The current GI grid is the half-density staggered grid: 64 × 24 × 64 probes, a
 
 GI is progressively accumulated over a fixed 16-sweep budget. The main render thread submits graphics work and GI progress is scheduled on the compute-only queue family when available; shared buffers are created for both families. Do not add blocking render waits or collapse this scheduling back onto the graphics queue.
 
-GI origin jitter is validated: a candidate must remain in bounds and the whole segment from the known-air probe center to it must be unobstructed; otherwise it falls back to the center. Raycast uses deterministic per-ray 3D sub-probe origin jitter. J-TRACE keeps the ray centered on the probe and jitters its direction in the view tangent plane, using the same per-probe/per-frame/per-ray `probeJitter` values and normalized offsets as IX's destination-lookup jitter. It has no impostor radius or tile-size world-space scaling, and no origin validation. I/IX origins are not jittered; they jitter the destination impostor lookup. Do not change Chebyshev visibility while working on jitter.
+GI origin jitter is validated: a candidate must remain in bounds and the whole segment from the known-air probe center to it must be unobstructed; otherwise it falls back to the center. Raycast uses deterministic per-ray 3D sub-probe origin jitter. J-TRACE keeps the ray centered on the probe and jitters its direction in a tangent frame around its own raytracing direction, using the same per-probe/per-frame/per-ray `probeJitter` values as IX without any view raster, texel, impostor-radius or probe-size scaling; there is no origin validation or fallback. I/IX origins are not jittered; they jitter the destination impostor lookup. J-TRACE uses Chebyshev visibility from the moments built by its jittered probe rays, not Raycast's deterministic exact-bake occlusion path. Do not change Chebyshev visibility while working on jitter.
 
 ## Settled GI decisions and historical boundaries
 
@@ -79,7 +79,7 @@ To isolate the source of a GI shape, save one output per step:
 1. **Pure interpolation baseline:** in `sampleGiBounceInternal`, temporarily use `if (false && g0.a <= 0.0)`, `float normalWeight = 1.0;`, `exactBake = false;`, and `} else if (false && (TRACE_TYPE == 1 || TRACE_TYPE == 3)) {`. Do not alter the interpolation weights themselves. Black missing-probe holes are expected and are the point of this baseline; do not fill them.
 2. Re-enable invalid-probe validity coverage. Compare plain skipping/renormalization with fixed per-vertex filling; plain skipping can change the interpolation basis and reintroduce angular bands.
 3. Re-enable only the facing `normalWeight`.
-4. Re-enable only `exactBake = TRACE_TYPE == 1 || TRACE_TYPE == 3`.
+4. Re-enable only `exactBake = TRACE_TYPE == 3`.
 5. Re-enable only the Chebyshev visibility-moment multiplier.
 6. Restore full shading (atlas albedo, final direct sun, CSM) only afterward as a separate step.
 
