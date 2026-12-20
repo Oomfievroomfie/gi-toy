@@ -150,12 +150,7 @@ void fillInvalidProbe(ivec3 c, vec3 probePos) {
     // to update-ray sampling, so filled solid vertices never inject energy.
     filled.a = -1.0;
     imageStore(dst0, c, filled);
-    // The borrowed radiance comes from the source probe, but the copied
-    // visibility moments would still be indexed by direction and distance
-    // from the filled probe's own centre. Those two positions do not agree,
-    // so mark the borrowed visibility as unobserved instead of letting a
-    // mismatched depth map hard-occlude valid radiance.
-    imageStore(dst1, c, vec4(imageLoad(gi1, source).rgb, 0.0));
+    imageStore(dst1, c, imageLoad(gi1, source));
     imageStore(dst2, c, imageLoad(gi2, source));
     imageStore(dst3, c, imageLoad(gi3, source));
     imageStore(dst4, c, imageLoad(gi4, source));
