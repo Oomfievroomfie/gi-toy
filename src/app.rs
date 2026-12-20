@@ -508,9 +508,9 @@ impl ApplicationHandler for App {
                                 println!(
                                     "ray-query GI visibility: {}",
                                     if enabled {
-                                        "IX-style lookup (moment/exact masking skipped)"
+                                        "final lookup uses IX-style weights (update masking kept)"
                                     } else {
-                                        "moment distance weighting + exact masking"
+                                        "final lookup uses moment distance weighting"
                                     }
                                 );
                             }

@@ -5050,7 +5050,7 @@ pub struct Renderer {
     billboard_mode: BillboardMode,
     /// GI/sun-shadow ray tracing strategy: all-impostor IX, J-TRACE, or Raycast.
     trace_mode: TraceMode,
-    /// Ray-query GI lookups skip exact-hit masking and Chebyshev moment weights.
+    /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
     vsync: bool,
     sunlight_mode: SunlightMode,
@@ -5481,13 +5481,11 @@ impl Renderer {
         self.ix_style_gi_weighting
     }
 
-    /// Make J-TRACE and Raycast GI lookups use the same kernel/facing weights
-    /// as IX, without exact-hit masking or distance-moment weighting.
+    /// Make final J-TRACE and Raycast GI lookups use the IX-style kernel and
+    /// facing weights without distance-moment visibility weighting. GI probe
+    /// updates keep their exact visibility masking.
     pub fn toggle_ix_style_gi_weighting(&mut self) -> bool {
         self.ix_style_gi_weighting = !self.ix_style_gi_weighting;
-        if self.trace_mode.uses_ray_query() {
-            self.reset_gi();
-        }
         self.ix_style_gi_weighting
     }
 

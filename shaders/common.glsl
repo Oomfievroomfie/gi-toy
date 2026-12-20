@@ -1288,13 +1288,12 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 0.05
             );
             w *= normalWeight;
-            // Optional IX-style lookup: keep the kernel and facing weight,
-            // but skip exact-visibility masking and distance-moment filtering.
+            // GI updates retain exact visibility masking. The IX-style toggle
+            // only affects the Chebyshev lookup used by final shading.
             bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
 #ifdef RAY_QUERY
-            exactBake = (TRACE_TYPE == 1 || TRACE_TYPE == 3)
-                && u.water_params.z < 0.5;
+            exactBake = TRACE_TYPE == 1 || TRACE_TYPE == 3;
 #endif
 #endif
             if (exactBake) {

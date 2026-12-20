@@ -43,7 +43,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `V` | Cycle view: **mesh -> impostor billboard debug -> lit impostor billboard debug -> impostor trace debug** (water-style non-aligned GI trace) |
 | `N` | Cycle the active impostor view set: **tilted 34 -> Tammes 32 -> classic 26 -> Tammes 16 -> tilted 34**. Resets GI accumulation |
 | `B` | Cycle GI trace type: **J-TRACE -> Raycast -> IX (all impostors, default)** -> J-TRACE. J-TRACE and Raycast are skipped when the GPU/driver lacks ray-query support. Clears GI history |
-| `K` | Toggle IX-style GI lookup for J-TRACE and Raycast: skip Chebyshev distance-moment weighting and exact-hit probe masking |
+| `K` | Toggle IX-style final GI lookup for J-TRACE and Raycast: skip Chebyshev distance-moment weighting in final shading. GI probe updates keep their exact visibility masking |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
 | `M` | Cycle sunlight mode: **sun+shadow -> just sun -> ambient only**. Sun+shadow uses CSM; just sun is unshadowed; ambient only disables direct sunlight |
 | `T` | Toggle water reflection: GI probe-field approximation ↔ brute-force non-aligned DDA debug reference |
