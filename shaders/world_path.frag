@@ -29,6 +29,10 @@ uint pathHash(uint x) {
     return x;
 }
 
+// Cosine-weighted hemisphere sampling: pdf = cos(theta) / pi. The Lambert
+// cos(theta) / pi factor is therefore already carried by the sampling pdf, so
+// throughput only multiplies by albedo at each diffuse hit. Direct-sun NEE
+// below applies its own explicit normal-light cosine.
 vec3 pathCosineHemisphere(vec3 n, vec2 xi) {
     float r = sqrt(xi.x);
     float phi = 6.28318530718 * xi.y;
@@ -63,35 +67,42 @@ vec3 pathDirectSun(vec3 position, vec3 normal, bool backface) {
 }
 
 vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
-    vec3 d1 = pathCosineHemisphere(normal, xi);
-    Hit h1;
-    if (!raycastWorld(position + normal * 0.05, d1, PATH_MAX_DIST, h1)) {
-        return skyRadiance(d1);
-    }
-
-    vec3 n1 = normalize(h1.normal);
-    if (dot(n1, -d1) < 0.0) {
-        n1 = -n1;
-    }
-    vec3 radiance = pathDirectSun(h1.pos, n1, h1.backface);
-
-    uint h = pathHash(seed ^ 0x9E3779B9u);
-    vec2 xi2 = vec2(
-        float(h & 0xFFFFFFu) / 16777216.0,
-        float((h >> 8) & 0xFFFFFFu) / 16777216.0
-    );
-    vec3 d2 = pathCosineHemisphere(n1, xi2);
-    Hit h2;
-    if (!raycastWorld(h1.pos + n1 * 0.05, d2, PATH_MAX_DIST, h2)) {
-        radiance += skyRadiance(d2);
-    } else {
-        vec3 n2 = normalize(h2.normal);
-        if (dot(n2, -d2) < 0.0) {
-            n2 = -n2;
+    vec3 radiance = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    vec3 direction = pathCosineHemisphere(normal, xi);
+    vec3 origin = position + normal * 0.05;
+    uint rng = seed;
+    // Four indirect surface hits per path after the primary surface. The
+    // runtime-opaque bound keeps this loop rolled rather than expanding four
+    // nested copies of the complete bounce into the shader.
+    int maxHits = int(u.cube_dims.w) / 2;
+    for (int b = 0; b < maxHits; b++) {
+        Hit hit;
+        if (!raycastWorld(origin, direction, PATH_MAX_DIST, hit)) {
+            radiance += throughput * skyRadiance(direction);
+            break;
         }
-        radiance += h2.albedo * pathDirectSun(h2.pos, n2, h2.backface);
+        vec3 hitNormal = normalize(hit.normal);
+        if (dot(hitNormal, -direction) < 0.0) {
+            hitNormal = -hitNormal;
+        }
+        throughput *= hit.albedo;
+        // Lambert direct-sun next-event estimate: albedo * (N.L / pi) with
+        // the scene's calibrated sun_color convention, times visibility.
+        radiance += throughput * pathDirectSun(
+            hit.pos,
+            hitNormal,
+            hit.backface
+        );
+        rng = pathHash(rng ^ 0x9E3779B9u);
+        vec2 nextXi = vec2(
+            float(rng & 0xFFFFFFu) / 16777216.0,
+            float((rng >> 8) & 0xFFFFFFu) / 16777216.0
+        );
+        direction = pathCosineHemisphere(hitNormal, nextXi);
+        origin = hit.pos + hitNormal * 0.05;
     }
-    return h1.albedo * radiance;
+    return radiance;
 }
 
 void main() {
