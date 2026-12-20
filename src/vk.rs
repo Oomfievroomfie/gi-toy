@@ -3839,6 +3839,7 @@ struct GraphicsResources {
     /// Linear HDR scene -> tonemapped/gamma-encoded presentation target.
     tonemap_pipeline_ix: vk::Pipeline,
     tonemap_pipeline_ray: Option<vk::Pipeline>,
+    tonemap_pipeline_path: Option<vk::Pipeline>,
     /// Indexed [frame slot][GI history set to read].
     sets: [[vk::DescriptorSet; 2]; MAX_FRAMES_IN_FLIGHT],
 }
@@ -3890,6 +3891,25 @@ unsafe fn create_graphics_resources(
             &GraphicsPipelineDesc {
                 vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
                 frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_ray.spv")),
+                vertex_bindings: &[],
+                vertex_attributes: &[],
+                color_formats: &color_formats,
+                depth_format: vk::Format::UNDEFINED,
+                depth_test: false,
+                blend: false,
+                cull_mode: vk::CullModeFlags::NONE,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
+    let tonemap_pipeline_path = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_vert.spv")),
+                frag: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap_path.spv")),
                 vertex_bindings: &[],
                 vertex_attributes: &[],
                 color_formats: &color_formats,
@@ -4423,6 +4443,7 @@ unsafe fn create_graphics_resources(
         shadow_pipeline,
         tonemap_pipeline_ix,
         tonemap_pipeline_ray,
+        tonemap_pipeline_path,
         sets,
     })
 }
@@ -6808,7 +6829,12 @@ impl Renderer {
         dev.cmd_begin_rendering(cb, &final_rendering_info);
         dev.cmd_set_viewport(cb, 0, &[viewport]);
         dev.cmd_set_scissor(cb, 0, &[scissor]);
-        let tonemap_pipeline = if self.trace_mode.uses_ray_query() {
+        let tonemap_pipeline = if self.trace_mode == TraceMode::PathTrace {
+            self.gfx
+                .tonemap_pipeline_path
+                .or(self.gfx.tonemap_pipeline_ray)
+                .unwrap_or(self.gfx.tonemap_pipeline_ix)
+        } else if self.trace_mode.uses_ray_query() {
             self.gfx
                 .tonemap_pipeline_ray
                 .unwrap_or(self.gfx.tonemap_pipeline_ix)
@@ -7570,6 +7596,9 @@ impl Drop for Renderer {
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
             dev.destroy_pipeline(self.gfx.tonemap_pipeline_ix, None);
             if let Some(pipeline) = self.gfx.tonemap_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline) = self.gfx.tonemap_pipeline_path {
                 dev.destroy_pipeline(pipeline, None);
             }
             dev.destroy_pipeline_layout(self.gfx.pipeline_layout, None);

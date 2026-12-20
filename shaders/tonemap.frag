@@ -83,6 +83,18 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
     return 1.0 / (1.0 + lambdaL + lambdaV) / (4.0 * NdotV);
 }
 
+vec3 samplePathGiProjection(vec3 worldPos, vec3 fallbackNormal) {
+    vec4 clip = u.view_proj * vec4(worldPos, 1.0);
+    if (clip.w <= 1e-5) {
+        return hemisphereAmbient(fallbackNormal);
+    }
+    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+        return hemisphereAmbient(fallbackNormal);
+    }
+    return texture(u_path_gi, uv).rgb;
+}
+
 vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
     int traceType = TRACE_TYPE;
@@ -101,7 +113,7 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 indirect = vec3(0.0);
     if (gi_enabled) {
         if (traceType == 4) {
-            indirect = hemisphereAmbient(rn);
+            indirect = samplePathGiProjection(rh.pos, rn);
         } else {
             indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
         }

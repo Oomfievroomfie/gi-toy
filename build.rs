@@ -91,10 +91,14 @@ fn main() {
         }
     }
 
-    // IX has a fixed impostor trace type. J-TRACE and Raycast share the
-    // ray-query variant, which traces the mesh without the impostor path.
-    for (dst, trace_type, ray_query) in [("tonemap_ix.spv", 2, false), ("tonemap_ray.spv", 3, true)]
-    {
+    // IX has a fixed impostor trace type. J-TRACE/Raycast and PATH get their
+    // own ray-query tonemap variants so path-only water/fog branches are folded
+    // in without making the hot Raycast tonemap branch at runtime.
+    for (dst, trace_type, ray_query) in [
+        ("tonemap_ix.spv", 2, false),
+        ("tonemap_ray.spv", 3, true),
+        ("tonemap_path.spv", 4, true),
+    ] {
         let input = shader_dir.join("tonemap.frag");
         let output = out_dir.join(dst);
         let mut command = Command::new(&glslc);
