@@ -1,0 +1,81 @@
+# gitoy project context
+
+gitoy is a small Rust/Vulkan 1.3 voxel renderer and procedural game world using `winit`, procedural terrain/caves/trees, atlas textures, and an impostor-based global illumination system. The normal scene is 128 × 48 × 128 cubes, grouped into 8³ metacubes whose impostors are rasterized into BC1 color/normal and BC4 depth texture arrays. Trace modes are DDA, hybrid impostors I, all-impostor IX, and hardware Raycast through Vulkan ray queries over the triangle mesh. Shaders are GLSL under `shaders/` and are compiled to SPIR-V by `build.rs`.
+
+Important code:
+
+- `src/main.rs`: window/headless CLI and run loop.
+- `src/vk.rs`: renderer, Vulkan resources, pipeline creation, CPU GI scheduling, drawing and readback. Pipelines are created eagerly at boot; do not create them lazily.
+- `shaders/common.glsl`: shared shading G-buffer and GI code, including probe positions, interpolation cells/weights, probe sampling, validity filling and visibility.
+- `shaders/gi_update.comp`: progressive probe update; accumulates indirect and direct-sun lighting into probes. Sunlight inside probe updates is essential and is not a debug leak.
+- `shaders/world.frag`: opaque scene shading. `tonemap.frag` handles water/composition/fog; `impostor_trace.frag` and billboard/compress shaders support tracing/debug views.
+
+The current GI grid is the half-density staggered grid: 64 × 24 × 64 probes, alternating y layers horizontally offset by half a coarse cell. The staggered lattice is two square lattices; each probe sits over the center of a square in the neighboring layer. Its cells are five-node square pyramids plus the separate smaller four-node tetrahedra filling gaps. Interpolation weights must be nonnegative, sum to one, reproduce probe positions, and remain continuous across cells. Do not replace cells with a smooth-slab blend or discard one interpolation family. The full-density direct-grid experiment remains historical reference only.
+
+GI is progressively accumulated over a fixed 16-sweep budget. The main render thread submits graphics work and GI progress is scheduled on the compute-only queue family when available; shared buffers are created for both families. Do not add blocking render waits or collapse this scheduling back onto the graphics queue.
+
+Raycast GI rays use deterministic per-ray sub-probe origin jitter. A candidate must remain in bounds and the whole segment from the known-air probe center to it must be unobstructed; otherwise it falls back to the center. DDA/I/IX origins are not jittered. Do not change Chebyshev visibility while working on jitter.
+
+## Build and run
+
+From the repository root on Windows:
+
+```powershell
+$env:CARGO_HOME = Join-Path (Get-Location) '.cargo-home'
+$env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'target\testbuild'
+& 'C:\Users\wareya\.cargo\bin\cargo.exe' build --release --offline
+& 'C:\Users\wareya\.cargo\bin\cargo.exe' test --offline --quiet
+```
+
+Use Git explicitly as `C:\Program Files\Git\cmd\git.exe`. Hardware Raycast diagnostics use:
+
+```powershell
+& target\testbuild\release\gitoy.exe --headless --trimesh --raycast --frames 1600 `
+  --camera 81.80,15.93,18.20,-0.667,-0.183 --out target\output.png
+```
+
+Other regression cameras include door `70.64,21.13,82.01,-1.978,0.372`, thick foliage `77.33,15.20,108.56,4.910,0.323`, wall `78.50,25.57,51.17,-10.411,-0.378`, and cave `120.04,18.06,61.67,-0.959,-0.073`.
+
+## Working conventions
+
+- **IMPORTANT: Do not search for unrelated information, and do not leave the project directory.** Work from the repository and the context already available in it.
+- Keep fixes focused; do not mix diagnostic edits or unrelated cleanup into a candidate. Preserve experiments as commits and keep generated renders/output binaries under untracked `target/` or `renders/`. Never delete `.cargo-home`.
+- Use the in-code timers (`headless: initialization`, `GI convergence reached`, `convergence-active`, `post-convergence`, `headless: done`); wall-clock timing outside the program is not useful. Do not repeat benchmark trials hoping for a favorable sample.
+- Read shader changes against `git diff` before judging them. Track every temporary diagnostic switch and restore it before shipping. Do not revert a candidate merely because the user rejects an explanation of an experiment; discard only the specific invalid experiment.
+- Shader code size and constant-bound loops strongly affect cold pipeline compilation. After changing `common.glsl`, check the cold-boot gate below before calling the work finished.
+
+## GI indirect-lighting diagnostics
+
+Pixelated albedo and direct sun shadows can hide or imitate indirect-light artifacts. Do not judge GI interpolation, visibility, or weighting changes from the normal textured image alone.
+
+To isolate the GI indirect field, keep sunlight **inside GI probe updates** (it is what GI transports), but remove it from final shading:
+
+1. Preserve the current executable, output image, and `git diff` before diagnostic edits.
+2. In `src/main.rs` (`run_headless`), temporarily set `let csm_enabled = false;`.
+3. In `shaders/world.frag`, temporarily set the non-water `albedo` to `vec3(1.0)` after the atlas lookup, and after final-pass direct light is computed set `direct = vec3(0.0);`.
+4. Do **not** zero direct sun in `shaders/gi_update.comp`. The sun baked into probes is required for GI to do anything.
+5. Leave probe updates, traversal, validity filling, facing weights, and visibility moments at shipping settings unless isolating those layers.
+
+Render a fixed camera with `--headless --trimesh --raycast`, preserve that flat GI-only image as the baseline, and inspect indirect-light shapes rather than texture pixels or CSM shadows.
+
+To isolate the source of a GI shape, save one output per step:
+
+1. **Pure interpolation baseline:** in `sampleGiBounceInternal`, temporarily use `if (false && g0.a <= 0.0)`, `float normalWeight = 1.0;`, `exactBake = false;`, and `} else if (false && TRACE_TYPE == 3) {`. Do not alter the interpolation weights themselves. Black missing-probe holes are expected and are the point of this baseline; do not fill them.
+2. Re-enable invalid-probe validity coverage. Compare plain skipping/renormalization with fixed per-vertex filling; plain skipping can change the interpolation basis and reintroduce angular bands.
+3. Re-enable only the facing `normalWeight`.
+4. Re-enable only `exactBake = TRACE_TYPE == 3`.
+5. Re-enable only the Chebyshev visibility-moment multiplier.
+6. Restore full shading (atlas albedo, final direct sun, CSM) only afterward as a separate step.
+
+Every diagnostic edit must be reverted before shipping. Keep baseline images and executables distinct from shipping artifacts.
+
+## Cold-boot regression gate
+
+This is independent of GI debugging and applies to every shader or renderer change.
+
+- Establish the most recent known-good revision and build it untouched in a separate worktree/target on the same machine, driver, and power state.
+- Instrument every `create_compute_pipelines` and `create_graphics_pipelines` call with an in-code `Instant`; record SPIR-V byte sizes and elapsed time for every pipeline. Also use the existing `headless: initialization` timer.
+- Use a genuinely cold run without a warm driver pipeline cache. Warm reruns are attribution tools, not release measurements.
+- Compare every pipeline row, not only total initialization. No accepted change may regress cold initialization beyond the reference, and no material per-pipeline regression is allowed even if a faster pipeline hides it in the total. Investigate small increases beyond measurement noise too.
+- When regressed, compile isolated variants to attribute the cost. Generic indexed arrays, constant-bound nested loops, and cross-product/matrix helpers can be expanded into every containing shader. Prefer closed-form scalar expressions and runtime-opaque loop bounds.
+- Remove boot instrumentation before delivery, rebuild, run tests, and record the final uninstrumented cold initialization time against the reference. A change is not finished until this gate passes.
