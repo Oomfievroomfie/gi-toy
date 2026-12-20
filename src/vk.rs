@@ -4106,7 +4106,9 @@ unsafe fn create_graphics_resources(
                 depth_format: DEPTH_FORMAT,
                 depth_test: true,
                 blend: false,
-                cull_mode: vk::CullModeFlags::BACK,
+                // Water is viewed from below when the camera is underwater;
+                // the water-only reflection pass must keep those backfaces.
+                cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline_layout,
             },
         )?)
