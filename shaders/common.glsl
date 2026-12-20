@@ -1006,13 +1006,75 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 //   * two edge tetrahedra per cell, filling the corridors left between those
 //     pyramids (the two pyramid families alone cover only 2/3 of the slab).
 //
-// The two pyramid types use bilinear cross-sections and blend linearly in y.
-// The edge tetrahedra use ordinary barycentric coordinates. Together these
-// closed cells form a conforming Delaunay partition: weights are nonnegative,
-// sum to one, and reproduce every probe position exactly. Up to six probes
-// contribute to a sample. Outside the y extent, the nearest layer is sampled
-// bilinearly, matching the old trilinear lookup's one-sided extrapolation.
+// The two five-node pyramid types use barycentric subdivision about the mean
+// of their five nodes. The separate gap cells are four-node tetrahedra with
+// ordinary barycentric coordinates. Together these closed cells form a
+// conforming Delaunay partition: weights are nonnegative, sum to one, and
+// reproduce every probe position exactly. Up to six probes contribute to a
+// sample. Outside the y extent, the nearest layer is sampled bilinearly.
 // ---------------------------------------------------------------------------
+// Closed-form barycentric weights for the six tetrahedral cones around the
+// pyramid centroid. Keeping these as scalar expressions avoids compiling the
+// generic 3D matrix inversions and indexed arrays into every consumer shader.
+void giPyramidBarycentric(vec3 q, bool inverted, out float result[5]) {
+    float x = q.x;
+    float y = q.y;
+    float z = inverted ? 1.0 - q.z : q.z;
+    if (z >= 0.0 && z <= 1.0
+        && 0.5 - x - 2.5 * z >= -1e-5
+        && x - y >= -1e-5
+        && 0.5 + y - 2.5 * z >= -1e-5) {
+        result[0] = 0.5 - x - 1.5 * z;
+        result[1] = x - y + z;
+        result[2] = z;
+        result[3] = 0.5 + y - 1.5 * z;
+        result[4] = z;
+    } else if (z >= 0.0 && z <= 1.0
+        && 0.5 - y - 2.5 * z >= -1e-5
+        && -x + y >= -1e-5
+        && 0.5 + x - 2.5 * z >= -1e-5) {
+        result[0] = 0.5 - y - 1.5 * z;
+        result[1] = z;
+        result[2] = -x + y + z;
+        result[3] = 0.5 + x - 1.5 * z;
+        result[4] = z;
+    } else if (-x - y >= -1e-5
+        && x - y >= -1e-5
+        && -0.25 - 0.5 * y + 1.25 * z >= -1e-5
+        && 1.25 + 2.5 * y - 1.25 * z >= -1e-5) {
+        result[0] = 0.25 - x - 0.5 * y - 0.25 * z;
+        result[1] = 0.25 + x - 0.5 * y - 0.25 * z;
+        result[2] = 0.25 + 0.5 * y - 0.25 * z;
+        result[3] = result[2];
+        result[4] = z;
+    } else if (x - y >= -1e-5
+        && x + y >= -1e-5
+        && -0.25 + 0.5 * x + 1.25 * z >= -1e-5
+        && 1.25 - 2.5 * x - 1.25 * z >= -1e-5) {
+        result[0] = 0.25 - 0.5 * x - 0.25 * z;
+        result[1] = 0.25 + 0.5 * x - y - 0.25 * z;
+        result[2] = result[0];
+        result[3] = 0.25 + 0.5 * x + y - 0.25 * z;
+        result[4] = z;
+    } else if (-x + y >= -1e-5
+        && x + y >= -1e-5
+        && -0.25 + 0.5 * y + 1.25 * z >= -1e-5
+        && 1.25 - 2.5 * y - 1.25 * z >= -1e-5) {
+        result[0] = 0.25 - 0.5 * y - 0.25 * z;
+        result[1] = result[0];
+        result[2] = 0.25 - x + 0.5 * y - 0.25 * z;
+        result[3] = 0.25 + x + 0.5 * y - 0.25 * z;
+        result[4] = z;
+    } else {
+        // Fifth lateral cone; any remaining boundary roundoff belongs here.
+        result[0] = 0.25 - 0.5 * x - y - 0.25 * z;
+        result[1] = 0.25 + 0.5 * x - 0.25 * z;
+        result[2] = 0.25 - 0.5 * x + y - 0.25 * z;
+        result[3] = result[1];
+        result[4] = z;
+    }
+}
+
 void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
     // u.cube_dims.w is CUBE_SIZE (8), so this runtime bound is the six slots.
     // Keep it rolled: a literal bound here gets inlined and unrolled into every
@@ -1086,10 +1148,13 @@ void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
         cells[2] = ivec3(ai + parity, j + 1, bk - 1 + parity);
         cells[3] = ivec3(ai - 1 + parity, j + 1, bk + parity);
         cells[4] = ivec3(ai + parity, j + 1, bk + parity);
-        weights[1] = t * (1.0 - bu) * (1.0 - bv);
-        weights[2] = t * bu * (1.0 - bv);
-        weights[3] = t * (1.0 - bu) * bv;
-        weights[4] = t * bu * bv;
+        float pb[5];
+        giPyramidBarycentric(vec3(t * (bu - 0.5), t * (bv - 0.5), t), true, pb);
+        weights[0] = pb[4];
+        weights[1] = pb[0];
+        weights[2] = pb[1];
+        weights[3] = pb[2];
+        weights[4] = pb[3];
     } else if (da >= halfT && db >= halfT) {
         // Upward pyramid: lower square base, upper probe at its centre.
         float inv = 1.0 / (1.0 - t);
@@ -1101,11 +1166,17 @@ void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
         cells[2] = ivec3(i, j, k + 1);
         cells[3] = ivec3(i + 1, j, k + 1);
         cells[4] = ivec3(i + parity, j + 1, k + parity);
-        weights[0] = baseWeight * (1.0 - bu) * (1.0 - bv);
-        weights[1] = baseWeight * bu * (1.0 - bv);
-        weights[2] = baseWeight * (1.0 - bu) * bv;
-        weights[3] = baseWeight * bu * bv;
-        weights[4] = t;
+        float pb[5];
+        giPyramidBarycentric(
+            vec3((1.0 - t) * (bu - 0.5), (1.0 - t) * (bv - 0.5), t),
+            false,
+            pb
+        );
+        weights[0] = pb[0];
+        weights[1] = pb[1];
+        weights[2] = pb[2];
+        weights[3] = pb[3];
+        weights[4] = pb[4];
     } else if (da >= halfT) {
         // Tetrahedron around a lower-layer x-aligned edge. Its opposite edge
         // joins two upper probes flanking that edge in z.
@@ -1143,45 +1214,73 @@ void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
 // Last-resort coverage for the staggered half grid. Sparse Delaunay cells can
 // have every contributing probe inside solid geometry. That is a coverage hole
 // in the probe lattice, not a zero-irradiance sample: flat display ambient in
-// that hole produced hard wall-sized triangles in final shading. Find the
-// nearest valid probe (at most two coarse lattice cells away in every axis)
-// and use its reconstructed radiance instead.
+// that hole produced hard wall-sized triangles in final shading. Prefer axial
+// horizontal neighbors, then take the closest remaining valid probe within
+// two coarse lattice cells in every axis, using actual lattice positions.
 bool giNearestValidProbe(vec3 p, out ivec3 bestCell) {
     vec3 g = p / GI_SPACING + vec3(0.25);
     ivec3 center = ivec3(floor(g));
     ivec3 dims = giDims();
-    // Search outward in Chebyshev shells and stop at the first shell with any
-    // valid probe. Most holes are bordered immediately; this avoids testing
-    // the full 5x5x5 neighbourhood for every fallback pixel.
-    for (int radius = 1; radius <= 2; radius++) {
-        float bestDist2 = 1e30;
-        bool found = false;
-        for (int dz = -radius; dz <= radius; dz++) {
-            for (int dy = -radius; dy <= radius; dy++) {
-                for (int dx = -radius; dx <= radius; dx++) {
-                    if (max(abs(dx), max(abs(dy), abs(dz))) != radius) {
-                        continue;
-                    }
-                    ivec3 cell = center + ivec3(dx, dy, dz);
-                    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
-                        continue;
-                    }
-                    if (imageLoad(gi0, cell).a <= 0.0) {
-                        continue;
-                    }
-                    vec3 delta = giProbePosition(cell) - p;
-                    float dist2 = dot(delta, delta);
-                    if (dist2 < bestDist2) {
-                        bestDist2 = dist2;
-                        bestCell = cell;
-                        found = true;
-                    }
+    // Axially adjacent horizontal neighbors come first. They are the least
+    // likely to cross a trunk, wall, floor, or canopy boundary.
+    const ivec3 axial[4] = ivec3[4](
+        ivec3(1, 0, 0), ivec3(-1, 0, 0),
+        ivec3(0, 0, 1), ivec3(0, 0, -1)
+    );
+    float bestDist2 = 1e30;
+    bool found = false;
+    for (int n = 0; n < 4; n++) {
+        ivec3 cell = center + axial[n];
+        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
+            continue;
+        }
+        if (imageLoad(gi0, cell).a <= 0.0) {
+            continue;
+        }
+        vec3 delta = giProbePosition(cell) - p;
+        float dist2 = dot(delta, delta);
+        if (dist2 < bestDist2) {
+            bestDist2 = dist2;
+            bestCell = cell;
+            found = true;
+        }
+    }
+    if (found) {
+        return true;
+    }
+    // Then all remaining neighbors, closest first by their actual lattice
+    // positions. On the staggered lattice vertical neighbors may precede
+    // horizontal diagonals; on the regular lattice this follows its distances.
+    bestDist2 = 1e30;
+    found = false;
+    // Runtime-opaque bounds keep the driver from unrolling this 3x3x3 search
+    // into every shader that calls giNearestValidProbe.
+    int search = int(u.cube_dims.w) - 6; // 2: visits -1..1
+    for (int dy = 1 - search; dy < search; dy++) {
+        for (int dz = 1 - search; dz < search; dz++) {
+            for (int dx = 1 - search; dx < search; dx++) {
+                if (dx == 0 && dy == 0 && dz == 0) {
+                    continue;
+                }
+                ivec3 cell = center + ivec3(dx, dy, dz);
+                if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
+                    continue;
+                }
+                if (imageLoad(gi0, cell).a <= 0.0) {
+                    continue;
+                }
+                vec3 delta = giProbePosition(cell) - p;
+                float dist2 = dot(delta, delta);
+                if (dist2 < bestDist2) {
+                    bestDist2 = dist2;
+                    bestCell = cell;
+                    found = true;
                 }
             }
         }
-        if (found) {
-            return true;
-        }
+    }
+    if (found) {
+        return true;
     }
     return false;
 }
@@ -1239,7 +1338,20 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         }
         vec4 g0 = imageLoad(gi0, cell);
         if (g0.a <= 0.0) {
+#ifndef GI_VIS_DST_BINDING
+            // Negative coverage marks a vertex already filled by the update.
+            // Zero means unfilled (for example before the first sweep).
+            if (g0.a >= 0.0) {
+                ivec3 fallback;
+                if (!giNearestValidProbe(giProbePosition(cell), fallback)) {
+                    continue;
+                }
+                cell = fallback;
+                g0 = imageLoad(gi0, cell);
+            }
+#else
             continue;
+#endif
         }
         float w = kernel;
         if (useVisibility) {

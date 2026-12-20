@@ -143,6 +143,41 @@ vec3 validRaycastProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
     return candidate;
 }
 
+// Lattice coverage is a property of the probe field, not of each shading
+// sample. Fill an invalid vertex once per sweep from a valid neighbor so
+// final shading can interpolate every lattice cell without searching at
+// every pixel or every update ray. gi_copy seeds untouched cells each sweep.
+void fillInvalidProbe(ivec3 c, vec3 probePos) {
+    if (imageLoad(gi0, c).a > 0.0) {
+        // A genuinely valid probe. Marked prefills have negative coverage and
+        // are refreshed below so their borrowed radiance does not go stale.
+        return;
+    }
+    ivec3 source;
+    if (!giNearestValidProbe(probePos, source)) {
+        return;
+    }
+    vec4 filled = imageLoad(gi0, source);
+    // Negative coverage is visible to final interpolation but still invalid
+    // to update-ray sampling, so filled solid vertices never inject energy.
+    filled.a = -1.0;
+    imageStore(dst0, c, filled);
+    imageStore(dst1, c, imageLoad(gi1, source));
+    imageStore(dst2, c, imageLoad(gi2, source));
+    imageStore(dst3, c, imageLoad(gi3, source));
+    imageStore(dst4, c, imageLoad(gi4, source));
+    imageStore(dst5, c, imageLoad(gi5, source));
+    imageStore(dst6, c, imageLoad(gi6, source));
+    imageStore(dst7, c, imageLoad(gi7, source));
+    for (int vy = 0; vy < GI_VIS_H; vy++) {
+        for (int vx = 0; vx < GI_VIS_W; vx++) {
+            ivec3 sc = ivec3(source.x * GI_VIS_W + vx, source.y * GI_VIS_H + vy, source.z);
+            ivec3 dc = ivec3(c.x * GI_VIS_W + vx, c.y * GI_VIS_H + vy, c.z);
+            imageStore(giVisDst, dc, imageLoad(giVis, sc));
+        }
+    }
+}
+
 void main() {
     ivec3 c = ivec3(gl_GlobalInvocationID);
     c.z += pc.range.x;
@@ -154,6 +189,7 @@ void main() {
     vec3 probePos = giProbePosition(c);
     if (traceType == 1) {
         if (voxelAt(c) != 0) {
+            fillInvalidProbe(c, probePos);
             return;
         }
     } else {
@@ -170,6 +206,7 @@ void main() {
             false,
             classifyHit
         ) && dot(classifyHit.normal, classifyDir) > 0.0) {
+            fillInvalidProbe(c, probePos);
             return;
         }
     }
