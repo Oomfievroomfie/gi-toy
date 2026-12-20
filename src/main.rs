@@ -372,13 +372,20 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     let mut convergence_reported = false;
     let mut steady_total = std::time::Duration::ZERO;
     let mut steady_frames = 0u32;
+    let mut update_total = std::time::Duration::ZERO;
+    let mut update_frames = 0u32;
     for frame in 0..opts.frames {
         if frame + 1 == opts.frames {
             renderer.request_screenshot(opts.out.clone());
         }
+        let slice_before = renderer.gi_slice();
         let tick_start = Instant::now();
         renderer.render(eye, yaw, pitch)?;
         let tick_time = tick_start.elapsed();
+        if renderer.gi_slice() != slice_before {
+            update_total += tick_time;
+            update_frames += 1;
+        }
         if renderer.gi_converged() && !convergence_reported {
             convergence_reported = true;
             println!(
@@ -395,6 +402,13 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
             "headless: post-convergence frame average {:.3} ms over {} frames",
             steady_total.as_secs_f64() * 1000.0 / steady_frames as f64,
             steady_frames
+        );
+    }
+    if update_frames > 0 {
+        println!(
+            "headless: GI-update frame average {:.3} ms over {} frames",
+            update_total.as_secs_f64() * 1000.0 / update_frames as f64,
+            update_frames
         );
     }
     println!("headless: done in {:.2?}", start.elapsed());

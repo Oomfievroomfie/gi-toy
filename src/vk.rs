@@ -5183,6 +5183,11 @@ impl Renderer {
         self.gi_converged
     }
 
+    /// Current staged GI slice, for in-code timing of frames that update GI.
+    pub fn gi_slice(&self) -> i32 {
+        self.gi_slice
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if self.headless.is_some() {
             return;
