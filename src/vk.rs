@@ -294,10 +294,13 @@ impl SceneUbo {
         ubo.inv_view_proj = inv_view_proj.to_cols_array_2d();
         ubo.camera_pos = [eye.x, eye.y, eye.z, 1.0];
         ubo.sun_dir = [sun_dir.x, sun_dir.y, sun_dir.z, 0.0];
-        ubo.sun_color = [3.0, 2.75, 2.25, 0.0];
-        ubo.sky_zenith = [0.24, 0.42, 0.82, 0.0];
-        ubo.sky_horizon = [0.66, 0.75, 0.88, 0.0];
-        ubo.sky_ground = [0.10, 0.11, 0.13, 0.0];
+        // Keep the clear-sky dome near 15% of horizontal daylight luminance at
+        // this sun elevation. The GI probe update consumes the same sun and
+        // sky radiance terms, so this balances the source energies there too.
+        ubo.sun_color = [3.45, 3.1625, 2.5875, 0.0];
+        ubo.sky_zenith = [0.144, 0.252, 0.492, 0.0];
+        ubo.sky_horizon = [0.396, 0.45, 0.528, 0.0];
+        ubo.sky_ground = [0.06, 0.066, 0.078, 0.0];
         ubo.gi_params = [
             1.0,
             if gi_enabled { 1.0 } else { 0.0 },
