@@ -17,9 +17,11 @@ void main() {
 
     vec3 sky = skyRadiance(dir);
     float sun = max(dot(dir, normalize(u.sun_dir.xyz)), 0.0);
-    // A soft glow plus a small disc; GI rays only see the dome without the
-    // disc so the direct sun is not counted twice.
-    sky += u.sun_color.rgb * (0.055 * pow(sun, 48.0) + 3.0 * pow(sun, 1200.0));
+    // A soft glow plus a small disc in the two direct-sun modes; GI rays only
+    // see the dome without the disc so the direct sun is not counted twice.
+    if (u.shadow_params.x > 0.25) {
+        sky += u.sun_color.rgb * (0.055 * pow(sun, 48.0) + 3.0 * pow(sun, 1200.0));
+    }
 
     vec3 col = sky * u.gi_params.x;
     out_color = vec4(col, 1.0);

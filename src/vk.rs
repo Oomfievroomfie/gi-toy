@@ -88,6 +88,51 @@ impl LightingMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SunlightMode {
+    SunAndShadow,
+    SunOnly,
+    AmbientOnly,
+}
+
+impl SunlightMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SunlightMode::SunAndShadow => "sun+shadow",
+            SunlightMode::SunOnly => "just sun",
+            SunlightMode::AmbientOnly => "ambient only",
+        }
+    }
+
+    fn hud_label(self) -> &'static str {
+        match self {
+            SunlightMode::SunAndShadow => "SUN+SHADOW",
+            SunlightMode::SunOnly => "JUST SUN",
+            SunlightMode::AmbientOnly => "AMBIENT ONLY",
+        }
+    }
+
+    fn code(self) -> f32 {
+        match self {
+            SunlightMode::SunAndShadow => 1.0,
+            SunlightMode::SunOnly => 0.5,
+            SunlightMode::AmbientOnly => 0.0,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            SunlightMode::SunAndShadow => SunlightMode::SunOnly,
+            SunlightMode::SunOnly => SunlightMode::AmbientOnly,
+            SunlightMode::AmbientOnly => SunlightMode::SunAndShadow,
+        }
+    }
+
+    pub fn uses_csm(self) -> bool {
+        self == SunlightMode::SunAndShadow
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TraceMode {
     /// 1 = J-TRACE: jittered hardware ray query over the opaque mesh.
@@ -174,6 +219,7 @@ struct SceneUbo {
     view_v: [[f32; 4]; VIEW_COUNT],
     shadow_vp: [[[f32; 4]; 4]; CASCADE_COUNT],
     shadow_splits: [f32; CASCADE_COUNT],
+    /// x = sunlight mode (1 sun+shadow, 0.5 just sun, 0 ambient only).
     shadow_params: [f32; 4],
     /// 6 cube faces * 32 * 32 direction cells, four view-index bytes per u32.
     view_lut: [u32; 1536],
@@ -223,7 +269,7 @@ impl SceneUbo {
         gi_enabled: bool,
         trace_mode: TraceMode,
         cascades: &CsmCascades,
-        csm_enabled: bool,
+        sunlight_mode: SunlightMode,
     ) -> Self {
         let forward = Vec3::new(
             -yaw.sin() * pitch.cos(),
@@ -294,7 +340,7 @@ impl SceneUbo {
             ubo.shadow_splits[i] = cascades.splits[i];
         }
         ubo.shadow_params = [
-            if csm_enabled { 1.0 } else { 0.0 },
+            sunlight_mode.code(),
             SHADOW_FAR as f32 + 1.0 - 0.05,
             0.0,
             0.0,
@@ -4845,7 +4891,7 @@ fn hud_lines(
     trace_mode: TraceMode,
     billboard_mode: BillboardMode,
     vsync: bool,
-    csm: bool,
+    sunlight_mode: SunlightMode,
     fps: f32,
     view_count: usize,
     impostor_completed: usize,
@@ -4857,7 +4903,7 @@ fn hud_lines(
     );
     let view = billboard_mode.label();
     let vsync_label = if vsync { "ON" } else { "OFF" };
-    let csm_label = if csm { "ON" } else { "OFF" };
+    let sunlight_label = sunlight_mode.hud_label();
     let mut line2 = match mode {
         LightingMode::Gi => {
             let gi_state = if impostor_completed >= impostor_total {
@@ -4866,23 +4912,18 @@ fn hud_lines(
                 "GI WAIT"
             };
             format!(
-                "{}  TRACE {}  VIEW {}  VSYNC {}  CSM {}",
+                "{}  TRACE {}  VIEW {}  VSYNC {}  {}",
                 gi_state,
                 trace_mode.label(),
                 view,
                 vsync_label,
-                csm_label
+                sunlight_label
             )
         }
         LightingMode::NoGi => {
-            let shadow_label = if csm {
-                "SUN CSM SHADOWS"
-            } else {
-                "SUN UNSHADOWED"
-            };
             format!(
-                "GI OFF  {}  VIEW {}  VSYNC {}  CSM {}",
-                shadow_label, view, vsync_label, csm_label
+                "GI OFF  {}  VIEW {}  VSYNC {}",
+                sunlight_label, view, vsync_label
             )
         }
     };
@@ -4983,7 +5024,7 @@ pub struct Renderer {
     /// GI/sun-shadow ray tracing strategy: all-impostor IX, J-TRACE, or Raycast.
     trace_mode: TraceMode,
     vsync: bool,
-    csm_enabled: bool,
+    sunlight_mode: SunlightMode,
     reflection_dda_debug: bool,
     fps_window_start: std::time::Instant,
     fps_window_frames: u32,
@@ -5061,7 +5102,7 @@ impl Renderer {
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
                 vsync: true,
-                csm_enabled: false,
+                sunlight_mode: SunlightMode::SunAndShadow,
                 reflection_dda_debug: false,
                 fps_window_start: std::time::Instant::now(),
                 fps_window_frames: 0,
@@ -5224,7 +5265,7 @@ impl Renderer {
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
                 vsync: true,
-                csm_enabled: false,
+                sunlight_mode: SunlightMode::SunAndShadow,
                 reflection_dda_debug: false,
                 fps_window_start: std::time::Instant::now(),
                 fps_window_frames: 0,
@@ -5423,19 +5464,18 @@ impl Renderer {
         enabled
     }
 
-    pub fn csm_enabled(&self) -> bool {
-        self.csm_enabled
+    pub fn sunlight_mode(&self) -> SunlightMode {
+        self.sunlight_mode
     }
 
-    /// Replace direct-sun visibility with cascaded shadow map sampling.
-    /// GI probe accumulation and the trace types themselves are unchanged.
-    pub fn toggle_csm(&mut self) -> bool {
-        self.csm_enabled = !self.csm_enabled;
-        self.csm_enabled
+    pub fn set_sunlight_mode(&mut self, mode: SunlightMode) {
+        self.sunlight_mode = mode;
     }
 
-    pub fn set_csm_enabled(&mut self, enabled: bool) {
-        self.csm_enabled = enabled;
+    /// Cycle direct sunlight: sun+shadow -> just sun -> ambient only.
+    pub fn cycle_sunlight_mode(&mut self) -> SunlightMode {
+        self.sunlight_mode = self.sunlight_mode.next();
+        self.sunlight_mode
     }
 
     /// Debug reference: trace water reflection rays with exact non-aligned
@@ -6035,7 +6075,9 @@ impl Renderer {
             dev.cmd_end_rendering(cb);
         } else {
             let (opaque_pipeline, water_pipeline) = if self.trace_mode == TraceMode::ImpostorAll {
-                let fast = self.gi_enabled && self.csm_enabled && !self.reflection_dda_debug;
+                let fast = self.gi_enabled
+                    && self.sunlight_mode.uses_csm()
+                    && !self.reflection_dda_debug;
                 if fast {
                     (self.gfx.world_opaque_ix_fast, self.gfx.world_water_ix_fast)
                 } else {
@@ -6319,7 +6361,7 @@ impl Renderer {
             self.trace_mode,
             self.billboard_mode,
             self.vsync,
-            self.csm_enabled,
+            self.sunlight_mode,
             self.fps_display,
             self.impostor_view_count,
             self.impostor.completed_cubes,
@@ -6407,7 +6449,7 @@ impl Renderer {
             gi_active,
             self.trace_mode,
             &cascades,
-            self.csm_enabled,
+            self.sunlight_mode,
         );
         ubo.gi_params[3] = if self.reflection_dda_debug { 1.0 } else { 0.0 };
         ubo.shadow_params[2] = if self.billboard_mode == BillboardMode::ImpostorLit {
@@ -6485,7 +6527,7 @@ impl Renderer {
         // Billboard debug view replaces all lit shading: do not spend any
         // frames updating GI history or the shadow maps while it is active.
         let shadow_pass_paused = self.billboard_mode == BillboardMode::Impostor;
-        if self.csm_enabled && !shadow_pass_paused {
+        if self.sunlight_mode.uses_csm() && !shadow_pass_paused {
             self.record_shadow_pass(cb, frame);
         }
 
@@ -6711,7 +6753,7 @@ impl Renderer {
             gi_active,
             self.trace_mode,
             &cascades,
-            self.csm_enabled,
+            self.sunlight_mode,
         );
         ubo.gi_params[3] = if self.reflection_dda_debug { 1.0 } else { 0.0 };
         ubo.shadow_params[2] = if self.billboard_mode == BillboardMode::ImpostorLit {
@@ -6756,7 +6798,7 @@ impl Renderer {
         let dev = &dev_owned;
 
         let shadow_pass_paused = self.billboard_mode == BillboardMode::Impostor;
-        if self.csm_enabled && !shadow_pass_paused {
+        if self.sunlight_mode.uses_csm() && !shadow_pass_paused {
             self.record_shadow_pass(cb, frame_slot);
         }
 
@@ -7088,5 +7130,19 @@ mod tests {
     #[test]
     fn gi_sweeps_cover_every_slice() {
         assert_eq!(GI_WZ % GI_SLICES_PER_FRAME, 0);
+    }
+
+    #[test]
+    fn sunlight_modes_cycle_through_all_three_states() {
+        let shadowed = SunlightMode::SunAndShadow;
+        assert_eq!(shadowed.label(), "sun+shadow");
+        assert_eq!(shadowed.code(), 1.0);
+        let sun = shadowed.next();
+        assert_eq!(sun.label(), "just sun");
+        assert_eq!(sun.code(), 0.5);
+        let ambient = sun.next();
+        assert_eq!(ambient.label(), "ambient only");
+        assert_eq!(ambient.code(), 0.0);
+        assert_eq!(ambient.next(), shadowed);
     }
 }

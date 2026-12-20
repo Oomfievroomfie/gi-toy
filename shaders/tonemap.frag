@@ -11,8 +11,10 @@
 
 #ifdef FIXED_CSM
 #define USE_CSM (FIXED_CSM > 0)
+#define USE_SUN (FIXED_CSM > 0)
 #else
-#define USE_CSM (u.shadow_params.x > 0.5)
+#define USE_CSM (u.shadow_params.x > 0.75)
+#define USE_SUN (u.shadow_params.x > 0.25)
 #endif
 #ifdef FIXED_LIGHTING_MODE
 #define LIGHTING_MODE float(FIXED_LIGHTING_MODE)
@@ -94,7 +96,7 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     if (ndl > 0.0 && USE_CSM) {
         visibility = sampleCsm(rh.pos + sunDir * sunBias, rn, ndl);
     }
-    vec3 direct = u.sun_color.rgb * (ndl * visibility);
+    vec3 direct = USE_SUN ? u.sun_color.rgb * (ndl * visibility) : vec3(0.0);
     vec3 indirect = vec3(0.0);
     if (gi_enabled) {
         indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
@@ -210,7 +212,7 @@ void main() {
             if (ndl > 0.0 && USE_CSM) {
                 visibility = sampleCsm(v_pos, n, ndl);
             }
-            vec3 direct = u.sun_color.rgb * (ndl * visibility);
+            vec3 direct = USE_SUN ? u.sun_color.rgb * (ndl * visibility) : vec3(0.0);
             vec3 indirect = vec3(0.0);
             if (gi_enabled) {
                 indirect = sampleGiBounce(v_pos + n * 0.75, n);
@@ -254,7 +256,7 @@ void main() {
             float geo = geoSmithBeckmann(n, viewDir, sunDir, alpha);
             float specFresnel = f0 + (1.0 - f0)
                 * pow(1.0 - clamp(dot(viewDir, halfDir), 0.0, 1.0), 5.0);
-            float sunGlint = specFresnel * D * geo * visibility;
+            float sunGlint = USE_SUN ? specFresnel * D * geo * visibility : 0.0;
             vec3 sunSpec = u.sun_color.rgb * sunGlint;
             vec3 body = vec3(0.018, 0.060, 0.075) * indirect;
             float bodyOpacity = 0.22;

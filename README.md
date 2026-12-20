@@ -44,7 +44,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `N` | Cycle the active impostor view set: **tilted 34 -> Tammes 32 -> classic 26 -> Tammes 16 -> tilted 34**. Resets GI accumulation |
 | `B` | Cycle GI trace type: **J-TRACE -> Raycast -> IX (all impostors, default)** -> J-TRACE. J-TRACE and Raycast are skipped when the GPU/driver lacks ray-query support. Clears GI history |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
-| `M` | Toggle cascaded shadow maps for final direct-sun visibility |
+| `M` | Cycle sunlight mode: **sun+shadow -> just sun -> ambient only**. Sun+shadow uses CSM; just sun is unshadowed; ambient only disables direct sunlight |
 | `T` | Toggle water reflection: GI probe-field approximation ↔ brute-force non-aligned DDA debug reference |
 | `F12` | Save a screenshot to `screenshots/gitoy_<time>.png` |
 | `Ctrl+C` | Copy the exact camera pose as `X,Y,Z,YAW,PITCH` (also usable directly with `--camera`) |
@@ -53,7 +53,7 @@ Click the window to capture the mouse for first-person noclip flight.
 
 The demo starts in the air above the forest. If the executable is launched without an attached terminal, its console window is hidden at startup; launching it from a terminal keeps the logs visible.
 
-The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / no GI with CSM or unshadowed sun), trace type (J-TRACE / RAYCAST / IX), view (mesh/billboards), vsync state, CSM on/off and a frame-time readout.
+The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: camera position, yaw/pitch, lighting mode (GI / no GI), trace type (J-TRACE / RAYCAST / IX), view (mesh/billboards), vsync state, sunlight mode (SUN+SHADOW / JUST SUN / AMBIENT ONLY) and a frame-time readout.
 
 ### Headless mode (offscreen, no window)
 
@@ -76,7 +76,7 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--frames N` | Number of frames to render; each frame updates 8 GI z-slices (default 512) |
 | `--width W`, `--height H` | Output size (default 1280 × 720) |
 | `--camera X,Y,Z,YAW,PITCH` | Camera eye and look angles in radians |
-| `--gi-off` | Non-GI fallback: hemisphere ambient gradient plus CSM direct sun when `--csm` is enabled, or unshadowed direct sun otherwise (no GI accumulation; history is cleared) |
+| `--gi-off` | Non-GI fallback: hemisphere ambient gradient plus the selected sunlight mode (no GI accumulation; history is cleared) |
 | `--impostor-debug` | Draw the billboard debug view |
 | `--impostor-lit-debug` | Billboard debug view using rendered impostor normals and current sun shadows |
 | `--impostor-trace-debug` | Fullscreen water-style non-aligned impostor/GI trace debug view (`--impostor-gitrace-debug` is an alias) |
@@ -87,7 +87,9 @@ The windowed build draws a small 5×7 bitmap-font debug HUD at the top-left: cam
 | `--j-trace` | GI trace type J-TRACE: jittered hardware ray queries over the opaque world mesh |
 | `--ix` | GI trace type IX: use impostor views for every cube, including intra-cell raytracing |
 | `--raycast` | GI trace type Raycast: hardware ray-query traversal of the opaque world mesh (error if unsupported) |
-| `--csm` | Enable cascaded shadow maps for final direct-sun visibility (enabled by default) |
+| `--csm` | Sunlight mode: sun+shadow (CSM direct-sun shadows, default) |
+| `--no-csm` | Sunlight mode: just sun (unshadowed direct sun) |
+| `--ambient-only` | Sunlight mode: ambient only (no direct sun, water glint, reflected direct sun, or sky sun disc) |
 | `--reflection-dda-debug` | Water reflection debug reference: trace the arbitrary reflection direction with exact voxel DDA |
 | `-h`, `--help` | Show usage |
 
@@ -115,7 +117,7 @@ For every non-empty 8³ metacube the CPU builds one billboard quad lying in the 
 4. reconstructs the displaced point and writes `gl_FragDepth` so the billboards depth-sort against each other,
 5. in the first debug mode uses only simple view-axis lighting (no world DDA, terrain mesh, GI field, or actual-world shadows).
 
-The lit billboard mode samples a rendered world-normal impostor atlas (the same active view set; world-space normals encoded as `n*0.5+0.5` and compressed to BC1) at the displaced lookup. It lights with those per-texel normals using the current direct-sun shadow method — CSM when enabled, otherwise the current GI trace mode's shadow tracer, or exact DDA in the no-GI DDA-shadows mode — and does not enable or sample GI.
+The lit billboard mode samples a rendered world-normal impostor atlas (the same active view set; world-space normals encoded as `n*0.5+0.5` and compressed to BC1) at the displaced lookup. It lights with those per-texel normals using the selected sunlight mode — CSM in sun+shadow, unshadowed direct sun in just sun, and no direct sun in ambient only — and does not enable or sample GI.
 The fourth mode is a fullscreen impostor/GI trace debug view rather than billboard sampling. Each camera ray uses the same non-aligned path as a water reflection: nearest-view `viewLookup(dir)`, `alignedHint=false` (reprojected impostor lookup), the same reflected-hit shading, and the `T` DDA debug switch. This exposes the actual impostor trace result seen by water-style secondary rays.
 
 The remaining cracks between neighboring billboards are inherent to this coarse 34-view, 32 × 32 impostor approximation. No conservative rasterization, dilation, or world expansion is used.
@@ -159,7 +161,7 @@ Impostor generation is incremental during regular rendering: after filling every
 - The lookup shift is a single basic displacement step (non-POM): the first depth sample estimates the surface position along the ray, the lookup is moved to that projected position, and the final sample is taken there.
 - The usual view selection is skipped when a caller already knows the matching view: GI view-aligned rays pass their exact view index, while shadow and water-reflection rays use a precomputed 6-face by 32x32 direction-to-view table in the UBO. Both avoid repeating the active view-set search in every crossed metacube. The UBO also carries each view's opposite-view index for the IX same-cell test. Only exact GI view rays set the aligned hint; reflection and shadow hints still take the reprojected lookup path.
 - Impostor sampling uses `texelFetch` directly on the BC arrays. GI compute reconstructs shading normals from four BC4 depth neighbor fetches (the alpha/color lookup at the hit is reused from the final coverage test); final-pass water reflections read the pre-rendered BC1 world-normal atlas with a single fetch instead of the depth gradient.
-- All normal world draws split opaque vertices from the appended water vertices. IX uses specialized opaque/water fragment pipelines (fixed trace type) with additional fast variants for GI-on + CSM-on; the hardware-ray-query modes have their own opaque/water variants. The opaque pass writes the world gbuffer (HDR color + depth). The water pass writes a separate water gbuffer of only normals and linear surface depth, depth-testing read-only against the world depth with no overdraw. The final tonemap pass computes every water color and the fog composite from both gbuffers; no global water height is assumed.
+- All normal world draws split opaque vertices from the appended water vertices. IX uses specialized opaque/water fragment pipelines (fixed trace type) with additional fast variants for GI-on + sun+shadow; the hardware-ray-query modes have their own opaque/water variants. The opaque pass writes the world gbuffer (HDR color + depth). The water pass writes a separate water gbuffer of only normals and linear surface depth, depth-testing read-only against the world depth with no overdraw. The final tonemap pass computes every water color and the fog composite from both gbuffers; no global water height is assumed.
 - Hit acceptance uses an EARLY tolerance of 0.35 world units behind the cube/ray origin and a LATE tolerance of 1.05 world units beyond the interval. The early tolerance must stay below the 0.6-world-unit normal bias: at the old 1.05 value, points just above a hillside were accepted as hits behind the ray origin, creating false grazing-sun GI shadows on the trimesh hillside. The voxel world at the original sunlight angle was visually unchanged.
 - Each cube's impostor is built from its **own isolated solid occupancy**: faces on a cube boundary are kept even when the adjacent world voxel is solid. Otherwise solid-to-solid boundaries vanish from the views and rays tunnel through thick rock. (Interior solid-to-solid faces remain hidden, same as in the normal mesh.)
 - Transparent sky is returned when the ray leaves the world.
@@ -167,12 +169,14 @@ Impostor generation is incremental during regular rendering: after filling every
 
 No ray-tracing hardware or RT extensions are used.
 
-### Cascaded shadow map (`M` / `--csm`)
+### Sunlight mode (`M` / `--csm` / `--no-csm` / `--ambient-only`)
 
 - Optional 4-cascade `D32_SFLOAT` shadow maps, 2048 × 2048 per cascade, rendered depth-only from the static terrain mesh with orthographic light views fitted to isotropic spheres around the camera. The shadow maps are per-frame-slot double buffered.
 - Cascades are selected by radial distance from the camera, and their light-view fits depend only on camera position and sun direction — camera yaw, pitch and aspect do not affect them.
-- Final direct-sun visibility uses CSM when enabled; CSM is not used inside GI probe computation. GI probe primary rays and their real-sun-direction visibility rays still use the selected trace type.
-- GI probe primary rays and their real-sun-direction visibility rays use the selected trace type. CSM only replaces the final direct-sun visibility.
+- **sun+shadow**: final direct sunlight uses the shadow maps. The shadow pass is skipped in the other two modes.
+- **just sun**: final direct sunlight is unshadowed.
+- **ambient only**: final direct sunlight, water sun glint, direct sun in reflected hits, and the sky sun disc are disabled. The selected GI or hemisphere indirect source is unchanged.
+- CSM is not used inside GI probe computation. GI probe primary rays and their real-sun-direction visibility rays always use the selected trace type and still bake sunlight in ambient-only mode.
 
 ### 4. GI accumulation
 
@@ -190,9 +194,9 @@ No ray-tracing hardware or RT extensions are used.
   - The result is projected into L1 SH (with the 4π measure factor), then blended into the probe with `alpha = 1 / (count + 1)` until the probe reaches 128 samples. Probes at 128 are skipped by `gi_update.comp`.
   - After blending, the L1 coefficients are constrained to keep the reconstructed radiance nonnegative: `|L1| <= L0 * Y0 / Y1`. An unconstrained L1 projection of a bright, localized patch develops a negative lobe (SH ringing), which shows up as a black ring around the patch and grows as the GI converges.
 - GI runs for a fixed **16 sweeps** (16 frames per sweep at 8 slices per frame). The write generation is seeded from the frozen source once at the start of each sweep, not copied again over slices already completed. After the sixteenth sweep completes, the history copy and slice-update dispatches are skipped entirely. There is no convergence threshold or probe-statistics readback. A reset, lighting-mode change, or trace-type change restarts accumulation and updates.
-- While any impostor/billboard debug view (`V` / `--impostor-debug` / `--impostor-lit-debug` / `--impostor-trace-debug`) is active, GI updates are paused. The plain debug mode also skips the CSM shadow pass; the lit and trace debug modes run the CSM shadow pass when CSM is enabled so their rendered normals receive the current sun shadows. GI state/history is frozen and resumes when the debug view is left.
-- With GI on, terrain fragments add direct sun (CSM when enabled; otherwise unshadowed) plus the visibility-weighted indirect SH field. If the lookup has no valid weighted probes, it falls back to the same hemisphere ambient gradient instead of black.
-- With GI off there are two fallback lighting paths. Both use a hemisphere ambient gradient and skip GI lookups. With CSM enabled, direct sun is shadowed by CSM (the no-GI + CSM mode); with CSM disabled, direct sun is unshadowed. Leaving GI clears both ping-pong history sets.
+- While any impostor/billboard debug view (`V` / `--impostor-debug` / `--impostor-lit-debug` / `--impostor-trace-debug`) is active, GI updates are paused. The plain debug mode also skips the CSM shadow pass; the lit and trace debug modes run it only in sun+shadow mode so their rendered normals receive the current sun shadows. GI state/history is frozen and resumes when the debug view is left.
+- With GI on, terrain fragments add direct sunlight according to the sunlight mode plus the visibility-weighted indirect SH field. If the lookup has no valid weighted probes, it falls back to the same hemisphere ambient gradient instead of black.
+- With GI off, terrain uses a hemisphere ambient gradient plus the selected sunlight mode and skips GI lookups. In ambient-only mode this leaves only the hemisphere ambient gradient and sky. Leaving GI clears both ping-pong history sets.
 
 The GI field is progressive and temporally accumulated (DDGI-style probe grid with L1 radiance), not a per-frame direct solve.
 

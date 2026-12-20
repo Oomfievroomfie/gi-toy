@@ -12,8 +12,10 @@
 
 #ifdef FIXED_CSM
 #define USE_CSM (FIXED_CSM > 0)
+#define USE_SUN (FIXED_CSM > 0)
 #else
-#define USE_CSM (u.shadow_params.x > 0.5)
+#define USE_CSM (u.shadow_params.x > 0.75)
+#define USE_SUN (u.shadow_params.x > 0.25)
 #endif
 #ifdef FIXED_LIGHTING_MODE
 #define LIGHTING_MODE float(FIXED_LIGHTING_MODE)
@@ -112,16 +114,16 @@ void main() {
     float lighting_mode = LIGHTING_MODE;
     bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
 
-    // Direct sunlight uses CSM when enabled; otherwise GI direct sun is
-    // unshadowed. On water this visibility is
-    // used only by the sun's specular glint below; the water body and world
-    // reflections are not shadowed by the water surface's own visibility.
+    // Direct sunlight follows the sunlight mode: CSM shadows, unshadowed sun,
+    // or ambient only (no direct sun). On water this visibility is used only
+    // by the sun's specular glint below; the water body and world reflections
+    // are not shadowed by the water surface's own visibility.
     float ndl = max(dot(n, sunDir), 0.0);
     float visibility = 1.0;
     if (ndl > 0.0 && USE_CSM) {
         visibility = sampleCsm(v_pos, n, ndl);
     }
-    vec3 direct = u.sun_color.rgb * (ndl * visibility);
+    vec3 direct = USE_SUN ? u.sun_color.rgb * (ndl * visibility) : vec3(0.0);
 
     // Indirect light. With GI on this is the trilinearly interpolated probe
     // field. Non-GI mode uses a typical hemisphere ambient gradient instead:

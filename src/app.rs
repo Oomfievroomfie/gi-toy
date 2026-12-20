@@ -1,6 +1,6 @@
 //! Window, first-person noclip camera and input handling (winit 0.30).
 
-use crate::vk::{BillboardMode, LightingMode, Renderer};
+use crate::vk::{BillboardMode, LightingMode, Renderer, SunlightMode};
 use glam::Vec3;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -221,29 +221,22 @@ impl AppState {
             BillboardMode::ImpostorLit => "IMPOSTOR BILLBOARDS + NORMALS + SHADOWS",
             BillboardMode::ImpostorTrace => "IMPOSTOR TRACE DEBUG",
         };
-        let trace = match lighting {
-            LightingMode::Gi => self.renderer.trace_mode().label(),
-            LightingMode::NoGi => "UNSHADOWED",
-        };
+        let trace = self.renderer.trace_mode().label();
+        let sunlight = self.renderer.sunlight_mode().label();
         let vsync = if self.renderer.vsync_enabled() {
             "on"
         } else {
             "off"
         };
-        let csm = if self.renderer.csm_enabled() {
-            "on"
-        } else {
-            "off"
-        };
         self.window.set_title(&format!(
-            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | csm {} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  U: vsync  M: csm  F12: screenshot  Esc: release mouse",
+            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  U: vsync  M: cycle sun  F12: screenshot  Esc: release mouse",
             fps,
             lighting.label(),
             view,
             trace,
             self.renderer.impostor_view_count(),
             vsync,
-            csm
+            sunlight
         ));
     }
 
@@ -362,8 +355,8 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        renderer.set_csm_enabled(true);
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / IX), U toggle vsync, M toggle cascaded shadow maps, F12 screenshot, Esc release mouse.");
+        renderer.set_sunlight_mode(SunlightMode::SunAndShadow);
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / IX), U toggle vsync, M cycle sunlight (sun+shadow / just sun / ambient only), F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
         let now = Instant::now();
@@ -515,11 +508,8 @@ impl ApplicationHandler for App {
                                 );
                             }
                             KeyCode::KeyM => {
-                                let enabled = state.renderer.toggle_csm();
-                                println!(
-                                    "cascaded shadow maps: {}",
-                                    if enabled { "on" } else { "off" }
-                                );
+                                let mode = state.renderer.cycle_sunlight_mode();
+                                println!("sunlight: {}", mode.label());
                             }
                             KeyCode::KeyT => {
                                 let enabled = state.renderer.toggle_reflection_dda_debug();

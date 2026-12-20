@@ -28,6 +28,7 @@ J-TRACE uses pure deterministic per-ray 3D sub-probe origin jitter on every prob
 - Missing-probe neighbors prefer the four axially adjacent horizontal probes first, then the closest remaining valid probe by actual lattice position. This ordering differs between staggered and regular lattices because their physical neighbor distances differ. The current implementation checks the immediate 3×3×3 neighborhood only; the wider radius-2 search was inherited and removed.
 - GI progress runs on the compute-only queue family, driven by main-thread permits with an in-flight fence and no independent worker thread or generation/permit handshake. Shared buffers/images use concurrent sharing when the graphics and GI families differ. The older same-family and worker measurements are obsolete; do not undo this scheduling to chase old timings.
 - The fixed 16-sweep budget is intentional. Do not make convergence use extra sweeps, lazy pipelines, or special diagnostic-only shader variants to hide a cost.
+- `M` cycles the final direct-sunlight mode: sun+shadow (CSM), just sun (unshadowed), and ambient only (no direct sun, glint, reflected direct sun, or sky sun disc). It is independent of `G`: ambient only leaves the selected GI or hemisphere indirect source and GI probe sunlight baking unchanged. `shadow_params.x` encodes the three modes as 1, 0.5, and 0.
 
 Useful historical measurements, not repeated-benchmark targets: the accepted full-density reference was roughly 1.8 ms post-convergence and about 12.5 s to converge in the old benchmark; staggered half grid cut probe count and post tick time. After the compute-only queue fix, a 2500-frame Raycast trial measured about 3.37 ms active frames and 13.26 s convergence. Cold pipeline creation had been reduced from about 30 s to 7.5 s by rolling loops and restoring eager generic update pipelines. The barycentric candidate's measured baseline in the same session was about 10.8–11.4 s initialization versus the untouched `9dd07b8` reference at 11.41 s; use fresh cold measurements each time, not these numbers as a substitute.
 
@@ -68,7 +69,7 @@ Pixelated albedo and direct sun shadows can hide or imitate indirect-light artif
 To isolate the GI indirect field, keep sunlight **inside GI probe updates** (it is what GI transports), but remove it from final shading:
 
 1. Preserve the current executable, output image, and `git diff` before diagnostic edits.
-2. In `src/main.rs` (`run_headless`), temporarily set `let csm_enabled = false;`.
+2. Pass `--ambient-only` so final direct sunlight is disabled.
 3. In `shaders/world.frag`, temporarily set the non-water `albedo` to `vec3(1.0)` after the atlas lookup, and after final-pass direct light is computed set `direct = vec3(0.0);`.
 4. Do **not** zero direct sun in `shaders/gi_update.comp`. The sun baked into probes is required for GI to do anything.
 5. Leave probe updates, traversal, validity filling, facing weights, and visibility moments at shipping settings unless isolating those layers.

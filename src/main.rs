@@ -27,14 +27,16 @@ HEADLESS OPTIONS:
   --width W                 Output width in pixels (default: 1280)
   --height H                Output height in pixels (default: 720)
   --camera X,Y,Z,YAW,PITCH  Camera eye and look angles in radians (default: elevated scenic view, yaw -0.88, pitch -0.33)
-  --gi-off                  Non-GI fallback: hemisphere ambient; --csm selects CSM sun shadows
+  --gi-off                  Non-GI fallback: hemisphere ambient plus selected sunlight mode
   --impostor-debug          Billboards showing each metacube's selected impostor view (debug view)
   --impostor-lit-debug      Billboards with impostor normals and current sun-shadow mode
   --impostor-trace-debug    Fullscreen water-style non-aligned impostor/GI trace debug view
   --j-trace                 GI trace type J-TRACE: jittered hardware raytracing over the opaque world mesh
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
   --raycast                 GI trace type Raycast: hardware ray queries over the opaque world mesh
-  --csm                     Enable cascaded shadow maps for direct-sun shadows
+  --csm                     Sunlight mode: sun+shadow (CSM shadows, default)
+  --no-csm                  Sunlight mode: just sun (unshadowed direct sun)
+  --ambient-only            Sunlight mode: ambient only (no direct sun)
   --reflection-dda-debug    Water reflection debug reference: brute-force non-aligned voxel DDA
   --views26                  Use the classic 26-view impostor atlas instead of the 34-view tilted set
   --views16                  Use the Tammes 16-view impostor atlas
@@ -50,13 +52,13 @@ WINDOW CONTROLS:
   W A S D             Fly relative to the view
   Space / Shift       Fly up / down
   Ctrl                Speed boost
-  G                   Cycle lighting: GI -> no GI (M selects CSM shadows)
+  G                   Cycle lighting: GI -> no GI (M selects sunlight mode)
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug -> impostor trace debug
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
   B                   Cycle GI trace type: J-TRACE -> Raycast -> IX, clears GI history
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
-  M                   Toggle cascaded shadow maps for direct sun
+  M                   Cycle sunlight: sun+shadow -> just sun -> ambient only
   T                   Toggle water reflections: GI probe field <-> brute-force DDA debug
   F12                 Save a screenshot to screenshots/gitoy_<time>.png
   Esc                 Release mouse capture (never closes the application)
@@ -78,7 +80,7 @@ struct HeadlessOptions {
     gi: bool,
     billboard_mode: vk::BillboardMode,
     trace_mode: vk::TraceMode,
-    csm: bool,
+    sunlight_mode: vk::SunlightMode,
     reflection_dda_debug: bool,
     views26: bool,
     views16: bool,
@@ -120,7 +122,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut gi = true;
     let mut billboard_mode = vk::BillboardMode::Normal;
     let mut trace_mode = vk::TraceMode::ImpostorAll;
-    let mut csm = true;
+    let mut sunlight_mode = vk::SunlightMode::SunAndShadow;
     let mut reflection_dda_debug = false;
     let mut views26 = false;
     let mut views16 = false;
@@ -194,7 +196,15 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 saw_headless_only_option = true;
             }
             "--csm" => {
-                csm = true;
+                sunlight_mode = vk::SunlightMode::SunAndShadow;
+                saw_headless_only_option = true;
+            }
+            "--no-csm" => {
+                sunlight_mode = vk::SunlightMode::SunOnly;
+                saw_headless_only_option = true;
+            }
+            "--ambient-only" => {
+                sunlight_mode = vk::SunlightMode::AmbientOnly;
                 saw_headless_only_option = true;
             }
             "--reflection-dda-debug" => {
@@ -245,7 +255,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             gi,
             billboard_mode,
             trace_mode,
-            csm,
+            sunlight_mode,
             reflection_dda_debug,
             views26,
             views16,
@@ -296,8 +306,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         opts.trace_mode
     };
     renderer.set_trace_mode(effective_trace);
-    let csm_enabled = opts.csm || opts.trimesh;
-    renderer.set_csm_enabled(csm_enabled);
+    renderer.set_sunlight_mode(opts.sunlight_mode);
     renderer.set_reflection_dda_debug(opts.reflection_dda_debug);
     renderer.set_impostor_view_count(if opts.views32 {
         TAMMES32_VIEW_COUNT
@@ -329,9 +338,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
             modes.push("impostor/GI trace debug view (water-style non-aligned rays)")
         }
     }
-    if csm_enabled {
-        modes.push("cascaded shadow maps");
-    }
+    modes.push(opts.sunlight_mode.label());
     if opts.reflection_dda_debug {
         modes.push("water reflection DDA debug reference");
     }

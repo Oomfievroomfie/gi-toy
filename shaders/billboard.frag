@@ -105,14 +105,14 @@ void main() {
     gl_FragDepth = clamp(clip.z / clip.w, 0.0, 1.0);
 
     // Mode 1: simple view-axis lighting. Mode 2 (shadow_params.z): per-texel
-    // world normals plus the current direct-sun shadow method. Neither mode
-    // uses GI.
+    // world normals plus the current sunlight mode. Neither mode uses GI.
     vec3 sunDir = normalize(u.sun_dir.xyz);
 #ifdef BILLBOARD_UNLIT
     bool litDebug = false;
 #else
     bool litDebug = u.shadow_params.z > 0.5;
 #endif
+    bool sunEnabled = u.shadow_params.x > 0.25;
     vec3 shadingN = N;
     float visibility = 1.0;
     if (litDebug) {
@@ -126,7 +126,7 @@ void main() {
         float ndlShape = max(dot(shadingN, sunDir), 0.0);
         float lighting_mode = u.gi_params.y;
         bool gi_enabled = lighting_mode > 0.5 && lighting_mode < 1.5;
-        if (ndlShape > 0.0 && u.shadow_params.x > 0.5) {
+        if (ndlShape > 0.0 && u.shadow_params.x > 0.75) {
             visibility = sampleCsm(surface + sunDir * 0.6, shadingN, ndlShape);
         }
     }
@@ -135,7 +135,10 @@ void main() {
     vec3 ambient = litDebug
         ? mix(u.sky_ground.rgb * 0.65, skyAmbient, 0.5 + 0.5 * shadingN.y)
         : skyAmbient;
-    vec3 lit = color * (u.sun_color.rgb * (ndl * 0.55 * visibility) + ambient);
+    vec3 direct = sunEnabled
+        ? u.sun_color.rgb * (ndl * 0.55 * visibility)
+        : vec3(0.0);
+    vec3 lit = color * (direct + ambient);
     lit *= u.gi_params.x;
     out_color = vec4(lit, 1.0);
 }
