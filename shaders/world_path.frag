@@ -55,8 +55,11 @@ vec3 pathDirectSun(vec3 position, vec3 normal, bool backface) {
         return vec3(0.0);
     }
     Hit shadowHit;
+    // Keep this in line with the bounce-ray bias. The 0.6 bias used by probe
+    // updates (to clear impostor-cell boundaries) moves the shadow origin past
+    // door and wall corners, leaking sunlit GI into the adjacent room.
     if (raycastWorld(
-        position + normal * 0.6,
+        position + normal * 0.05,
         sunDir,
         PATH_SHADOW_DIST,
         shadowHit
