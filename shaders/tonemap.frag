@@ -84,7 +84,13 @@ float geoSmithBeckmann(vec3 N, vec3 V, vec3 L, float r) {
     return 1.0 / (1.0 + lambdaL + lambdaV) / (4.0 * NdotV);
 }
 
-vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
+vec3 shadeReflectedHit(
+    Hit rh,
+    bool forceDda,
+    vec3 rayDir,
+    vec3 indirectOverride,
+    bool useIndirectOverride
+) {
     vec3 rn = normalize(rh.normal);
     int traceType = TRACE_TYPE;
     bool exactTrace = forceDda || traceType == 1 || traceType == 3 || traceType == 4;
@@ -100,7 +106,9 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     }
     vec3 direct = USE_SUN ? u.sun_color.rgb * (ndl * visibility) : vec3(0.0);
     vec3 indirect = vec3(0.0);
-    if (gi_enabled) {
+    if (useIndirectOverride) {
+        indirect = indirectOverride;
+    } else if (gi_enabled) {
         indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
     } else {
         indirect = hemisphereAmbient(rn);
@@ -243,26 +251,38 @@ void main() {
                 (!reflectionDda && impostorTrace) ? viewLookup(reflDir) : -1;
             Hit rh;
             vec3 reflection;
-            if (TRACE_TYPE == 4 && gi_enabled) {
-                vec2 reflectionUV = gl_FragCoord.xy
-                    / vec2(float(u.dims.w), u.water_params.w);
-                reflection = texture(u_path_reflection, reflectionUV).rgb;
-            } else {
-                bool hit = reflectionDda
-                    ? ddaWorld(rayOrigin, reflDir, 500.0, rh)
-                    : traceSceneHint(
-                        rayOrigin,
+            bool hit = reflectionDda
+                ? ddaWorld(rayOrigin, reflDir, 500.0, rh)
+                : traceSceneHint(
+                    rayOrigin,
+                    reflDir,
+                    500.0,
+                    reflViewHint,
+                    false,
+                    rh
+                );
+            if (hit) {
+                if (TRACE_TYPE == 4 && gi_enabled) {
+                    vec2 reflectionUV = gl_FragCoord.xy
+                        / vec2(float(u.dims.w), u.water_params.w);
+                    reflection = shadeReflectedHit(
+                        rh,
+                        reflectionDda,
                         reflDir,
-                        500.0,
-                        reflViewHint,
-                        false,
-                        rh
+                        texture(u_path_reflection, reflectionUV).rgb,
+                        true
                     );
-                if (hit) {
-                    reflection = shadeReflectedHit(rh, reflectionDda, reflDir);
                 } else {
-                    reflection = skyRadiance(reflDir);
+                    reflection = shadeReflectedHit(
+                        rh,
+                        reflectionDda,
+                        reflDir,
+                        vec3(0.0),
+                        false
+                    );
                 }
+            } else {
+                reflection = skyRadiance(reflDir);
             }
 
             float f0 = 0.02;

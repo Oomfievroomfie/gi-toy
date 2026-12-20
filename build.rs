@@ -275,4 +275,20 @@ fn main() {
             panic!("glslc failed to compile ray-query world variant {dst}");
         }
     }
+    let input = shader_dir.join("world_path.frag");
+    let status = Command::new(&glslc)
+        .arg("--target-env=vulkan1.3")
+        .arg("-O")
+        .arg("-DRAY_QUERY=1")
+        .arg("-DPATH_REFLECTION_ONLY=1")
+        .arg("-I")
+        .arg(&shader_dir)
+        .arg(&input)
+        .arg("-o")
+        .arg(out_dir.join("world_path_reflection_ray.spv"))
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
+    if !status.success() {
+        panic!("glslc failed to compile ray-query reflection path variant");
+    }
 }

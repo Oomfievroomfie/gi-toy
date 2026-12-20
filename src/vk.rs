@@ -3885,6 +3885,8 @@ struct GraphicsResources {
     world_water_ray: Option<vk::Pipeline>,
     /// Quarter-resolution brute-force path-traced indirect lighting.
     world_path_pipeline_ray: Option<vk::Pipeline>,
+    /// Quarter-resolution reflected-hit path lighting for water fragments.
+    world_path_reflection_pipeline_ray: Option<vk::Pipeline>,
     /// Surface-aware spatial filter for the quarter-resolution path buffer.
     path_blur_pipeline: Option<vk::Pipeline>,
     /// Surface-aware filter for the quarter-resolution reflection buffer.
@@ -4063,12 +4065,29 @@ unsafe fn create_graphics_resources(
                 frag: include_bytes!(concat!(env!("OUT_DIR"), "/world_path_ray.spv")),
                 vertex_bindings: &world_bindings,
                 vertex_attributes: &world_attributes,
-                color_formats: &[
-                    HDR_SCENE_FORMAT,
-                    HDR_SCENE_FORMAT,
-                    HDR_SCENE_FORMAT,
-                    HDR_SCENE_FORMAT,
-                ],
+                color_formats: &[HDR_SCENE_FORMAT, HDR_SCENE_FORMAT],
+                depth_format: DEPTH_FORMAT,
+                depth_test: true,
+                blend: false,
+                cull_mode: vk::CullModeFlags::BACK,
+                layout: pipeline_layout,
+            },
+        )?)
+    } else {
+        None
+    };
+    let world_path_reflection_pipeline_ray = if core.ray_query_supported {
+        Some(create_graphics_pipeline(
+            &core.device,
+            &GraphicsPipelineDesc {
+                vert: include_bytes!(concat!(env!("OUT_DIR"), "/world_vert.spv")),
+                frag: include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/world_path_reflection_ray.spv"
+                )),
+                vertex_bindings: &world_bindings,
+                vertex_attributes: &world_attributes,
+                color_formats: &[HDR_SCENE_FORMAT, HDR_SCENE_FORMAT],
                 depth_format: DEPTH_FORMAT,
                 depth_test: true,
                 blend: false,
@@ -4525,6 +4544,7 @@ unsafe fn create_graphics_resources(
         world_pipeline_ray,
         world_water_ray,
         world_path_pipeline_ray,
+        world_path_reflection_pipeline_ray,
         path_blur_pipeline,
         path_reflection_blur_pipeline,
         billboard_pipeline,
@@ -6615,18 +6635,6 @@ impl Renderer {
                     .load_op(vk::AttachmentLoadOp::CLEAR)
                     .store_op(vk::AttachmentStoreOp::STORE)
                     .clear_value(path_clear_color),
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(path.reflection_raw_view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::CLEAR)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(path_clear_color),
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(path.reflection_surface_view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::CLEAR)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(path_clear_color),
             ];
             let path_depth_attachment = vk::RenderingAttachmentInfo::default()
                 .image_view(path.depth_view)
@@ -6674,9 +6682,70 @@ impl Renderer {
                     &[],
                 );
                 dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
-                dev.cmd_draw(cb, self.scene.world_vertex_count, 1, 0, 0);
+                dev.cmd_draw(cb, self.scene.shadow_vertex_count, 1, 0, 0);
             }
             dev.cmd_end_rendering(cb);
+
+            barrier_memory(
+                dev,
+                cb,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+
+            let reflection_color_attachments = [
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(path.reflection_raw_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(path_clear_color),
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(path.reflection_surface_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(path_clear_color),
+            ];
+            let reflection_depth_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(path.depth_view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE);
+            let reflection_rendering_info = vk::RenderingInfo::default()
+                .render_area(path_area)
+                .layer_count(1)
+                .color_attachments(&reflection_color_attachments)
+                .depth_attachment(&reflection_depth_attachment);
+            dev.cmd_begin_rendering(cb, &reflection_rendering_info);
+            dev.cmd_set_viewport(cb, 0, &[path_viewport]);
+            dev.cmd_set_scissor(cb, 0, &[path_area]);
+            if let Some(path_pipeline) = self.gfx.world_path_reflection_pipeline_ray {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, path_pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gfx.pipeline_layout,
+                    0,
+                    &[gfx_set],
+                    &[],
+                );
+                dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
+                dev.cmd_draw(
+                    cb,
+                    self.scene.world_vertex_count - self.scene.shadow_vertex_count,
+                    1,
+                    self.scene.shadow_vertex_count,
+                    0,
+                );
+            }
+            dev.cmd_end_rendering(cb);
+
             for image in [
                 path.raw_image,
                 path.surface_image,
@@ -7776,6 +7845,9 @@ impl Drop for Renderer {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.world_path_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline) = self.gfx.world_path_reflection_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.path_blur_pipeline {
