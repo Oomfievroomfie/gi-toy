@@ -1388,8 +1388,8 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     float denominator = wsum;
 #ifndef GI_VIS_DST_BINDING
     float covered = smoothstep(
-        0.05,
-        0.15,
+        0.0,
+        0.12,
         wsum / max(baseWeightSum, 1e-6)
     );
     float exteriorUp = smoothstep(0.45, 0.95, n.y);
