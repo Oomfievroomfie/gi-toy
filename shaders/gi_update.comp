@@ -135,7 +135,7 @@ vec3 jitteredProbeOrigin(ivec3 c, vec3 center, uint frame, uint ray) {
 // sample. Fill an invalid vertex once per sweep from a valid neighbor so
 // final shading can interpolate every lattice cell without searching at
 // every pixel or every update ray. gi_copy seeds untouched cells each sweep.
-void fillInvalidProbe(ivec3 c, vec3 probePos) {
+void fillInvalidProbe(ivec3 c, vec3 probePos, Hit classifyHit) {
     if (imageLoad(gi0, c).a > 0.0) {
         // A genuinely valid probe. Marked prefills have negative coverage and
         // are refreshed below so their borrowed radiance does not go stale.
@@ -144,6 +144,46 @@ void fillInvalidProbe(ivec3 c, vec3 probePos) {
     ivec3 source;
     if (!giNearestValidProbe(probePos, source)) {
         return;
+    }
+    // Also keep a valid neighbor on the opposite side of the exit surface.
+    // Final shading uses it when the shading point is inside, under that
+    // surface, while the primary source is outside above it.
+    float primarySide = dot(
+        giProbePosition(source) - classifyHit.pos,
+        classifyHit.normal
+    );
+    ivec3 alternate = ivec3(0);
+    bool hasAlternate = false;
+    if (primarySide > 1e-4) {
+        int search = int(u.cube_dims.w) - 6;
+        float alternateDist2 = 1e30;
+        for (int dy = 1 - search; dy < search; dy++) {
+            for (int dz = 1 - search; dz < search; dz++) {
+                for (int dx = 1 - search; dx < search; dx++) {
+                    if (dx == 0 && dy == 0 && dz == 0) {
+                        continue;
+                    }
+                    ivec3 cell = c + ivec3(dx, dy, dz);
+                    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, giDims()))) {
+                        continue;
+                    }
+                    if (imageLoad(gi0, cell).a <= 0.0) {
+                        continue;
+                    }
+                    vec3 cellPos = giProbePosition(cell);
+                    if (dot(cellPos - classifyHit.pos, classifyHit.normal) > 0.0) {
+                        continue;
+                    }
+                    vec3 delta = cellPos - probePos;
+                    float dist2 = dot(delta, delta);
+                    if (dist2 < alternateDist2) {
+                        alternateDist2 = dist2;
+                        alternate = cell;
+                        hasAlternate = true;
+                    }
+                }
+            }
+        }
     }
     vec4 filled = imageLoad(gi0, source);
     // Negative coverage is visible to final interpolation but still invalid
@@ -159,14 +199,35 @@ void fillInvalidProbe(ivec3 c, vec3 probePos) {
     // but its visibility lookup must use the probe position where the borrowed
     // depth moments were actually measured.
     ivec3 sourceOffset = source - c;
-    float sourceCode = 1.0 + float(
+    int primaryCode = 1 + (
         (sourceOffset.x + 1)
         + 3 * (sourceOffset.y + 1)
         + 9 * (sourceOffset.z + 1)
     );
-    imageStore(dst5, c, vec4(imageLoad(gi5, source).rgb, sourceCode));
-    imageStore(dst6, c, imageLoad(gi6, source));
-    imageStore(dst7, c, imageLoad(gi7, source));
+    int altCode = 0;
+    if (hasAlternate) {
+        ivec3 alternateOffset = alternate - c;
+        altCode = 1 + (
+            (alternateOffset.x + 1)
+            + 3 * (alternateOffset.y + 1)
+            + 9 * (alternateOffset.z + 1)
+        );
+    }
+    float packedCode = float(primaryCode + 27 * altCode);
+    imageStore(dst5, c, vec4(imageLoad(gi5, source).rgb, packedCode));
+    vec3 planeNormal = normalize(classifyHit.normal);
+    vec2 quantized = clamp(
+        round((planeNormal.xz * 0.5 + 0.5) * 31.0),
+        vec2(0.0),
+        vec2(31.0)
+    );
+    float planeCode = quantized.x + 32.0 * quantized.y;
+    vec4 g6 = imageLoad(gi6, source);
+    g6.a = classifyHit.t;
+    imageStore(dst6, c, g6);
+    vec4 g7 = imageLoad(gi7, source);
+    g7.a = planeCode;
+    imageStore(dst7, c, g7);
     for (int vy = 0; vy < GI_VIS_H; vy++) {
         for (int vx = 0; vx < GI_VIS_W; vx++) {
             ivec3 sc = ivec3(source.x * GI_VIS_W + vx, source.y * GI_VIS_H + vy, source.z);
@@ -198,7 +259,7 @@ void main() {
         false,
         classifyHit
     ) && dot(classifyHit.normal, classifyDir) > 0.0) {
-        fillInvalidProbe(c, probePos);
+        fillInvalidProbe(c, probePos, classifyHit);
         return;
     }
     vec4 o0 = imageLoad(gi0, c);

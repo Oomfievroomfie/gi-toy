@@ -185,12 +185,10 @@ layout(set = 0, binding = SH5_BINDING, rgba16f) uniform image3D gi5;
 layout(set = 0, binding = SH6_BINDING, rgba16f) uniform image3D gi6;
 layout(set = 0, binding = SH7_BINDING, rgba16f) uniform image3D gi7;
 
-// Per-probe directional visibility moments on a 16x8 2:1-packed octahedral
-// map. This 16x8 resolution exists EXCLUSIVELY for the low-density half grid;
+// Per-probe directional visibility moments on a 16x8 equirectangular map:
+// longitude wraps at the left/right edge, latitude is clamped at the poles.
+// This 16x8 resolution exists EXCLUSIVELY for the low-density half grid;
 // never use it with the full-density grid, which stays at 8x4.
-// The positive and negative hemispheres each occupy one 8x8 square, with their
-// poles at the square centres and the equator on the square perimeter. The
-// shared edge of the two squares is the +X/+Z equator arc.
 const int GI_VIS_W = 16;
 const int GI_VIS_H = 8;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
@@ -199,52 +197,22 @@ layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;
 #endif
 
 vec2 giVisibilityUV(vec3 dir) {
-    float invL1 = 1.0 / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
-    vec2 p = vec2(dir.x, dir.z) * invL1;
-    if (dir.y >= 0.0) {
-        // Upper hemisphere: its octahedral diamond rotated 45 degrees fills
-        // the first square.
-        vec2 q = vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
-        return vec2(q.x * 0.5, q.y);
-    }
-
-    // Lower hemisphere: fold to the four corners and rotate. Its four
-    // outside triangles are then packed into the second square (left, top,
-    // bottom and right quadrants respectively); their common apex is the
-    // negative pole.
-    vec2 signNotZero = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
-    p = (1.0 - abs(p.yx)) * signNotZero;
-    vec2 q = vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
-    vec2 r;
-    if (p.x >= 0.0 && p.y >= 0.0) {
-        r = q;
-    } else if (p.x >= 0.0) {
-        r = vec2(q.x + 1.0, 2.0 - q.y);
-    } else if (p.y >= 0.0) {
-        r = vec2(q.x + 1.0, -q.y);
-    } else {
-        r = vec2(q.x + 2.0, q.y);
-    }
-    return vec2(r.x * 0.5, r.y);
+    float lon = atan(dir.z, dir.x);
+    float lat = asin(clamp(dir.y, -1.0, 1.0));
+    return vec2(
+        lon * 0.15915494309189535 + 0.5,
+        lat * 0.3183098861837907 + 0.5
+    );
 }
 
-// Both hemisphere squares represent their equator on all four sides, with the
-// same parameter direction along each side. Across the top or bottom, the
-// other hemisphere is therefore the same x shifted by half the atlas width.
-// The outer left/right edges are one more copy of the same equator arc and
-// wrap periodically.
+// Longitude is periodic, so its texture coordinate wraps. Latitude is not:
+// the poles clamp to the first/last row instead of connecting to the opposite
+// pole. An octahedral square has no such periodic edge; wrapping its edges
+// samples directions from the wrong hemisphere.
 ivec2 giVisibilityWrap(ivec2 t) {
     if (t.x < 0) t.x += GI_VIS_W;
     if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
-    if (t.y < 0) {
-        t.y = 0;
-        t.x += GI_VIS_W / 2;
-        if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
-    } else if (t.y >= GI_VIS_H) {
-        t.y = GI_VIS_H - 1;
-        t.x += GI_VIS_W / 2;
-        if (t.x >= GI_VIS_W) t.x -= GI_VIS_W;
-    }
+    t.y = clamp(t.y, 0, GI_VIS_H - 1);
     return t;
 }
 
@@ -268,21 +236,26 @@ float giChebyshevVisibility(vec2 moments, float dist) {
     return cheb * cheb;
 }
 
-float giProbeVisibility(ivec3 cell, vec3 point) {
-    // Filled vertices carry the relative pointer to the valid probe whose
-    // radiance and depth moments they borrowed in gi5.a. Evaluate visibility
-    // at that source position; the moment map is not valid at the filled
-    // vertex's own position. The code is one-based so zero remains "not filled".
+ivec3 giSourceOffset(int code) {
+    return ivec3(code % 3 - 1, (code / 3) % 3 - 1, code / 9 - 1);
+}
+
+// Filled vertices carry the relative pointer to the valid probe whose
+// radiance and depth moments they borrowed in gi5.a. The primary code is
+// one-based so zero remains the "not filled" marker; an alternate code is
+// packed above it for the valid probe on the other side of the solid.
+ivec3 giVisibilitySourceCell(ivec3 cell) {
     ivec3 momentCell = cell;
-    float sourceCode = imageLoad(gi5, cell).a;
-    if (sourceCode > 0.5) {
-        int code = int(sourceCode + 0.5) - 1;
-        momentCell += ivec3(
-            code % 3 - 1,
-            (code / 3) % 3 - 1,
-            code / 9 - 1
-        );
+    int packed = int(imageLoad(gi5, cell).a + 0.5);
+    if (packed > 0) {
+        int primaryCode = (packed - 1) % 27;
+        momentCell += giSourceOffset(primaryCode);
     }
+    return momentCell;
+}
+
+float giProbeVisibility(ivec3 cell, vec3 point) {
+    ivec3 momentCell = giVisibilitySourceCell(cell);
     vec3 delta = point - giProbePosition(momentCell);
     float dist = length(delta);
     if (dist < 1e-4) return 1.0;
@@ -1304,6 +1277,34 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 }
                 cell = fallback;
                 g0 = imageLoad(gi0, cell);
+            } else if (
+                (TRACE_TYPE == 1 || TRACE_TYPE == 3)
+                && imageLoad(gi5, cell).a > 0.5
+            ) {
+                int packed = int(imageLoad(gi5, cell).a + 0.5);
+                int altCode = (packed - 1) / 27;
+                if (altCode > 0) {
+                    float hitT = imageLoad(gi6, cell).a;
+                    int q = int(imageLoad(gi7, cell).a + 0.5);
+                    vec2 nq = vec2(float(q % 32), float(q / 32));
+                    vec2 nxz = nq / 31.0 * 2.0 - 1.0;
+                    vec3 planeNormal = vec3(
+                        nxz.x,
+                        sqrt(max(1.0 - dot(nxz, nxz), 0.0)),
+                        nxz.y
+                    );
+                    vec3 hitPos = giProbePosition(cell) + vec3(0.0, hitT, 0.0);
+                    ivec3 primaryCell = cell + giSourceOffset((packed - 1) % 27);
+                    float sidePoint = dot(surfacePoint - hitPos, planeNormal);
+                    float sideSource = dot(
+                        giProbePosition(primaryCell) - hitPos,
+                        planeNormal
+                    );
+                    if (sideSource > 0.0 && sidePoint < 0.0) {
+                        cell += giSourceOffset(altCode - 1);
+                        g0 = imageLoad(gi0, cell);
+                    }
+                }
             }
 #else
             continue;
