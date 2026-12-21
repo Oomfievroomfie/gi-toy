@@ -17,6 +17,7 @@
 #define LIGHTING_MODE u.gi_params.y
 
 layout(set = 0, binding = 9) uniform sampler2DArrayShadow u_shadow;
+layout(set = 0, binding = 21) uniform sampler2D u_path_gi;
 
 layout(location = 0) in vec2 v_ndc;
 layout(location = 0) out vec4 out_color;
@@ -48,7 +49,7 @@ float sampleCsm(vec3 pos, vec3 n, float ndl) {
 vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
     int traceType = int(u.gi_params.z + 0.5);
-    bool exactTrace = forceDda || traceType == 1 || traceType == 3;
+    bool exactTrace = forceDda || traceType == 1 || traceType == 3 || traceType == 4;
     vec3 biasDir = exactTrace ? rn : -normalize(rayDir);
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = LIGHTING_MODE;
@@ -62,7 +63,13 @@ vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 direct = USE_SUN ? u.sun_color.rgb * (ndl * visibility) : vec3(0.0);
     vec3 indirect = vec3(0.0);
     if (gi_enabled) {
-        indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
+        if (traceType == 4) {
+            vec2 pathUV = gl_FragCoord.xy
+                / vec2(float(u.dims.w), u.water_params.w);
+            indirect = texture(u_path_gi, pathUV).rgb;
+        } else {
+            indirect = sampleGiBounce(rh.pos + biasDir * 0.8, rn);
+        }
     } else {
         indirect = hemisphereAmbient(rn);
     }

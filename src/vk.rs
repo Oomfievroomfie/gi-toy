@@ -6698,7 +6698,8 @@ impl Renderer {
             extent,
         };
 
-        if billboard_mode == BillboardMode::Normal
+        if (billboard_mode == BillboardMode::Normal
+            || billboard_mode == BillboardMode::ImpostorTrace)
             && self.gi_enabled
             && self.trace_mode == TraceMode::PathTrace
         {
