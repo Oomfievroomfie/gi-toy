@@ -6269,9 +6269,13 @@ impl Renderer {
     }
 
     fn gi_progress_wanted(&self) -> bool {
+        // Billboard debug views freeze GI progress, including a pending reset;
+        // resume from the reset's slice zero when normal rendering returns.
+        if self.billboard_mode != BillboardMode::Normal {
+            return false;
+        }
         let active = self.gi_enabled
             && self.impostor.done
-            && self.billboard_mode == BillboardMode::Normal
             && self.trace_mode.uses_probe_gi();
         !self.gi.progress_in_flight
             && (self.gi_reset_pending || (active && !self.gi_converged))
@@ -6318,9 +6322,8 @@ impl Renderer {
         }
         let active = self.gi_enabled
             && self.impostor.done
-            && self.billboard_mode == BillboardMode::Normal
             && self.trace_mode.uses_probe_gi();
-        let (_, _, sweep_end) = self.record_gi_commands(
+        let (_, stepped, sweep_end) = self.record_gi_commands(
             cb,
             0,
             self.gi_front,
@@ -6351,7 +6354,15 @@ impl Renderer {
         );
         self.gi.progress_in_flight = true;
         self.gi.progress_sweep_end = sweep_end;
-        self.gi.progress_next_slice = (self.gi_slice + GI_SLICES_PER_FRAME) % GI_WZ;
+        // A reset submitted while GI progress is inactive (GI off or a billboard
+        // debug view) clears the history but dispatches no slice batch. Do not
+        // advance the slice cursor for it: when accumulation resumes it must
+        // still start at slice zero, where the write generation is seeded.
+        self.gi.progress_next_slice = if stepped {
+            (self.gi_slice + GI_SLICES_PER_FRAME) % GI_WZ
+        } else {
+            self.gi_slice
+        };
         self.gi.progress_next_frame = if sweep_end {
             self.gi_frame.wrapping_add(1)
         } else {
