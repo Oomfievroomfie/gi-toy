@@ -1300,7 +1300,11 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                         giProbePosition(primaryCell) - hitPos,
                         planeNormal
                     );
-                    if (sideSource > 0.0 && sidePoint < 0.0) {
+                    if (
+                        sideSource > 0.0
+                        && sidePoint < 0.0
+                        && dot(n, planeNormal) < 0.25
+                    ) {
                         cell += giSourceOffset(altCode - 1);
                         g0 = imageLoad(gi0, cell);
                     }
