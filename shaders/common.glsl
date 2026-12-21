@@ -1387,7 +1387,12 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     // flat ambient fallback on a handful of pixels.
     float denominator = wsum;
 #ifndef GI_VIS_DST_BINDING
-    denominator = max(wsum, baseWeightSum * 0.2);
+    float exteriorUp = smoothstep(0.45, 0.95, n.y);
+    denominator = mix(
+        max(wsum, baseWeightSum * 0.5),
+        wsum,
+        exteriorUp
+    );
 #endif
     if (denominator <= 1e-12) {
 #ifdef GI_VIS_DST_BINDING
