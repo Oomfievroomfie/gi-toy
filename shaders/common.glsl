@@ -185,10 +185,12 @@ layout(set = 0, binding = SH5_BINDING, rgba16f) uniform image3D gi5;
 layout(set = 0, binding = SH6_BINDING, rgba16f) uniform image3D gi6;
 layout(set = 0, binding = SH7_BINDING, rgba16f) uniform image3D gi7;
 
-// Per-probe directional visibility moments on a 24x16 equirectangular map:
+// Per-probe directional visibility moments on a 16x8 equirectangular map:
 // longitude wraps at the left/right edge, latitude is clamped at the poles.
-const int GI_VIS_W = 24;
-const int GI_VIS_H = 16;
+// This 16x8 resolution exists EXCLUSIVELY for the low-density half grid;
+// never use it with the full-density grid, which stays at 8x4.
+const int GI_VIS_W = 16;
+const int GI_VIS_H = 8;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
 #ifdef GI_VIS_DST_BINDING
 layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;
