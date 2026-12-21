@@ -1536,17 +1536,19 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     // flat ambient fallback on a handful of pixels.
     float denominator = wsum;
 #ifndef GI_VIS_DST_BINDING
-    float covered = smoothstep(
-        0.0,
-        0.12,
-        wsum / max(baseWeightSum, 1e-6)
-    );
-    float exteriorUp = smoothstep(0.45, 0.95, n.y);
-    denominator = mix(
-        max(wsum, baseWeightSum * 0.5),
-        wsum,
-        exteriorUp * covered
-    );
+    if (!giSurfelGateActive) {
+        float covered = smoothstep(
+            0.0,
+            0.12,
+            wsum / max(baseWeightSum, 1e-6)
+        );
+        float exteriorUp = smoothstep(0.45, 0.95, n.y);
+        denominator = mix(
+            max(wsum, baseWeightSum * 0.5),
+            wsum,
+            exteriorUp * covered
+        );
+    }
 #endif
     if (denominator <= 1e-12) {
 #ifdef GI_VIS_DST_BINDING
