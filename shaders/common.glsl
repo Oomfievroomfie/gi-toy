@@ -236,7 +236,8 @@ float giChebyshevVisibility(vec2 moments, float dist) {
     float variance = max(moments.y - mean * mean, 1e-4);
     float deltaDepth = dist - mean;
     if (deltaDepth <= 0.0) return 1.0;
-    return variance / (variance + deltaDepth * deltaDepth);
+    float cheb = variance / (variance + deltaDepth * deltaDepth);
+    return cheb * cheb;
 }
 
 ivec3 giSourceOffset(int code) {
@@ -271,12 +272,30 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     vec2 m10 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rg;
     vec2 m01 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rg;
     vec2 m11 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rg;
-    vec2 moments = mix(
-        mix(m00, m10, blend.x),
-        mix(m01, m11, blend.x),
+    // Evaluate the bound per texel before interpolating. Mixing raw moments
+    // across a depth discontinuity inflates the variance and lets a small
+    // weight from an open-sky texel mask a near-wall texel entirely.
+    vec4 means = vec4(m00.x, m10.x, m01.x, m11.x);
+    vec4 seconds = vec4(m00.y, m10.y, m01.y, m11.y);
+    vec4 variance = max(seconds - means * means, vec4(1e-4));
+    vec4 deltaDepth4 = vec4(dist) - means;
+    vec4 cheb = variance / (variance + deltaDepth4 * deltaDepth4);
+    cheb *= cheb;
+    cheb = mix(
+        vec4(1.0),
+        cheb,
+        step(vec4(0.0001), means) * step(vec4(0.0), deltaDepth4)
+    );
+    float visibility = mix(
+        mix(cheb.x, cheb.y, blend.x),
+        mix(cheb.z, cheb.w, blend.x),
         blend.y
     );
-    return giChebyshevVisibility(moments, dist);
+    // Do not let an under-sampled moment map act as a hard occluder. Shrink
+    // its visibility toward 1 in proportion to the probe's observed ray
+    // coverage; fully covered probes keep the unmodified Chebyshev result.
+    float coverage = clamp(imageLoad(gi1, momentCell).a, 0.0, 1.0);
+    return mix(1.0, visibility, coverage);
 }
 
 // Sparse static probe-to-surfel visibility links. During GI probe sweeps the
