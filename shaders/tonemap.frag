@@ -30,6 +30,7 @@ layout(set = 0, binding = 16) uniform sampler2D u_water_depth;
 layout(set = 0, binding = 21) uniform sampler2D u_path_gi;
 layout(set = 0, binding = 28) uniform sampler2D u_path_reflection;
 layout(set = 0, binding = 29) uniform sampler2D u_path_fog;
+layout(set = 0, binding = 30) uniform sampler2D u_path_reflection_fog;
 
 layout(location = 0) out vec4 out_color;
 
@@ -209,6 +210,24 @@ vec4 samplePathFog() {
     return sum / weightSum;
 }
 
+vec3 samplePathReflectionFog() {
+    vec2 uv = gl_FragCoord.xy / vec2(float(u.dims.w), u.water_params.w);
+    vec2 texel = 1.0 / vec2(textureSize(u_path_reflection_fog, 0));
+    vec3 sum = vec3(0.0);
+    float weightSum = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float weight = float((dx == 0 ? 2 : 1) * (dy == 0 ? 2 : 1));
+            sum += texture(
+                u_path_reflection_fog,
+                uv + vec2(dx, dy) * texel
+            ).rgb * weight;
+            weightSum += weight;
+        }
+    }
+    return sum / weightSum;
+}
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     vec3 world = texelFetch(u_world_color, px, 0).rgb;
@@ -269,6 +288,7 @@ void main() {
                 (!reflectionDda && impostorTrace) ? viewLookup(reflDir) : -1;
             Hit rh;
             vec3 reflection;
+            vec3 reflectionInScatter = vec3(0.0);
             bool hit = reflectionDda
                 ? ddaWorld(rayOrigin, reflDir, 500.0, rh)
                 : traceSceneHint(
@@ -299,6 +319,24 @@ void main() {
                         false
                     );
                 }
+                if (u.water_params.x > 0.5) {
+                    if (pathFog) {
+                        reflectionInScatter = samplePathReflectionFog();
+                        reflection = reflection * exp(-0.11 * rh.t);
+                    } else {
+                        float reflTransmit;
+                        vec3 reflInScatter;
+                        waterFogMarch(
+                            rayOrigin,
+                            reflDir,
+                            rh.t,
+                            reflTransmit,
+                            reflInScatter
+                        );
+                        reflectionInScatter = reflInScatter;
+                        reflection = reflection * reflTransmit;
+                    }
+                }
             } else {
                 reflection = skyRadiance(reflDir);
             }
@@ -321,7 +359,7 @@ void main() {
             waterAlpha = fresnel + (1.0 - fresnel) * bodyOpacity;
             waterPremul = (reflection * fresnel
                 + body * (1.0 - fresnel) * bodyOpacity
-                + sunSpec) * exposure;
+                + sunSpec) * exposure + reflectionInScatter * fresnel;
         }
 
         if (u.water_params.x > 0.5) {
