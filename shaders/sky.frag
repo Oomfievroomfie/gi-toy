@@ -23,6 +23,6 @@ void main() {
         sky += u.sun_color.rgb * (0.055 * pow(sun, 48.0) + 3.0 * pow(sun, 1200.0));
     }
 
-    vec3 col = sky * u.gi_params.x;
+    vec3 col = sky;
     out_color = vec4(col, 1.0);
 }

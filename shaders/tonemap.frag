@@ -189,7 +189,7 @@ void waterFogMarch(vec3 start, vec3 dir, float dist, out float transmit, out vec
     for (int i = 0; i < steps; i++) {
         float t = (float(i) + 0.5) * stepLen;
         vec3 giS0 = sampleGiS0(start + dir * t);
-        vec3 scatter = vec3(0.055, 0.20, 0.30) * giS0 * u.gi_params.x;
+        vec3 scatter = vec3(0.055, 0.20, 0.30) * giS0;
         inScatter += scatter * runningT * (1.0 - stepT);
         runningT *= stepT;
     }
@@ -245,7 +245,6 @@ void main() {
         vec4 waterNormal = texelFetch(u_water_normal, px, 0);
         float waterDist = texelFetch(u_water_depth, px, 0).r;
         bool hasWater = waterNormal.a > 0.5 && waterDist > 0.0;
-        float exposure = u.gi_params.x;
         bool pathFog = TRACE_TYPE == 4
             && LIGHTING_MODE > 0.5 && LIGHTING_MODE < 1.5;
 
@@ -357,9 +356,9 @@ void main() {
             vec3 body = vec3(0.018, 0.060, 0.075) * indirect;
             float bodyOpacity = 0.22;
             waterAlpha = fresnel + (1.0 - fresnel) * bodyOpacity;
-            waterPremul = (reflection * fresnel
+            waterPremul = reflection * fresnel
                 + body * (1.0 - fresnel) * bodyOpacity
-                + sunSpec) * exposure + reflectionInScatter * fresnel;
+                + sunSpec + reflectionInScatter * fresnel;
         }
 
         if (u.water_params.x > 0.5) {
@@ -408,6 +407,7 @@ void main() {
         }
     }
 
+    col *= u.gi_params.x;
     col = col / (1.0 + col);
     col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
     out_color = vec4(col, 1.0);

@@ -138,6 +138,5 @@ void main() {
         ? u.sun_color.rgb * (ndl * visibility)
         : vec3(0.0);
     vec3 lit = color * (direct + ambient);
-    lit *= u.gi_params.x;
     out_color = vec4(lit, 1.0);
 }

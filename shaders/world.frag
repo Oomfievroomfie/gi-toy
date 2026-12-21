@@ -150,7 +150,6 @@ void main() {
         return;
     }
     vec3 col = albedo * (direct + indirect);
-    col *= u.gi_params.x;
     out_water_depth = 0.0;
     out_color = vec4(col, 1.0);
 }

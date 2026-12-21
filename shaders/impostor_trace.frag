@@ -90,5 +90,5 @@ void main() {
     vec3 color = didHit
         ? shadeReflectedHit(hit, reflectionDda, dir)
         : skyRadiance(dir);
-    out_color = vec4(color * u.gi_params.x, 1.0);
+    out_color = vec4(color, 1.0);
 }

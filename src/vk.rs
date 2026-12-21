@@ -70,7 +70,7 @@ const GI_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Linear HDR scene color; tonemapping and gamma happen only in the final
 /// presentation shader, after all linear-space alpha blending.
 const HDR_SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
-/// Linear exposure applied to scene radiance before Reinhard tonemapping.
+/// Linear exposure, applied once at the end of tonemap immediately before Reinhard.
 const SCENE_EXPOSURE: f32 = 2.0;
 const IMPOSTOR_NORMAL_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const CASCADE_COUNT: usize = 4;

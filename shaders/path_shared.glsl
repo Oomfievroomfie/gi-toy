@@ -166,7 +166,7 @@ void pathWaterFogMarch(
     for (int i = 0; i < steps; i++) {
         float t = (float(i) + 0.5) * stepLen;
         vec3 giS0 = pathFogS0(start + dir * t, pixel, i);
-        vec3 scatter = vec3(0.055, 0.20, 0.30) * giS0 * u.gi_params.x;
+        vec3 scatter = vec3(0.055, 0.20, 0.30) * giS0;
         inScatter += scatter * runningT * (1.0 - stepT);
         runningT *= stepT;
     }
