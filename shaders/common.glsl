@@ -272,11 +272,11 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     // Filled vertices carry the relative pointer to the valid probe whose
     // radiance and depth moments they borrowed in gi5.a. Evaluate visibility
     // at that source position; the moment map is not valid at the filled
-    // vertex's own position.
+    // vertex's own position. The code is one-based so zero remains "not filled".
     ivec3 momentCell = cell;
     float sourceCode = imageLoad(gi5, cell).a;
     if (sourceCode > 0.5) {
-        int code = int(sourceCode + 0.5);
+        int code = int(sourceCode + 0.5) - 1;
         momentCell += ivec3(
             code % 3 - 1,
             (code / 3) % 3 - 1,
@@ -295,8 +295,25 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     vec2 m10 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rg;
     vec2 m01 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rg;
     vec2 m11 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rg;
-    vec2 moments = mix(mix(m00, m10, blend.x), mix(m01, m11, blend.x), blend.y);
-    float visibility = giChebyshevVisibility(moments, dist);
+    // Evaluate the bound per texel before interpolating. Mixing raw moments
+    // across a depth discontinuity inflates the variance and lets a small
+    // weight from an open-sky texel mask a near-wall texel entirely.
+    vec4 means = vec4(m00.x, m10.x, m01.x, m11.x);
+    vec4 seconds = vec4(m00.y, m10.y, m01.y, m11.y);
+    vec4 variance = max(seconds - means * means, vec4(1e-4));
+    vec4 deltaDepth4 = vec4(dist) - means;
+    vec4 cheb = variance / (variance + deltaDepth4 * deltaDepth4);
+    cheb *= cheb;
+    cheb = mix(
+        vec4(1.0),
+        cheb,
+        step(vec4(0.0001), means) * step(vec4(0.0), deltaDepth4)
+    );
+    float visibility = mix(
+        mix(cheb.x, cheb.y, blend.x),
+        mix(cheb.z, cheb.w, blend.x),
+        blend.y
+    );
     // Do not let an under-sampled moment map act as a hard occluder. Shrink
     // its visibility toward 1 in proportion to the probe's observed ray
     // coverage; fully covered probes keep the unmodified Chebyshev result.
@@ -1261,6 +1278,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     vec3 c7 = vec3(0.0);
     vec3 c8 = vec3(0.0);
     float wsum = 0.0;
+    float baseWeightSum = 0.0;
 
     // The pyramid/tetrahedron interpolation kernel is combined with the
     // probe's facing of the surface, inverse-square proximity, and its
@@ -1303,6 +1321,10 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
                 0.05
             );
             w *= normalWeight;
+            // Final shading keeps the pre-visibility denominator: an occluded
+            // probe darkens its share instead of handing that share to a
+            // surviving bright neighbour. Probe updates still renormalize.
+            baseWeightSum += w;
             // GI updates retain exact visibility masking. The IX-style toggle
             // only affects the Chebyshev lookup used by final shading.
             bool exactBake = false;
@@ -1358,7 +1380,11 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
     // positive weight. Only treat an actual zero/underflow as no coverage;
     // the old 1e-6 cutoff threw away valid tiny weights and re-enabled the
     // flat ambient fallback on a handful of pixels.
-    if (wsum <= 1e-12) {
+    float denominator = wsum;
+#ifndef GI_VIS_DST_BINDING
+    denominator = max(wsum, baseWeightSum * 0.5);
+#endif
+    if (denominator <= 1e-12) {
 #ifdef GI_VIS_DST_BINDING
         // GI updates must conserve actual radiance. Injecting the display
         // ambient fallback here puts light into sealed, never-lit regions on
@@ -1371,8 +1397,9 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility) {
         }
         return hemisphereAmbient(n);
     }
-    c0 /= wsum; c1 /= wsum; c2 /= wsum; c3 /= wsum; c4 /= wsum;
-    c5 /= wsum; c6 /= wsum; c7 /= wsum; c8 /= wsum;
+    c0 /= denominator; c1 /= denominator; c2 /= denominator;
+    c3 /= denominator; c4 /= denominator; c5 /= denominator;
+    c6 /= denominator; c7 /= denominator; c8 /= denominator;
     float x = n.x;
     float y = n.y;
     float z = n.z;
