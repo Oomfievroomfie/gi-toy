@@ -1,6 +1,6 @@
 //! Window, first-person noclip camera and input handling (winit 0.30).
 
-use crate::vk::{BillboardMode, LightingMode, Renderer, SunlightMode};
+use crate::vk::{BillboardMode, LightingMode, ProbeDebugMode, Renderer, SunlightMode};
 use glam::Vec3;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 const SENSITIVITY: f32 = 0.0022;
 const MOVE_SPEED: f32 = 12.0;
 const SPRINT_MULTIPLIER: f32 = 3.5;
+const SLOW_MOVE_MULTIPLIER: f32 = 0.1;
 
 #[cfg(windows)]
 mod clipboard {
@@ -181,6 +182,7 @@ struct AppState {
     stats_timer: Instant,
     stats_frames: u32,
     print_stats: bool,
+    slow_camera: bool,
     window: Arc<Window>,
 }
 
@@ -230,10 +232,10 @@ impl AppState {
         } else {
             ""
         };
-        let probes = if self.renderer.probe_spheres_visible() {
-            " | PROBES"
-        } else {
-            ""
+        let probes = match self.renderer.probe_debug_mode() {
+            ProbeDebugMode::Off => "",
+            ProbeDebugMode::Spheres => " | PROBES",
+            ProbeDebugMode::SpheresAndLinks => " | PROBES+LINKS",
         };
         let sunlight = self.renderer.sunlight_mode().label();
         let vsync = if self.renderer.vsync_enabled() {
@@ -242,7 +244,7 @@ impl AppState {
             "off"
         };
         self.window.set_title(&format!(
-            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {}{}{} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  K: toggle GI visibility weighting  P: toggle probe spheres  U: vsync  M: cycle sun  F12: screenshot  Esc: release mouse",
+            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {}{}{} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  K: toggle GI visibility weighting  P: cycle probe debug  U: vsync  M: cycle sun  X: slow movement  F12: screenshot  Esc: release mouse",
             fps,
             lighting.label(),
             view,
@@ -287,6 +289,9 @@ impl AppState {
                     || self.keys.contains(&KeyCode::ControlRight)
                 {
                     speed *= SPRINT_MULTIPLIER;
+                }
+                if self.slow_camera {
+                    speed *= SLOW_MOVE_MULTIPLIER;
                 }
                 self.camera.eye += direction.normalize() * speed * dt;
             }
@@ -351,7 +356,7 @@ impl ApplicationHandler for App {
         }
         let attributes = Window::default_attributes()
             .with_title(
-                "gitoy | click: capture mouse  WASD: move  Space/Shift: up/down  Ctrl: fast  G: GI  R: reset  Esc: release",
+                "gitoy | click: capture mouse  WASD: move  Space/Shift: up/down  Ctrl: fast  X: slow  G: GI  R: reset  Esc: release",
             )
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
         let window = match event_loop.create_window(attributes) {
@@ -371,7 +376,7 @@ impl ApplicationHandler for App {
             }
         };
         renderer.set_sunlight_mode(SunlightMode::SunAndShadow);
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, mouse look, G cycle lighting (GI / no GI no shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / IX), U toggle vsync, M cycle sunlight (sun+shadow / just sun / ambient only), F12 screenshot, Esc release mouse.");
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, X slow movement, mouse look, G cycle lighting (GI / no GI no shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / IX), U toggle vsync, M cycle sunlight (sun+shadow / just sun / ambient only), F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
         let now = Instant::now();
@@ -390,6 +395,7 @@ impl ApplicationHandler for App {
             stats_timer: now,
             stats_frames: 0,
             print_stats: self.print_stats,
+            slow_camera: false,
             window,
         });
     }
@@ -521,11 +527,26 @@ impl ApplicationHandler for App {
                                     }
                                 );
                             }
-                            KeyCode::KeyP => {
-                                let visible = state.renderer.toggle_probe_spheres();
+                            KeyCode::KeyL => {
+                                let enabled = state.renderer.toggle_surfel_links();
                                 println!(
-                                    "probe spheres: {}",
-                                    if visible { "on" } else { "off" }
+                                    "surfel links: {} (GI accumulation cleared)",
+                                    if enabled {
+                                        "surfel + Chebyshev"
+                                    } else {
+                                        "pure Chebyshev"
+                                    }
+                                );
+                            }
+                            KeyCode::KeyP => {
+                                let mode = state.renderer.cycle_probe_debug_mode();
+                                println!("probe debug: {}", mode.label());
+                            }
+                            KeyCode::KeyX => {
+                                state.slow_camera = !state.slow_camera;
+                                println!(
+                                    "camera slow mode: {}",
+                                    if state.slow_camera { "on (0.1x)" } else { "off" }
                                 );
                             }
                             KeyCode::KeyU => {

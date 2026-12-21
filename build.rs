@@ -72,6 +72,8 @@ fn main() {
         ("hud.frag", "hud_frag.spv"),
         ("probe_sphere.vert", "probe_sphere_vert.spv"),
         ("probe_sphere.frag", "probe_sphere_frag.spv"),
+        ("surfel_link.vert", "surfel_link_vert.spv"),
+        ("surfel_link.frag", "surfel_link_frag.spv"),
         ("shadow.vert", "shadow_vert.spv"),
         ("shadow.frag", "shadow_frag.spv"),
     ];
@@ -227,6 +229,7 @@ fn main() {
     // never creates or binds these pipelines.
     for (src, dst) in [
         ("gi_update.comp", "gi_update_comp_ray.spv"),
+        ("gi_surfel.comp", "gi_surfel_comp_ray.spv"),
         ("world.frag", "world_frag_ray.spv"),
         ("world_path.frag", "world_path_ray.spv"),
         ("billboard.frag", "billboard_frag_ray.spv"),

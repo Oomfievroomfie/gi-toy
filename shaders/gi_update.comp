@@ -395,7 +395,7 @@ void main() {
                 vec3 direct = u.sun_color.rgb * (ndlSun * visibility);
                 vec3 indirect = vec3(0.0);
                 if (giOn) {
-                    indirect = sampleGiBounce(h.pos + n * 0.8, n);
+                    indirect = sampleGiBounce(h.pos + n * 0.75, n);
                 }
                 radiance = h.albedo * (direct + indirect);
             }
@@ -418,24 +418,11 @@ void main() {
                 momentDir = probeToHit / rayDepth;
             }
         }
-        if (rayHit && !rejectedBackface && rayDepth <= GI_SURFEL_MAX_DIST
-            && (traceType == 1 || traceType == 3)
-            && u.surfel_params.x > 0.5) {
-            // Every near-range probe ray (lighting and coverage casts)
-            // establishes a positive probe->surfel link. Moving geometry
-            // explicitly opts out with sampleGiBounce(..., false).
-            ivec3 wantedCells[6];
-            float wantedKernels[6];
-            giInterpolationCells(
-                h.pos + h.normal * 0.75,
-                wantedCells,
-                wantedKernels
-            );
-            bool wanted = false;
-            for (int wi = 0; wi < 6; wi++) {
-                wanted = wanted || all(equal(wantedCells[wi], c));
-            }
-            if (wanted) {
+        if (traceType == 3 && rayHit && !rejectedBackface) {
+            float hitDist = length(h.pos - probePos);
+            if (hitDist <= 3.0) {
+                // The normal non-jittered GI ray already found this first
+                // front-facing surface: record the free probe-surfel link.
                 giSurfelInsert(h.pos, h.normal, c);
             }
         }

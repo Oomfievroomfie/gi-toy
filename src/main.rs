@@ -53,13 +53,15 @@ WINDOW CONTROLS:
   W A S D             Fly relative to the view
   Space / Shift       Fly up / down
   Ctrl                Speed boost
+  X                   Toggle slow camera movement (0.1x)
   G                   Cycle lighting: GI -> no GI (M selects sunlight mode)
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug -> impostor trace debug
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
   B                   Cycle GI trace type: J-TRACE -> Raycast -> PATH -> IX, clears GI history
   K                   Toggle IX-style GI lookup for J-TRACE/Raycast (skip moment/exact visibility weighting)
-  P                   Toggle unlit, depth-tested wireframe spheres at all GI probe centers
+  L                   Toggle GI surfel links: surfel+Chebyshev <-> pure Chebyshev
+  P                   Cycle probe debug: off -> spheres -> spheres + surfel links
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Cycle sunlight: sun+shadow -> just sun -> ambient only
   T                   Toggle water reflections: GI probe field <-> brute-force DDA debug

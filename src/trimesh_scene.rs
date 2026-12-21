@@ -449,6 +449,49 @@ fn push_box(
     }
 }
 
+/// Duplicate a box with inward-facing normals and winding. Used for the
+/// regular-house foundation so a probe embedded in the slab hits a front-facing
+/// lining instead of a backface. The lining is slightly inset so exterior
+/// tracing still hits the original outer shell first.
+fn push_inward_box(
+    world_mesh: &mut Vec<WorldVertex>,
+    cube_verts: &mut [Vec<ImpostorVertex>],
+    center: Vec3,
+    half: Vec3,
+    yaw: f32,
+    layer: u32,
+) {
+    let local = [
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(1.0, 1.0, -1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+    ];
+    let faces: [([usize; 4], [f32; 3]); 6] = [
+        ([0, 1, 2, 3], [0.0, 0.0, -1.0]),
+        ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
+        ([0, 3, 7, 4], [-1.0, 0.0, 0.0]),
+        ([1, 5, 6, 2], [1.0, 0.0, 0.0]),
+        ([0, 4, 5, 1], [0.0, -1.0, 0.0]),
+        ([3, 2, 6, 7], [0.0, 1.0, 0.0]),
+    ];
+    for (indices, hint) in faces.iter() {
+        let mut p = [Vec3::ZERO; 4];
+        let mut uv = [[0.0f32; 2]; 4];
+        for (j, &i) in indices.iter().enumerate() {
+            let q = local[i] * half;
+            p[j] = center + rot_y(q, yaw);
+            uv[j] = [(q.x + q.z) * 0.35, q.y * 0.35];
+        }
+        let n = -rot_y(Vec3::from_array(*hint), yaw);
+        push_quad_normals(world_mesh, cube_verts, p, uv, [n, n, n, n], layer);
+    }
+}
+
 // A segmented curtain wall with a cap and crenellations. The horizontal
 // direction need not be axis-aligned; every segment, cap and merlon shares its
 // yaw so the run can follow an oblique line.
@@ -1528,6 +1571,21 @@ fn push_house(
         stone,
         stone,
     );
+    if wall_thickness <= HOUSE_WALL_THICKNESS + 1e-4 {
+        let inset = 0.02;
+        push_inward_box(
+            world_mesh,
+            cube_verts,
+            Vec3::new(cx, foundation_center_y, cz),
+            Vec3::new(
+                outer_half_x + 0.2 - inset,
+                foundation_half_y - inset,
+                outer_half_z + 0.2 - inset,
+            ),
+            yaw,
+            stone,
+        );
+    }
     // Hollow walls. The front wall is split around an open doorway so the
     // houses have real interiors that GI and shadows can reach and occlude.
     let wall_center_y = base + wall_h * 0.5;

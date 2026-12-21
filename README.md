@@ -38,13 +38,15 @@ Click the window to capture the mouse for first-person noclip flight.
 | `W` `A` `S` `D` | Fly relative to the view |
 | `Space` / `Shift` | Fly up / down |
 | `Ctrl` | Speed boost |
+| `X` | Toggle slow camera movement (0.1× translation speed; independent of mouse look) |
 | `G` | Cycle lighting: **GI -> no GI -> GI**. Leaving GI clears accumulated probe history; returning restarts accumulation from zero |
 | `R` | Reset GI history |
 | `V` | Cycle view: **mesh -> impostor billboard debug -> lit impostor billboard debug -> impostor trace debug** (water-style non-aligned GI trace) |
 | `N` | Cycle the active impostor view set: **tilted 34 -> Tammes 32 -> classic 26 -> Tammes 16 -> tilted 34**. Resets GI accumulation |
 | `B` | Cycle GI trace type: **J-TRACE -> Raycast -> PATH -> IX (all impostors, default)** -> J-TRACE. Ray-query modes are skipped when the GPU/driver lacks ray-query support. Clears GI history |
 | `K` | Toggle IX-style final GI lookup for J-TRACE and Raycast: skip Chebyshev distance-moment weighting in final shading. GI probe updates keep their exact visibility masking |
-| `P` | Toggle tiny unlit, depth-tested wireframe spheres at all DDGI probe centers |
+| `L` | Toggle GI surfel-link gating: surfel+Chebyshev ↔ pure Chebyshev. Resets GI accumulation |
+| `P` | Cycle probe debug: off → tiny unlit, depth-tested wireframe spheres at all DDGI probe centers → probe spheres plus lines to every linked surfel |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
 | `M` | Cycle sunlight mode: **sun+shadow -> just sun -> ambient only**. Sun+shadow uses CSM; just sun is unshadowed; ambient only disables direct sunlight |
 | `T` | Toggle water reflection: GI probe-field approximation ↔ brute-force non-aligned DDA debug reference |

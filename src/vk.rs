@@ -200,6 +200,23 @@ impl BillboardMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProbeDebugMode {
+    Off,
+    Spheres,
+    SpheresAndLinks,
+}
+
+impl ProbeDebugMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProbeDebugMode::Off => "off",
+            ProbeDebugMode::Spheres => "probe spheres",
+            ProbeDebugMode::SpheresAndLinks => "probe spheres + surfel links",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CsmCascades {
     vps: [Mat4; CASCADE_COUNT],
@@ -3456,6 +3473,7 @@ struct GiResources {
     copy_pipeline: vk::Pipeline,
     update_pipeline: vk::Pipeline,
     update_pipeline_ray: Option<vk::Pipeline>,
+    surfel_pipeline: Option<vk::Pipeline>,
     progress_command_buffer: vk::CommandBuffer,
     progress_command_pool: vk::CommandPool,
     progress_fence: vk::Fence,
@@ -3691,6 +3709,15 @@ unsafe fn create_gi_resources(
     } else {
         None
     };
+    let surfel_pipeline = if core.ray_query_supported {
+        Some(create_compute_pipeline(
+            &core.device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/gi_surfel_comp_ray.spv")),
+            pipeline_layout,
+        )?)
+    } else {
+        None
+    };
     let gi_ubo_size = size_of::<SceneUbo>() as u64;
     let (gi_ubo_buffer, gi_ubo_memory) = core.create_buffer(
         gi_ubo_size,
@@ -3870,6 +3897,7 @@ unsafe fn create_gi_resources(
         copy_pipeline,
         update_pipeline,
         update_pipeline_ray,
+        surfel_pipeline,
         progress_command_buffer,
         progress_command_pool,
         progress_fence,
@@ -3970,6 +3998,8 @@ struct GraphicsResources {
     hud_pipeline: vk::Pipeline,
     /// Unlit, depth-tested wireframe spheres at DDGI probe centers.
     probe_pipeline: vk::Pipeline,
+    /// Lines from probe centers to the surfels whose links they recorded.
+    surfel_link_pipeline: vk::Pipeline,
     /// Depth-only world pass for the cascaded shadow map.
     shadow_pipeline: vk::Pipeline,
     /// Linear HDR scene -> tonemapped/gamma-encoded presentation target.
@@ -4480,6 +4510,23 @@ unsafe fn create_graphics_resources(
         false,
         vk::PrimitiveTopology::LINE_LIST,
     )?;
+    let surfel_link_pipeline = create_graphics_pipeline_depth_write(
+        &core.device,
+        &GraphicsPipelineDesc {
+            vert: include_bytes!(concat!(env!("OUT_DIR"), "/surfel_link_vert.spv")),
+            frag: include_bytes!(concat!(env!("OUT_DIR"), "/surfel_link_frag.spv")),
+            vertex_bindings: &[],
+            vertex_attributes: &[],
+            color_formats: &probe_color_formats,
+            depth_format: DEPTH_FORMAT,
+            depth_test: true,
+            blend: false,
+            cull_mode: vk::CullModeFlags::NONE,
+            layout: pipeline_layout,
+        },
+        false,
+        vk::PrimitiveTopology::LINE_LIST,
+    )?;
     let shadow_pipeline = create_graphics_pipeline(
         &core.device,
         &GraphicsPipelineDesc {
@@ -4657,6 +4704,7 @@ unsafe fn create_graphics_resources(
         impostor_trace_pipeline_ray,
         hud_pipeline,
         probe_pipeline,
+        surfel_link_pipeline,
         shadow_pipeline,
         tonemap_pipeline_ix,
         tonemap_pipeline_ray,
@@ -5704,8 +5752,10 @@ pub struct Renderer {
     trace_mode: TraceMode,
     /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
-    /// Draw unlit wireframe spheres at every GI probe center.
-    show_probe_spheres: bool,
+    /// Use the surfel link gate for GI updates and final shading.
+    surfel_links_enabled: bool,
+    /// Off, probe spheres, or probe spheres plus surfel-link lines.
+    probe_debug_mode: ProbeDebugMode,
     vsync: bool,
     sunlight_mode: SunlightMode,
     reflection_dda_debug: bool,
@@ -5786,7 +5836,8 @@ impl Renderer {
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
                 ix_style_gi_weighting: false,
-                show_probe_spheres: false,
+                surfel_links_enabled: true,
+                probe_debug_mode: ProbeDebugMode::Off,
                 vsync: true,
                 sunlight_mode: SunlightMode::SunAndShadow,
                 reflection_dda_debug: false,
@@ -5961,7 +6012,8 @@ impl Renderer {
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
                 ix_style_gi_weighting: false,
-                show_probe_spheres: false,
+                surfel_links_enabled: true,
+                probe_debug_mode: ProbeDebugMode::Off,
                 vsync: true,
                 sunlight_mode: SunlightMode::SunAndShadow,
                 reflection_dda_debug: false,
@@ -6161,13 +6213,29 @@ impl Renderer {
         self.ix_style_gi_weighting
     }
 
-    pub fn probe_spheres_visible(&self) -> bool {
-        self.show_probe_spheres
+    /// Toggle between pure Chebyshev GI and surfel-link-gated Chebyshev GI.
+    /// GI updates use the same switch, so accumulated history is cleared.
+    pub fn toggle_surfel_links(&mut self) -> bool {
+        self.surfel_links_enabled = !self.surfel_links_enabled;
+        self.reset_gi();
+        self.surfel_links_enabled
     }
 
-    pub fn toggle_probe_spheres(&mut self) -> bool {
-        self.show_probe_spheres = !self.show_probe_spheres;
-        self.show_probe_spheres
+    pub fn probe_spheres_visible(&self) -> bool {
+        self.probe_debug_mode != ProbeDebugMode::Off
+    }
+
+    pub fn probe_debug_mode(&self) -> ProbeDebugMode {
+        self.probe_debug_mode
+    }
+
+    pub fn cycle_probe_debug_mode(&mut self) -> ProbeDebugMode {
+        self.probe_debug_mode = match self.probe_debug_mode {
+            ProbeDebugMode::Off => ProbeDebugMode::Spheres,
+            ProbeDebugMode::Spheres => ProbeDebugMode::SpheresAndLinks,
+            ProbeDebugMode::SpheresAndLinks => ProbeDebugMode::Off,
+        };
+        self.probe_debug_mode
     }
 
     pub fn vsync_enabled(&self) -> bool {
@@ -6475,6 +6543,56 @@ impl Renderer {
         let next_front = 1 - gi_front;
         let sweep_end = gi_slice + GI_SLICES_PER_FRAME >= GI_WZ;
         let compute_set = self.gi.compute_sets[frame_slot][gi_front];
+
+        // Discover every surfel link before any slice of this sweep consumes
+        // probe data. This is a full-grid dispatch over all lattice nodes,
+        // independent of the per-slice GI update below.
+        if gi_slice == 0
+            && matches!(self.trace_mode, TraceMode::JTrace | TraceMode::Raycast)
+        {
+            if let Some(surfel_pipeline) = self.gi.surfel_pipeline {
+                dev.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    surfel_pipeline,
+                );
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                let surfel_push = GiPush {
+                    range: [0, GI_WZ, 0, 0],
+                    frame: gi_frame,
+                    vis_bins: GI_VIS_W * GI_VIS_H,
+                    pad: [0; 2],
+                };
+                dev.cmd_push_constants(
+                    cb,
+                    self.gi.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&surfel_push),
+                );
+                dev.cmd_dispatch(
+                    cb,
+                    (GI_WX as u32).div_ceil(4),
+                    (GI_WY as u32).div_ceil(4),
+                    (GI_WZ as u32).div_ceil(4),
+                );
+                barrier_memory(
+                    dev,
+                    cb,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                );
+            }
+        }
 
         if gi_slice == 0 {
             // Seed the write generation once at the start of its sweep. This
@@ -7098,7 +7216,7 @@ impl Renderer {
             dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline);
             dev.cmd_draw(cb, self.scene.shadow_vertex_count, 1, 0, 0);
-            if self.show_probe_spheres {
+            if self.probe_debug_mode != ProbeDebugMode::Off {
                 dev.cmd_bind_pipeline(
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -7111,6 +7229,14 @@ impl Renderer {
                     0,
                     0,
                 );
+            }
+            if self.probe_debug_mode == ProbeDebugMode::SpheresAndLinks {
+                dev.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gfx.surfel_link_pipeline,
+                );
+                dev.cmd_draw(cb, 4, GI_SURFEL_TABLE_SIZE, 0, 0);
             }
             dev.cmd_end_rendering(cb);
 
@@ -7468,7 +7594,7 @@ impl Renderer {
             self.lighting_mode(),
             self.trace_mode,
             self.ix_style_gi_weighting,
-            self.show_probe_spheres,
+            self.probe_spheres_visible(),
             self.billboard_mode,
             self.vsync,
             self.sunlight_mode,
@@ -7578,6 +7704,7 @@ impl Renderer {
             self.ix_style_gi_weighting as u8 as f32,
             swapchain_extent.height as f32,
         ];
+        ubo.surfel_params[0] = self.surfel_links_enabled as u8 as f32;
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
@@ -7888,6 +8015,7 @@ impl Renderer {
             self.ix_style_gi_weighting as u8 as f32,
             height as f32,
         ];
+        ubo.surfel_params[0] = self.surfel_links_enabled as u8 as f32;
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
@@ -8111,6 +8239,7 @@ impl Drop for Renderer {
             }
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
             dev.destroy_pipeline(self.gfx.probe_pipeline, None);
+            dev.destroy_pipeline(self.gfx.surfel_link_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
             dev.destroy_pipeline(self.gfx.tonemap_pipeline_ix, None);
             if let Some(pipeline) = self.gfx.tonemap_pipeline_ray {
@@ -8134,6 +8263,9 @@ impl Drop for Renderer {
             dev.destroy_pipeline(self.gi.copy_pipeline, None);
             dev.destroy_pipeline(self.gi.update_pipeline, None);
             if let Some(pipeline) = self.gi.update_pipeline_ray {
+                dev.destroy_pipeline(pipeline, None);
+            }
+            if let Some(pipeline) = self.gi.surfel_pipeline {
                 dev.destroy_pipeline(pipeline, None);
             }
             dev.destroy_fence(self.gi.progress_fence, None);
