@@ -607,34 +607,42 @@ fn push_striped_gable_roof(
         let xa = -half_w + 2.0 * half_w * s as f32 / stripes as f32;
         let xb = -half_w + 2.0 * half_w * (s + 1) as f32 / stripes as f32;
         let layer = if s % 2 == 0 { roof_a } else { roof_b };
-        let left_p = [
-            t(xa, left_y(xa), -half_d),
-            t(xa, left_y(xa), half_d),
-            t(xb, left_y(xb), half_d),
-            t(xb, left_y(xb), -half_d),
-        ];
-        push_quad_hinted(
-            world_mesh,
-            cube_verts,
-            left_p,
-            left_p.map(uv),
-            layer,
-            left_hint,
-        );
-        let right_p = [
-            t(xa, right_y(xa), -half_d),
-            t(xb, right_y(xb), -half_d),
-            t(xb, right_y(xb), half_d),
-            t(xa, right_y(xa), half_d),
-        ];
-        push_quad_hinted(
-            world_mesh,
-            cube_verts,
-            right_p,
-            right_p.map(uv),
-            layer,
-            right_hint,
-        );
+        // Each slope ends at the ridge (x = 0). A stripe straddling the ridge
+        // is split there rather than drawing either slope past the apex.
+        if xa < 0.0 {
+            let xe = xb.min(0.0);
+            let left_p = [
+                t(xa, left_y(xa), -half_d),
+                t(xa, left_y(xa), half_d),
+                t(xe, left_y(xe), half_d),
+                t(xe, left_y(xe), -half_d),
+            ];
+            push_quad_hinted(
+                world_mesh,
+                cube_verts,
+                left_p,
+                left_p.map(uv),
+                layer,
+                left_hint,
+            );
+        }
+        if xb > 0.0 {
+            let xs = xa.max(0.0);
+            let right_p = [
+                t(xs, right_y(xs), -half_d),
+                t(xb, right_y(xb), -half_d),
+                t(xb, right_y(xb), half_d),
+                t(xs, right_y(xs), half_d),
+            ];
+            push_quad_hinted(
+                world_mesh,
+                cube_verts,
+                right_p,
+                right_p.map(uv),
+                layer,
+                right_hint,
+            );
+        }
     }
     let l0 = t(-half_w, 0.0, -half_d);
     let l1 = t(-half_w, 0.0, half_d);
