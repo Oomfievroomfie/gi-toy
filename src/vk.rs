@@ -1252,9 +1252,6 @@ struct PathGbuffer {
     reflection_surface_image: vk::Image,
     reflection_surface_memory: vk::DeviceMemory,
     reflection_surface_view: vk::ImageView,
-    reflection_fog_image: vk::Image,
-    reflection_fog_memory: vk::DeviceMemory,
-    reflection_fog_view: vk::ImageView,
     fog_image: vk::Image,
     fog_memory: vk::DeviceMemory,
     fog_view: vk::ImageView,
@@ -1279,8 +1276,6 @@ struct PathHandles {
     reflection_filtered_view: vk::ImageView,
     reflection_surface_image: vk::Image,
     reflection_surface_view: vk::ImageView,
-    reflection_fog_image: vk::Image,
-    reflection_fog_view: vk::ImageView,
     fog_image: vk::Image,
     fog_view: vk::ImageView,
     depth_view: vk::ImageView,
@@ -1303,8 +1298,6 @@ impl PathGbuffer {
             reflection_filtered_view: self.reflection_filtered_view,
             reflection_surface_image: self.reflection_surface_image,
             reflection_surface_view: self.reflection_surface_view,
-            reflection_fog_image: self.reflection_fog_image,
-            reflection_fog_view: self.reflection_fog_view,
             fog_image: self.fog_image,
             fog_view: self.fog_view,
             depth_view: self.depth_view,
@@ -1365,8 +1358,6 @@ unsafe fn create_path_gbuffer(
         reflection_surface_memory,
         reflection_surface_view,
     ) = create_path_color_image(core, extent)?;
-    let (reflection_fog_image, reflection_fog_memory, reflection_fog_view) =
-        create_path_color_image(core, extent)?;
     let (fog_image, fog_memory, fog_view) = create_path_color_image(core, extent)?;
     let (depth_image, depth_memory) = core.create_image(
         vk::ImageType::TYPE_2D,
@@ -1393,7 +1384,6 @@ unsafe fn create_path_gbuffer(
             reflection_raw_image,
             reflection_filtered_image,
             reflection_surface_image,
-            reflection_fog_image,
             fog_image,
         ] {
             barrier_image(
@@ -1444,9 +1434,6 @@ unsafe fn create_path_gbuffer(
         reflection_surface_image,
         reflection_surface_memory,
         reflection_surface_view,
-        reflection_fog_image,
-        reflection_fog_memory,
-        reflection_fog_view,
         fog_image,
         fog_memory,
         fog_view,
@@ -1483,11 +1470,6 @@ unsafe fn destroy_path_gbuffer(core: &VkCore, path: &PathGbuffer) {
             path.reflection_surface_image,
             path.reflection_surface_memory,
             path.reflection_surface_view,
-        ),
-        (
-            path.reflection_fog_image,
-            path.reflection_fog_memory,
-            path.reflection_fog_view,
         ),
         (path.fog_image, path.fog_memory, path.fog_view),
     ] {
@@ -4120,11 +4102,7 @@ unsafe fn create_graphics_resources(
                 )),
                 vertex_bindings: &world_bindings,
                 vertex_attributes: &world_attributes,
-                color_formats: &[
-                    HDR_SCENE_FORMAT,
-                    HDR_SCENE_FORMAT,
-                    HDR_SCENE_FORMAT,
-                ],
+                color_formats: &[HDR_SCENE_FORMAT, HDR_SCENE_FORMAT],
                 depth_format: DEPTH_FORMAT,
                 depth_test: true,
                 blend: false,
@@ -4678,11 +4656,6 @@ unsafe fn create_gfx_set_layout(
         frag,
     ));
     bindings.push(binding(
-        30,
-        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        frag,
-    ));
-    bindings.push(binding(
         15,
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         frag,
@@ -4966,7 +4939,6 @@ unsafe fn write_target_gfx_descriptors(
     path_reflection_filtered_view: vk::ImageView,
     path_reflection_raw_view: vk::ImageView,
     path_reflection_surface_view: vk::ImageView,
-    path_reflection_fog_view: vk::ImageView,
     path_fog_view: vk::ImageView,
 ) {
     for frame in 0..MAX_FRAMES_IN_FLIGHT {
@@ -5060,14 +5032,6 @@ unsafe fn write_target_gfx_descriptors(
                 linear_sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
-            write_sampler_descriptor(
-                device,
-                set,
-                30,
-                path_reflection_fog_view,
-                linear_sampler,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
         }
     }
 }
@@ -5125,7 +5089,6 @@ unsafe fn create_render_assets(
         path.reflection_filtered_view,
         path.reflection_raw_view,
         path.reflection_surface_view,
-        path.reflection_fog_view,
         path.fog_view,
     );
     let gi_mib = (2.0 * 8.0 * GI_WX as f64 * GI_WY as f64 * GI_WZ as f64 * 8.0) / (1024.0 * 1024.0);
@@ -6743,7 +6706,6 @@ impl Renderer {
                 path.reflection_raw_image,
                 path.reflection_surface_image,
                 path.reflection_filtered_image,
-                path.reflection_fog_image,
             ] {
                 barrier_image(
                     dev,
@@ -6801,12 +6763,6 @@ impl Renderer {
                     .load_op(vk::AttachmentLoadOp::CLEAR)
                     .store_op(vk::AttachmentStoreOp::STORE)
                     .clear_value(path_clear_color),
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(path.reflection_fog_view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::CLEAR)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(path_clear_color),
             ];
             let reflection_depth_attachment = vk::RenderingAttachmentInfo::default()
                 .image_view(path.depth_view)
@@ -6847,7 +6803,6 @@ impl Renderer {
                 path.surface_image,
                 path.reflection_raw_image,
                 path.reflection_surface_image,
-                path.reflection_fog_image,
             ] {
                 barrier_image(
                     dev,
@@ -7359,7 +7314,6 @@ impl Renderer {
             new_swapchain.path.reflection_filtered_view,
             new_swapchain.path.reflection_raw_view,
             new_swapchain.path.reflection_surface_view,
-            new_swapchain.path.reflection_fog_view,
             new_swapchain.path.fog_view,
         );
         self.swapchain = Some(new_swapchain);
