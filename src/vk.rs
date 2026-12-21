@@ -50,8 +50,8 @@ const GI_WZ: i32 = WZ / 2;
 /// low-density half-grid experiment (GI_WX/GI_WY/GI_WZ below). Do not reuse it
 /// for the full-density grid, which stays at 8x4. This is four times the
 /// half-grid's previous texel count; each hemisphere is an 8x8 square.
-const GI_VIS_W: i32 = 16;
-const GI_VIS_H: i32 = 8;
+const GI_VIS_W: i32 = 24;
+const GI_VIS_H: i32 = 16;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
 /// Number of z slices written per frame while building the next generation.

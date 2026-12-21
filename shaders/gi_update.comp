@@ -306,11 +306,11 @@ void main() {
     int lightingRayCount = uniformReference ? visRayCount : activeViewCount();
     // Nine extra visibility-only directions per probe per sweep. Over the
     // 16-sweep budget their 144 directions cover all 128 moment-map bins.
-    int coverageRayCount = uniformReference ? int(u.cube_dims.w) + 1 : 0;
+    int coverageRayCount = uniformReference ? int(u.cube_dims.w) * 4 : 0;
     int totalRayCount = lightingRayCount + coverageRayCount;
-    int coverageDirectionCount = coverageRayCount * GI_VIS_W;
+    int coverageDirectionCount = coverageRayCount * 16;
     int coverageBase =
-        int(pc.frame % uint(GI_VIS_W)) * coverageRayCount;
+        int(pc.frame % 16u) * coverageRayCount;
     int sunViewHint = uniformReference ? -1 : viewLookup(sunDir);
     int acceptedRays = 0;
     for (int ri = 0; ri < totalRayCount; ri++) {
