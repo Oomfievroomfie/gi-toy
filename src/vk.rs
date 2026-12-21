@@ -52,6 +52,10 @@ const GI_WZ: i32 = WZ / 2;
 /// half-grid's previous texel count; each hemisphere is an 8x8 square.
 const GI_VIS_W: i32 = 16;
 const GI_VIS_H: i32 = 8;
+/// Fixed-size sparse probe-to-surfel visibility hash table. Each slot stores
+/// an exact two-word key; the buffer is cleared with the GI history.
+const GI_SURFEL_TABLE_SIZE: u32 = 1 << 23;
+const GI_SURFEL_TABLE_BYTES: u64 = GI_SURFEL_TABLE_SIZE as u64 * 8;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
 /// Number of z slices written per frame while building the next generation.
@@ -239,8 +243,11 @@ struct SceneUbo {
     /// x = camera center is inside a water volume, y = water pass was drawn,
     /// z = IX-style final GI weighting, w = full-resolution render height.
     water_params: [f32; 4],
+    /// x = static surfel-visibility lookup enabled. Dynamic geometry callers
+    /// explicitly take the Chebyshev path instead of this index.
+    surfel_params: [f32; 4],
 }
-const _: () = assert!(size_of::<SceneUbo>() == 8352);
+const _: () = assert!(size_of::<SceneUbo>() == 8368);
 
 fn build_view_lut(views: &[views::ViewBasis]) -> [u32; 1536] {
     let mut lut = [0u32; 1536];
@@ -379,6 +386,7 @@ impl SceneUbo {
             0.0,
             0.0,
         ];
+        ubo.surfel_params = [1.0, 0.0, 0.0, 0.0];
         ubo
     }
 }
@@ -3442,6 +3450,8 @@ struct GiImage {
 struct GiResources {
     images: [[GiImage; 8]; 2],
     moments: [GiImage; 2],
+    surfel_buffer: vk::Buffer,
+    surfel_memory: vk::DeviceMemory,
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
     update_pipeline: vk::Pipeline,
@@ -3539,6 +3549,11 @@ unsafe fn create_gi_resources(
             view,
         };
     }
+    let (surfel_buffer, surfel_memory) = core.create_buffer(
+        GI_SURFEL_TABLE_BYTES,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
 
     // Clear all probes (including the history counts in alpha) to zero.
     core.one_time(|device, cb| {
@@ -3602,6 +3617,7 @@ unsafe fn create_gi_resources(
                 &[range],
             );
         }
+        device.cmd_fill_buffer(cb, surfel_buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
         for set in 0..2 {
             for img in &images[set] {
                 barrier_image(
@@ -3633,6 +3649,14 @@ unsafe fn create_gi_resources(
                 vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
             );
         }
+        barrier_memory(
+            device,
+            cb,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+        );
     })?;
 
     let pc_range = [vk::PushConstantRange {
@@ -3798,6 +3822,15 @@ unsafe fn create_gi_resources(
             write_buffer_descriptor(
                 &core.device,
                 set,
+                31,
+                vk::DescriptorType::STORAGE_BUFFER,
+                surfel_buffer,
+                0,
+                vk::WHOLE_SIZE,
+            );
+            write_buffer_descriptor(
+                &core.device,
+                set,
                 11,
                 vk::DescriptorType::UNIFORM_BUFFER,
                 gi_ubo_buffer,
@@ -3831,6 +3864,8 @@ unsafe fn create_gi_resources(
     Ok(GiResources {
         images,
         moments,
+        surfel_buffer,
+        surfel_memory,
         pipeline_layout,
         copy_pipeline,
         update_pipeline,
@@ -4560,6 +4595,15 @@ unsafe fn create_graphics_resources(
                 0,
                 vk::WHOLE_SIZE,
             );
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                31,
+                vk::DescriptorType::STORAGE_BUFFER,
+                gi.surfel_buffer,
+                0,
+                vk::WHOLE_SIZE,
+            );
             write_sampler_descriptor(
                 &core.device,
                 set,
@@ -4698,6 +4742,7 @@ unsafe fn create_gfx_set_layout(
         ));
         bindings.push(binding(14, vk::DescriptorType::STORAGE_BUFFER, frag));
     }
+    bindings.push(binding(31, vk::DescriptorType::STORAGE_BUFFER, frag));
     create_set_layout(device, &bindings)
 }
 
@@ -4741,6 +4786,7 @@ unsafe fn create_compute_set_layout(
         ));
         bindings.push(binding(14, vk::DescriptorType::STORAGE_BUFFER, compute));
     }
+    bindings.push(binding(31, vk::DescriptorType::STORAGE_BUFFER, compute));
     create_set_layout(device, &bindings)
 }
 
@@ -6412,6 +6458,16 @@ impl Renderer {
             cmd_clear_gi_set(dev, cb, &self.gi.images[0]);
             cmd_clear_gi_set(dev, cb, &self.gi.images[1]);
             cmd_clear_gi_set(dev, cb, &self.gi.moments);
+            dev.cmd_fill_buffer(cb, self.gi.surfel_buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
+            barrier_memory(
+                dev,
+                cb,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
         }
         if !gi_enabled {
             return (gi_front, false, false);
@@ -8095,6 +8151,7 @@ impl Drop for Renderer {
             for img in &self.gi.moments {
                 destroy_image(dev, img.image, img.memory, img.view);
             }
+            destroy_buffer(dev, self.gi.surfel_buffer, self.gi.surfel_memory);
             dev.destroy_pipeline(self.impostor.impostor_pipeline, None);
             dev.destroy_pipeline(self.impostor.compress_pipeline, None);
             dev.destroy_pipeline_layout(self.impostor.impostor_pipeline_layout, None);

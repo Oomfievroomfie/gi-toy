@@ -306,7 +306,7 @@ void main() {
     int lightingRayCount = uniformReference ? visRayCount : activeViewCount();
     // Nine extra visibility-only directions per probe per sweep. Over the
     // 16-sweep budget their 144 directions cover all 128 moment-map bins.
-    int coverageRayCount = uniformReference ? int(u.cube_dims.w) + 1 : 0;
+    int coverageRayCount = uniformReference ? int(u.cube_dims.w) * 16 : 0;
     int totalRayCount = lightingRayCount + coverageRayCount;
     int coverageDirectionCount = coverageRayCount * GI_VIS_W;
     int coverageBase =
@@ -416,6 +416,27 @@ void main() {
             rayDepth = clamp(length(probeToHit), 0.0, GI_MAX_DIST);
             if (rayDepth > 1e-5) {
                 momentDir = probeToHit / rayDepth;
+            }
+        }
+        if (rayHit && !rejectedBackface && rayDepth <= GI_SURFEL_MAX_DIST
+            && (traceType == 1 || traceType == 3)
+            && u.surfel_params.x > 0.5) {
+            // Every near-range probe ray (lighting and coverage casts)
+            // establishes a positive probe->surfel link. Moving geometry
+            // explicitly opts out with sampleGiBounce(..., false).
+            ivec3 wantedCells[6];
+            float wantedKernels[6];
+            giInterpolationCells(
+                h.pos + h.normal * 0.75,
+                wantedCells,
+                wantedKernels
+            );
+            bool wanted = false;
+            for (int wi = 0; wi < 6; wi++) {
+                wanted = wanted || all(equal(wantedCells[wi], c));
+            }
+            if (wanted) {
+                giSurfelInsert(h.pos, h.normal, c);
             }
         }
         if (rayHit && !rejectedBackface) {
