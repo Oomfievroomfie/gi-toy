@@ -6698,13 +6698,15 @@ impl Renderer {
         let active = self.gi_enabled
             && self.impostor.done
             && self.trace_mode.sweeps_probe_field();
-        // PATH only uses the probe field as a sampling guide. While its first
-        // solve is in flight, path sampling must not read the ping-pong sets
-        // that the compute queue is rewriting, so that solve runs its entire
-        // remaining fixed sweep budget in this one background submission.
-        // Other modes keep the one-slice-batch-per-frame cadence because their
-        // final shading publishes each completed sweep. The UBO only enables
-        // PATH guidance after this submission's fence has been signalled.
+        // PATH only uses the probe field as a sampling guide, so it can submit
+        // a whole sweep per background command buffer instead of one 8-slice
+        // batch per frame. That keeps convergence independent of slow path
+        // frames while preserving a cancellation boundary after every sweep:
+        // changing trace mode mid-sweep only waits for the in-flight sweep to
+        // finish, then the pending reset discards its history and starts the
+        // new mode. Other trace modes keep the one-slice-batch-per-frame
+        // cadence because their final shading publishes each completed sweep.
+        // The UBO only enables PATH guidance after the full field is published.
         let full_solve = active && self.trace_mode == TraceMode::PathTrace;
         let mut front = self.gi_front;
         let mut slice = self.gi_slice;
@@ -6730,7 +6732,7 @@ impl Renderer {
             } else if did_step {
                 slice = (slice + GI_SLICES_PER_FRAME) % GI_WZ;
             }
-            if !did_step || !full_solve || (sweep_end && frame >= GI_SWEEP_COUNT) {
+            if !did_step || !full_solve || did_end {
                 break;
             }
         }
