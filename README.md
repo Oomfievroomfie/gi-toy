@@ -45,7 +45,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `N` | Cycle the active impostor view set: **tilted 34 -> Tammes 32 -> classic 26 -> Tammes 16 -> tilted 34**. Resets GI accumulation |
 | `B` | Cycle GI trace type: **J-TRACE -> Raycast -> PATH -> IX (all impostors, default)** -> J-TRACE. Ray-query modes are skipped when the GPU/driver lacks ray-query support. Clears GI history |
 | `K` | Toggle IX-style final GI lookup for J-TRACE and Raycast: skip Chebyshev distance-moment weighting in final shading. GI probe updates keep their exact visibility masking |
-| `L` | Cycle GI interpolation mode: pure Chebyshev (default) → surfel+Chebyshev → Chebyshev+world normal agreement. Resets GI accumulation |
+| `L` | Cycle GI interpolation mode: pure Chebyshev (default) → surfel+Chebyshev → Chebyshev+world-normal plane occlusion. Resets GI accumulation |
 | `P` | Cycle probe debug: off → tiny unlit, depth-tested wireframe spheres at all DDGI probe centers → probe spheres plus lines to every linked surfel |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
 | `M` | Cycle sunlight mode: **sun+shadow -> just sun -> ambient only**. Sun+shadow uses CSM; just sun is unshadowed; ambient only disables direct sunlight |
