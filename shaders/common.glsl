@@ -1654,7 +1654,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
                 w *= giProbeVisibility(cell, p);
             }
 #ifndef GI_VIS_DST_BINDING
-            if (!surfelFallback && u.surfel_params.y > 0.5) {
+            if (!surfelFallback && surfelInterpolation && u.surfel_params.y > 0.5) {
                 w *= giProbeNormalAgreement(cell, p, n);
             }
 #endif
