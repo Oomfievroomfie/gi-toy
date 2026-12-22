@@ -65,7 +65,6 @@ fn main() {
         ("impostor_trace.frag", "impostor_trace_frag.spv"),
         ("world.vert", "world_vert.spv"),
         ("world.frag", "world_frag.spv"),
-        ("path_blur.frag", "path_blur_frag.spv"),
         ("tonemap.vert", "tonemap_vert.spv"),
         ("tonemap.frag", "tonemap_frag.spv"),
         ("hud.vert", "hud_vert.spv"),
@@ -97,18 +96,35 @@ fn main() {
         }
     }
 
-    for (dst, raw_binding, surface_binding) in [("path_blur_reflection_frag.spv", 26, 27)] {
-        let input = shader_dir.join("path_blur.frag");
-        let status = Command::new(&glslc)
+    // PATH spatial denoiser: raw-input and ping-pong scratch variants for the
+    // primary and water-reflection buffers. One push constant selects the
+    // a-trous step size at draw time, so each variant is compiled only once.
+    for (dst, input_binding, surface_binding, first_pass) in [
+        ("path_denoise_raw_frag.spv", 22, 25, true),
+        ("path_denoise_a_frag.spv", 40, 25, false),
+        ("path_denoise_b_frag.spv", 41, 25, false),
+        ("path_denoise_reflection_raw_frag.spv", 26, 27, true),
+        ("path_denoise_reflection_a_frag.spv", 40, 27, false),
+        ("path_denoise_reflection_b_frag.spv", 41, 27, false),
+    ] {
+        let input = shader_dir.join("path_denoise.frag");
+        let output = out_dir.join(dst);
+        let mut command = Command::new(&glslc);
+        command
             .arg("--target-env=vulkan1.3")
             .arg("-O")
-            .arg(format!("-DPATH_BLUR_RAW_BINDING={raw_binding}"))
-            .arg(format!("-DPATH_BLUR_SURFACE_BINDING={surface_binding}"))
+            .arg(format!("-DPATH_DENOISE_INPUT_BINDING={input_binding}"))
+            .arg(format!("-DPATH_DENOISE_SURFACE_BINDING={surface_binding}"))
             .arg("-I")
             .arg(&shader_dir)
             .arg(&input)
             .arg("-o")
-            .arg(out_dir.join(dst))
+            .arg(&output);
+        if first_pass {
+            command.arg("-DPATH_DENOISE_FIRST_PASS=1");
+        }
+        println!("cargo:rerun-if-changed={}", input.display());
+        let status = command
             .status()
             .unwrap_or_else(|e| panic!("failed to run {}: {e}", glslc.display()));
         if !status.success() {

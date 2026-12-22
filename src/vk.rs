@@ -1295,6 +1295,12 @@ struct PathGbuffer {
     filtered_image: vk::Image,
     filtered_memory: vk::DeviceMemory,
     filtered_view: vk::ImageView,
+    denoise_a_image: vk::Image,
+    denoise_a_memory: vk::DeviceMemory,
+    denoise_a_view: vk::ImageView,
+    denoise_b_image: vk::Image,
+    denoise_b_memory: vk::DeviceMemory,
+    denoise_b_view: vk::ImageView,
     surface_image: vk::Image,
     surface_memory: vk::DeviceMemory,
     surface_view: vk::ImageView,
@@ -1326,6 +1332,10 @@ struct PathHandles {
     raw_view: vk::ImageView,
     filtered_image: vk::Image,
     filtered_view: vk::ImageView,
+    denoise_a_image: vk::Image,
+    denoise_a_view: vk::ImageView,
+    denoise_b_image: vk::Image,
+    denoise_b_view: vk::ImageView,
     surface_image: vk::Image,
     surface_view: vk::ImageView,
     reflection_raw_image: vk::Image,
@@ -1350,6 +1360,10 @@ impl PathGbuffer {
             raw_view: self.raw_view,
             filtered_image: self.filtered_image,
             filtered_view: self.filtered_view,
+            denoise_a_image: self.denoise_a_image,
+            denoise_a_view: self.denoise_a_view,
+            denoise_b_image: self.denoise_b_image,
+            denoise_b_view: self.denoise_b_view,
             surface_image: self.surface_image,
             surface_view: self.surface_view,
             reflection_raw_image: self.reflection_raw_image,
@@ -1406,6 +1420,10 @@ unsafe fn create_path_gbuffer(
     let (raw_image, raw_memory, raw_view) = create_path_color_image(core, extent)?;
     let (filtered_image, filtered_memory, filtered_view) =
         create_path_color_image(core, extent)?;
+    let (denoise_a_image, denoise_a_memory, denoise_a_view) =
+        create_path_color_image(core, extent)?;
+    let (denoise_b_image, denoise_b_memory, denoise_b_view) =
+        create_path_color_image(core, extent)?;
     let (surface_image, surface_memory, surface_view) =
         create_path_color_image(core, extent)?;
     let (reflection_raw_image, reflection_raw_memory, reflection_raw_view) =
@@ -1444,6 +1462,8 @@ unsafe fn create_path_gbuffer(
         for image in [
             raw_image,
             filtered_image,
+            denoise_a_image,
+            denoise_b_image,
             surface_image,
             reflection_raw_image,
             reflection_filtered_image,
@@ -1487,6 +1507,12 @@ unsafe fn create_path_gbuffer(
         filtered_image,
         filtered_memory,
         filtered_view,
+        denoise_a_image,
+        denoise_a_memory,
+        denoise_a_view,
+        denoise_b_image,
+        denoise_b_memory,
+        denoise_b_view,
         surface_image,
         surface_memory,
         surface_view,
@@ -1518,6 +1544,16 @@ unsafe fn destroy_path_gbuffer(core: &VkCore, path: &PathGbuffer) {
             path.filtered_image,
             path.filtered_memory,
             path.filtered_view,
+        ),
+        (
+            path.denoise_a_image,
+            path.denoise_a_memory,
+            path.denoise_a_view,
+        ),
+        (
+            path.denoise_b_image,
+            path.denoise_b_memory,
+            path.denoise_b_view,
         ),
         (
             path.surface_image,
@@ -1844,7 +1880,7 @@ unsafe fn create_descriptor_pool(device: &Device) -> Result<vk::DescriptorPool, 
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 64,
+            descriptor_count: 96,
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -4138,10 +4174,14 @@ struct GraphicsResources {
     world_path_pipeline_ray: Option<vk::Pipeline>,
     /// Quarter-resolution reflected-hit path lighting for water fragments.
     world_path_reflection_pipeline_ray: Option<vk::Pipeline>,
-    /// Surface-aware spatial filter for the quarter-resolution path buffer.
-    path_blur_pipeline: Option<vk::Pipeline>,
-    /// Surface-aware filter for the quarter-resolution reflection buffer.
-    path_reflection_blur_pipeline: Option<vk::Pipeline>,
+    /// Input variants for the single-frame a-trous PATH spatial denoiser.
+    path_denoise_raw_pipeline: Option<vk::Pipeline>,
+    path_denoise_a_pipeline: Option<vk::Pipeline>,
+    path_denoise_b_pipeline: Option<vk::Pipeline>,
+    /// Input variants for the same a-trous filter on the reflection buffer.
+    path_denoise_reflection_raw_pipeline: Option<vk::Pipeline>,
+    path_denoise_reflection_a_pipeline: Option<vk::Pipeline>,
+    path_denoise_reflection_b_pipeline: Option<vk::Pipeline>,
     /// Quarter-resolution, locally path-traced water-fog in-scatter.
     path_fog_pipeline: Option<vk::Pipeline>,
     /// Rasterized impostor billboards (debug view).
@@ -4179,7 +4219,7 @@ unsafe fn create_graphics_resources(
 ) -> Result<GraphicsResources, String> {
     let gfx_layouts = [gfx_set_layout];
     let push_range = vk::PushConstantRange::default()
-        .stage_flags(vk::ShaderStageFlags::VERTEX)
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
         .size(64);
     let push_ranges = [push_range];
@@ -4359,47 +4399,48 @@ unsafe fn create_graphics_resources(
     } else {
         None
     };
-    let path_blur_pipeline = if core.ray_query_supported {
-        Some(create_graphics_pipeline(
-            &core.device,
-            &GraphicsPipelineDesc {
-                vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
-                frag: include_bytes!(concat!(env!("OUT_DIR"), "/path_blur_frag.spv")),
-                vertex_bindings: &[],
-                vertex_attributes: &[],
-                color_formats: &[HDR_SCENE_FORMAT],
-                depth_format: vk::Format::UNDEFINED,
-                depth_test: false,
-                blend: false,
-                cull_mode: vk::CullModeFlags::NONE,
-                layout: pipeline_layout,
-            },
-        )?)
-    } else {
-        None
-    };
-    let path_reflection_blur_pipeline = if core.ray_query_supported {
-        Some(create_graphics_pipeline(
-            &core.device,
-            &GraphicsPipelineDesc {
-                vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
-                frag: include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/path_blur_reflection_frag.spv"
-                )),
-                vertex_bindings: &[],
-                vertex_attributes: &[],
-                color_formats: &[HDR_SCENE_FORMAT],
-                depth_format: vk::Format::UNDEFINED,
-                depth_test: false,
-                blend: false,
-                cull_mode: vk::CullModeFlags::NONE,
-                layout: pipeline_layout,
-            },
-        )?)
-    } else {
-        None
-    };
+    let make_path_denoise_pipeline =
+        |frag: &'static [u8]| -> Result<Option<vk::Pipeline>, String> {
+            if !core.ray_query_supported {
+                return Ok(None);
+            }
+            Ok(Some(create_graphics_pipeline(
+                &core.device,
+                &GraphicsPipelineDesc {
+                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/sky_vert.spv")),
+                    frag,
+                    vertex_bindings: &[],
+                    vertex_attributes: &[],
+                    color_formats: &[HDR_SCENE_FORMAT],
+                    depth_format: vk::Format::UNDEFINED,
+                    depth_test: false,
+                    blend: false,
+                    cull_mode: vk::CullModeFlags::NONE,
+                    layout: pipeline_layout,
+                },
+            )?))
+        };
+    let path_denoise_raw_pipeline = make_path_denoise_pipeline(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/path_denoise_raw_frag.spv"
+    )))?;
+    let path_denoise_a_pipeline = make_path_denoise_pipeline(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/path_denoise_a_frag.spv"
+    )))?;
+    let path_denoise_b_pipeline = make_path_denoise_pipeline(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/path_denoise_b_frag.spv"
+    )))?;
+    let path_denoise_reflection_raw_pipeline = make_path_denoise_pipeline(include_bytes!(
+        concat!(env!("OUT_DIR"), "/path_denoise_reflection_raw_frag.spv")
+    ))?;
+    let path_denoise_reflection_a_pipeline = make_path_denoise_pipeline(include_bytes!(
+        concat!(env!("OUT_DIR"), "/path_denoise_reflection_a_frag.spv")
+    ))?;
+    let path_denoise_reflection_b_pipeline = make_path_denoise_pipeline(include_bytes!(
+        concat!(env!("OUT_DIR"), "/path_denoise_reflection_b_frag.spv")
+    ))?;
     let path_fog_pipeline = if core.ray_query_supported {
         Some(create_graphics_pipeline(
             &core.device,
@@ -4867,8 +4908,12 @@ unsafe fn create_graphics_resources(
         world_water_ray,
         world_path_pipeline_ray,
         world_path_reflection_pipeline_ray,
-        path_blur_pipeline,
-        path_reflection_blur_pipeline,
+        path_denoise_raw_pipeline,
+        path_denoise_a_pipeline,
+        path_denoise_b_pipeline,
+        path_denoise_reflection_raw_pipeline,
+        path_denoise_reflection_a_pipeline,
+        path_denoise_reflection_b_pipeline,
         path_fog_pipeline,
         billboard_pipeline,
         billboard_pipeline_unlit,
@@ -4935,6 +4980,13 @@ unsafe fn create_gfx_set_layout(
         frag,
     ));
     for b in 26..29 {
+        bindings.push(binding(
+            b,
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            frag,
+        ));
+    }
+    for b in 40..42 {
         bindings.push(binding(
             b,
             vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -5239,6 +5291,8 @@ unsafe fn write_target_gfx_descriptors(
     path_filtered_view: vk::ImageView,
     path_raw_view: vk::ImageView,
     path_surface_view: vk::ImageView,
+    path_denoise_a_view: vk::ImageView,
+    path_denoise_b_view: vk::ImageView,
     path_reflection_filtered_view: vk::ImageView,
     path_reflection_raw_view: vk::ImageView,
     path_reflection_surface_view: vk::ImageView,
@@ -5301,6 +5355,22 @@ unsafe fn write_target_gfx_descriptors(
                 set,
                 25,
                 path_surface_view,
+                linear_sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            write_sampler_descriptor(
+                device,
+                set,
+                40,
+                path_denoise_a_view,
+                linear_sampler,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            write_sampler_descriptor(
+                device,
+                set,
+                41,
+                path_denoise_b_view,
                 linear_sampler,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
@@ -5398,6 +5468,8 @@ unsafe fn create_render_assets(
         path.filtered_view,
         path.raw_view,
         path.surface_view,
+        path.denoise_a_view,
+        path.denoise_b_view,
         path.reflection_filtered_view,
         path.reflection_raw_view,
         path.reflection_surface_view,
@@ -7140,10 +7212,8 @@ impl Renderer {
             for image in [
                 path.raw_image,
                 path.surface_image,
-                path.filtered_image,
                 path.reflection_raw_image,
                 path.reflection_surface_image,
-                path.reflection_filtered_image,
                 path.reflection_fog_image,
             ] {
                 barrier_image(
@@ -7264,83 +7334,186 @@ impl Renderer {
                 );
             }
 
-            let blur_color_attachments = [vk::RenderingAttachmentInfo::default()
-                .image_view(path.filtered_view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(path_clear_color)];
-            let blur_rendering_info = vk::RenderingInfo::default()
-                .render_area(path_area)
-                .layer_count(1)
-                .color_attachments(&blur_color_attachments);
-            dev.cmd_begin_rendering(cb, &blur_rendering_info);
-            dev.cmd_set_viewport(cb, 0, &[path_viewport]);
-            dev.cmd_set_scissor(cb, 0, &[path_area]);
-            if let Some(blur_pipeline) = self.gfx.path_blur_pipeline {
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, blur_pipeline);
-                dev.cmd_bind_descriptor_sets(
+            // Single-frame edge-avoiding a-trous denoiser. Pass 0 estimates the
+            // luminance noise and writes scratch A; passes 2/4/8 ping-pong
+            // through B and A before the final pass writes the filtered
+            // surface. Every transition leaves the source readable by the next
+            // pass and the final image readable by world/tonemap shading.
+            let denoise_passes = [
+                (
+                    path.denoise_a_image,
+                    path.denoise_a_view,
+                    self.gfx.path_denoise_raw_pipeline,
+                    1i32,
+                ),
+                (
+                    path.denoise_b_image,
+                    path.denoise_b_view,
+                    self.gfx.path_denoise_a_pipeline,
+                    2,
+                ),
+                (
+                    path.denoise_a_image,
+                    path.denoise_a_view,
+                    self.gfx.path_denoise_b_pipeline,
+                    4,
+                ),
+                (
+                    path.filtered_image,
+                    path.filtered_view,
+                    self.gfx.path_denoise_a_pipeline,
+                    8,
+                ),
+            ];
+            for (target_image, target_view, pipeline, step) in denoise_passes {
+                barrier_image(
+                    dev,
                     cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.gfx.pipeline_layout,
-                    0,
-                    &[gfx_set],
-                    &[],
+                    target_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 );
-                dev.cmd_draw(cb, 3, 1, 0, 0);
+                let denoise_color_attachments = [vk::RenderingAttachmentInfo::default()
+                    .image_view(target_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(path_clear_color)];
+                let denoise_rendering_info = vk::RenderingInfo::default()
+                    .render_area(path_area)
+                    .layer_count(1)
+                    .color_attachments(&denoise_color_attachments);
+                dev.cmd_begin_rendering(cb, &denoise_rendering_info);
+                dev.cmd_set_viewport(cb, 0, &[path_viewport]);
+                dev.cmd_set_scissor(cb, 0, &[path_area]);
+                if let Some(pipeline) = pipeline {
+                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                    dev.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.gfx.pipeline_layout,
+                        0,
+                        &[gfx_set],
+                        &[],
+                    );
+                    dev.cmd_push_constants(
+                        cb,
+                        self.gfx.pipeline_layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&step),
+                    );
+                    dev.cmd_draw(cb, 3, 1, 0, 0);
+                }
+                dev.cmd_end_rendering(cb);
+                barrier_image(
+                    dev,
+                    cb,
+                    target_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                );
             }
-            dev.cmd_end_rendering(cb);
-            barrier_image(
-                dev,
-                cb,
-                path.filtered_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-            );
 
-            let reflection_blur_color_attachments = [vk::RenderingAttachmentInfo::default()
-                .image_view(path.reflection_filtered_view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(path_clear_color)];
-            let reflection_blur_rendering_info = vk::RenderingInfo::default()
-                .render_area(path_area)
-                .layer_count(1)
-                .color_attachments(&reflection_blur_color_attachments);
-            dev.cmd_begin_rendering(cb, &reflection_blur_rendering_info);
-            dev.cmd_set_viewport(cb, 0, &[path_viewport]);
-            dev.cmd_set_scissor(cb, 0, &[path_area]);
-            if let Some(blur_pipeline) = self.gfx.path_reflection_blur_pipeline {
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, blur_pipeline);
-                dev.cmd_bind_descriptor_sets(
+            // The same four spatial scales denoise the quarter-resolution
+            // reflected-hit indirect buffer, reusing scratch A/B after the
+            // primary filter has finished. Its input and surface bindings are
+            // the reflection variants compiled above.
+            let reflection_denoise_passes = [
+                (
+                    path.denoise_a_image,
+                    path.denoise_a_view,
+                    self.gfx.path_denoise_reflection_raw_pipeline,
+                    1i32,
+                ),
+                (
+                    path.denoise_b_image,
+                    path.denoise_b_view,
+                    self.gfx.path_denoise_reflection_a_pipeline,
+                    2,
+                ),
+                (
+                    path.denoise_a_image,
+                    path.denoise_a_view,
+                    self.gfx.path_denoise_reflection_b_pipeline,
+                    4,
+                ),
+                (
+                    path.reflection_filtered_image,
+                    path.reflection_filtered_view,
+                    self.gfx.path_denoise_reflection_a_pipeline,
+                    8,
+                ),
+            ];
+            for (target_image, target_view, pipeline, step) in reflection_denoise_passes {
+                barrier_image(
+                    dev,
                     cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.gfx.pipeline_layout,
-                    0,
-                    &[gfx_set],
-                    &[],
+                    target_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 );
-                dev.cmd_draw(cb, 3, 1, 0, 0);
+                let reflection_denoise_attachments = [vk::RenderingAttachmentInfo::default()
+                    .image_view(target_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(path_clear_color)];
+                let reflection_denoise_info = vk::RenderingInfo::default()
+                    .render_area(path_area)
+                    .layer_count(1)
+                    .color_attachments(&reflection_denoise_attachments);
+                dev.cmd_begin_rendering(cb, &reflection_denoise_info);
+                dev.cmd_set_viewport(cb, 0, &[path_viewport]);
+                dev.cmd_set_scissor(cb, 0, &[path_area]);
+                if let Some(pipeline) = pipeline {
+                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                    dev.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.gfx.pipeline_layout,
+                        0,
+                        &[gfx_set],
+                        &[],
+                    );
+                    dev.cmd_push_constants(
+                        cb,
+                        self.gfx.pipeline_layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&step),
+                    );
+                    dev.cmd_draw(cb, 3, 1, 0, 0);
+                }
+                dev.cmd_end_rendering(cb);
+                barrier_image(
+                    dev,
+                    cb,
+                    target_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                );
             }
-            dev.cmd_end_rendering(cb);
-            barrier_image(
-                dev,
-                cb,
-                path.reflection_filtered_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-            );
         }
 
         barrier_image(
@@ -7767,6 +7940,8 @@ impl Renderer {
             new_swapchain.path.filtered_view,
             new_swapchain.path.raw_view,
             new_swapchain.path.surface_view,
+            new_swapchain.path.denoise_a_view,
+            new_swapchain.path.denoise_b_view,
             new_swapchain.path.reflection_filtered_view,
             new_swapchain.path.reflection_raw_view,
             new_swapchain.path.reflection_surface_view,
@@ -8529,10 +8704,17 @@ impl Drop for Renderer {
             if let Some(pipeline) = self.gfx.world_path_reflection_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
-            if let Some(pipeline) = self.gfx.path_blur_pipeline {
-                dev.destroy_pipeline(pipeline, None);
-            }
-            if let Some(pipeline) = self.gfx.path_reflection_blur_pipeline {
+            for pipeline in [
+                self.gfx.path_denoise_raw_pipeline,
+                self.gfx.path_denoise_a_pipeline,
+                self.gfx.path_denoise_b_pipeline,
+                self.gfx.path_denoise_reflection_raw_pipeline,
+                self.gfx.path_denoise_reflection_a_pipeline,
+                self.gfx.path_denoise_reflection_b_pipeline,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 dev.destroy_pipeline(pipeline, None);
             }
             if let Some(pipeline) = self.gfx.path_fog_pipeline {
