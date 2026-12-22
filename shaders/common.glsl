@@ -346,9 +346,9 @@ float giProbeNormalAgreement(ivec3 cell, vec3 point, vec3 normal) {
     return mix(1.0, agreement, coverage);
 }
 
-// Sparse static probe-to-surfel visibility links. During GI probe sweeps the
-// existing near-range visibility rays insert (surfel cell, normal face, probe
-// cell) keys. Final shading can then recognise a probe that really saw this
+// Sparse static probe-to-surfel visibility links. GI probe sweeps insert
+// (surfel cell, normal face, probe cell) keys only while surfel interpolation
+// is active. Final shading can then recognise a probe that really saw this
 // surfel and undo the Chebyshev false occlusion from coarse angular bins.
 // Unknown surfels fall back to pure trilinear weights. A known surfel is
 // gated to the probes whose rays actually reached it. Moving/dynamic objects
@@ -1424,7 +1424,8 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
                     blocker
                 )) {
 #ifdef GI_VIS_DST_BINDING
-                    if (TRACE_TYPE == 3 && blocker.backface
+                    if (u.surfel_params.x > 0.5
+                        && TRACE_TYPE == 3 && blocker.backface
                         && blocker.t <= 3.0) {
                         // The exact, non-jittered bounce visibility ray already
                         // found this first surface. The tested probe can see

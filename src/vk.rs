@@ -987,7 +987,8 @@ impl VkCore {
     }
 
     /// Records one-time commands, submits them synchronously and frees the
-    /// command buffer again. Used only during start-up and world setup.
+    /// command buffer again. Used during start-up, world setup, and one-off
+    /// resource initialization such as allocating the surfel table.
     unsafe fn one_time<F: FnOnce(&Device, vk::CommandBuffer)>(&self, f: F) -> Result<(), String> {
         let alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.command_pool)
@@ -3481,12 +3482,17 @@ struct GiImage {
     view: vk::ImageView,
 }
 
+#[derive(Clone, Copy)]
+struct SurfelTable {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
 struct GiResources {
     images: [[GiImage; 8]; 2],
     moments: [GiImage; 2],
     normals: [GiImage; 2],
-    surfel_buffer: vk::Buffer,
-    surfel_memory: vk::DeviceMemory,
+    surfel_table: Option<SurfelTable>,
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
     update_pipeline: vk::Pipeline,
@@ -3610,12 +3616,6 @@ unsafe fn create_gi_resources(
             view,
         };
     }
-    let (surfel_buffer, surfel_memory) = core.create_buffer(
-        GI_SURFEL_TABLE_BYTES,
-        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-    )?;
-
     // Clear all probes (including the history counts in alpha) to zero.
     core.one_time(|device, cb| {
         let clear = vk::ClearColorValue {
@@ -3678,7 +3678,6 @@ unsafe fn create_gi_resources(
                 &[range],
             );
         }
-        device.cmd_fill_buffer(cb, surfel_buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
         for set in 0..2 {
             for img in &images[set] {
                 barrier_image(
@@ -3903,12 +3902,15 @@ unsafe fn create_gi_resources(
                 0,
                 vk::WHOLE_SIZE,
             );
+            // A valid placeholder keeps the optional surfel binding present
+            // without allocating the table outside surfel mode. The shader's
+            // runtime mode check prevents every access in those modes.
             write_buffer_descriptor(
                 &core.device,
                 set,
                 31,
                 vk::DescriptorType::STORAGE_BUFFER,
-                surfel_buffer,
+                scene.chunk_buffer,
                 0,
                 vk::WHOLE_SIZE,
             );
@@ -3949,8 +3951,7 @@ unsafe fn create_gi_resources(
         images,
         moments,
         normals,
-        surfel_buffer,
-        surfel_memory,
+        surfel_table: None,
         pipeline_layout,
         copy_pipeline,
         update_pipeline,
@@ -4712,7 +4713,7 @@ unsafe fn create_graphics_resources(
                 set,
                 31,
                 vk::DescriptorType::STORAGE_BUFFER,
-                gi.surfel_buffer,
+                scene.chunk_buffer,
                 0,
                 vk::WHOLE_SIZE,
             );
@@ -6599,7 +6600,9 @@ impl Renderer {
             cmd_clear_gi_set(dev, cb, &self.gi.images[1]);
             cmd_clear_gi_set(dev, cb, &self.gi.moments);
             cmd_clear_gi_set(dev, cb, &self.gi.normals);
-            dev.cmd_fill_buffer(cb, self.gi.surfel_buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
+            if let Some(table) = self.gi.surfel_table {
+                dev.cmd_fill_buffer(cb, table.buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
+            }
             barrier_memory(
                 dev,
                 cb,
@@ -6621,7 +6624,9 @@ impl Renderer {
         // probe data. This is a full-grid dispatch over all lattice nodes,
         // independent of the per-slice GI update below.
         if gi_slice == 0
+            && self.gi_mode == GiInterpolationMode::Surfel
             && matches!(self.trace_mode, TraceMode::JTrace | TraceMode::Raycast)
+            && self.gi.surfel_table.is_some()
         {
             if let Some(surfel_pipeline) = self.gi.surfel_pipeline {
                 dev.cmd_bind_pipeline(
@@ -7303,7 +7308,9 @@ impl Renderer {
                     0,
                 );
             }
-            if self.probe_debug_mode == ProbeDebugMode::SpheresAndLinks {
+            if self.probe_debug_mode == ProbeDebugMode::SpheresAndLinks
+                && self.gi.surfel_table.is_some()
+            {
                 dev.cmd_bind_pipeline(
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -7636,12 +7643,87 @@ impl Renderer {
 
     /// Renders one frame. `eye`, `yaw` and `pitch` are the first-person camera.
     pub fn render(&mut self, eye: Vec3, yaw: f32, pitch: f32) -> Result<(), String> {
+        unsafe {
+            self.refresh_surfel_table()?;
+        }
         self.camera_underwater = self.camera_water.contains(eye);
         if self.headless.is_some() {
             unsafe { self.render_headless(eye, yaw, pitch) }
         } else {
             unsafe { self.render_window(eye, yaw, pitch) }
         }
+    }
+
+    fn surfel_links_active(&self) -> bool {
+        self.gi_enabled
+            && self.gi_mode == GiInterpolationMode::Surfel
+            && matches!(self.trace_mode, TraceMode::JTrace | TraceMode::Raycast)
+    }
+
+    unsafe fn write_surfel_binding(&self, buffer: vk::Buffer) {
+        let device = &self.core.device;
+        for frame in 0..MAX_FRAMES_IN_FLIGHT {
+            for front in 0..2 {
+                for set in [self.gi.compute_sets[frame][front], self.gfx.sets[frame][front]] {
+                    write_buffer_descriptor(
+                        device,
+                        set,
+                        31,
+                        vk::DescriptorType::STORAGE_BUFFER,
+                        buffer,
+                        0,
+                        vk::WHOLE_SIZE,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Allocates the fixed surfel table only while surfel interpolation really
+    /// uses it, and releases it again when the selected mode stops using it.
+    unsafe fn refresh_surfel_table(&mut self) -> Result<(), String> {
+        let active = self.surfel_links_active();
+        if active == self.gi.surfel_table.is_some() {
+            return Ok(());
+        }
+        vk_try!(
+            self.core.device.device_wait_idle(),
+            "wait for surfel mode change"
+        );
+        if active {
+            let (buffer, memory) = self.core.create_buffer(
+                GI_SURFEL_TABLE_BYTES,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
+            let clear = self.core.one_time(|device, cb| {
+                device.cmd_fill_buffer(cb, buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
+                barrier_memory(
+                    device,
+                    cb,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                );
+            });
+            if let Err(e) = clear {
+                destroy_buffer(&self.core.device, buffer, memory);
+                return Err(e);
+            }
+            self.write_surfel_binding(buffer);
+            self.gi.surfel_table = Some(SurfelTable { buffer, memory });
+            println!(
+                "surfel index: allocated {} MiB",
+                GI_SURFEL_TABLE_BYTES / (1024 * 1024)
+            );
+        } else if let Some(table) = self.gi.surfel_table.take() {
+            self.write_surfel_binding(self.scene.chunk_buffer);
+            destroy_buffer(&self.core.device, table.buffer, table.memory);
+            println!("surfel index: released");
+        }
+        Ok(())
     }
 
     unsafe fn update_hud(
@@ -8363,7 +8445,9 @@ impl Drop for Renderer {
             for img in &self.gi.normals {
                 destroy_image(dev, img.image, img.memory, img.view);
             }
-            destroy_buffer(dev, self.gi.surfel_buffer, self.gi.surfel_memory);
+            if let Some(table) = self.gi.surfel_table {
+                destroy_buffer(dev, table.buffer, table.memory);
+            }
             dev.destroy_pipeline(self.impostor.impostor_pipeline, None);
             dev.destroy_pipeline(self.impostor.compress_pipeline, None);
             dev.destroy_pipeline_layout(self.impostor.impostor_pipeline_layout, None);
