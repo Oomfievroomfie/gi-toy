@@ -46,7 +46,7 @@ Click the window to capture the mouse for first-person noclip flight.
 | `N` | Cycle the active impostor view set: **tilted 34 → Tammes 32 → classic 26 → Tammes 16 → tilted 34**. Resets GI accumulation |
 | `B` | Cycle GI trace type: **J-TRACE → Raycast → PATH → IX (all impostors, default) → J-TRACE**. Ray-query modes are skipped when the GPU/driver lacks ray-query support. Clears GI history |
 | `K` | Toggle IX-style final GI lookup for J-TRACE and Raycast: skip the Chebyshev/surfel visibility weighting in final shading. GI probe updates are unchanged |
-| `L` | Cycle GI interpolation: **pure Chebyshev (default) → surfel + Chebyshev → Chebyshev + normals**. Resets GI accumulation |
+| `L` | Cycle GI interpolation: **pure Chebyshev (default) → surfel + Chebyshev → Chebyshev + normals → pure probe interpolation**. Resets GI accumulation |
 | `P` | Cycle probe debug: off → unlit, depth-tested wireframe spheres at every GI probe center → probe spheres plus lines to every linked surfel |
 | `U` | Toggle vsync: FIFO ↔ uncapped present mode (IMMEDIATE, or MAILBOX fallback); recreates the swapchain |
 | `M` | Cycle sunlight mode: **sun+shadow (CSM) → just sun → ambient only** |
@@ -190,6 +190,7 @@ The `L` key selects the interpolation mode for Raycast/J-TRACE (IX/impostor mode
 - **Pure Chebyshev** (default): the base kernel is multiplied per probe by `giProbeVisibility` and the result is normalized by the visibility-weighted sum. The 16 × 8 moment map evaluates the squared Chebyshev bound per texel, gates zero/negative depth differences to 1, bilinearly blends those per-texel results, and shrinks under-sampled moments toward 1 according to `gi1.a` coverage confidence. GI bounce shading in the probe update uses the same moment filter. `K` turns this final-lookup visibility block off for Raycast/J-TRACE only.
 - **Surfel + Chebyshev**: a known surfel is gated to probes with recorded links, then still multiplied by Chebyshev visibility. An unknown surfel falls back to Chebyshev weighting. A known surfel whose contributing probes are all denied falls back to plain trilinear kernel weights with no moment lookup. In the probe updater, unknown destination surfels contribute zero radiance. IX is unaffected.
 - **Chebyshev + normals**: an extra same-resolution normal/plane history is used only in final Raycast/J-TRACE lookup. Each moment texel has the mean hit normal and mean plane offset. A shading point behind that local plane reduces the probe's weight, with tolerance `max(0.08, 3.0 * sqrt(depthVariance))`; the normal-weighted sum is also the denominator. GI bounce shading keeps pure Chebyshev, and IX skips the normal factor. The normal map is copied and filled alongside the moments.
+- **Pure probe interpolation**: disables Chebyshev moment weighting, surfel gating, and normal-plane weighting. Final shading and GI bounces use only the eight-corner trilinear probe interpolation. Resets GI accumulation.
 
 With GI on, a surface adds the selected indirect field to direct sun. If no valid contributing probe produces a nonzero weight, the lookup returns zero radiance; it does not inject the non-GI hemisphere ambient gradient. With GI off, only the gradient and selected sunlight are used. A reset, lighting-mode change, interpolation-mode change, or trace/view-set change restarts probe accumulation.
 

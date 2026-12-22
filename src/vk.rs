@@ -222,6 +222,7 @@ pub enum GiInterpolationMode {
     Chebyshev,
     Surfel,
     ChebyshevNormals,
+    ProbeOnly,
 }
 
 impl GiInterpolationMode {
@@ -230,6 +231,7 @@ impl GiInterpolationMode {
             GiInterpolationMode::Chebyshev => "pure Chebyshev",
             GiInterpolationMode::Surfel => "surfel + Chebyshev",
             GiInterpolationMode::ChebyshevNormals => "Chebyshev + normals",
+            GiInterpolationMode::ProbeOnly => "pure probe interpolation",
         }
     }
 }
@@ -5821,7 +5823,8 @@ pub struct Renderer {
     trace_mode: TraceMode,
     /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
-    /// Probe interpolation mode: pure Chebyshev, surfel gating, or normals.
+    /// Probe interpolation mode: pure Chebyshev, surfel gating, normals, or
+    /// unweighted trilinear probe interpolation.
     gi_mode: GiInterpolationMode,
     /// Off, probe spheres, or probe spheres plus surfel-link lines.
     probe_debug_mode: ProbeDebugMode,
@@ -6282,16 +6285,22 @@ impl Renderer {
         self.ix_style_gi_weighting
     }
 
-    /// Cycle pure Chebyshev -> surfel gating -> Chebyshev + normal agreement.
+    /// Cycle pure Chebyshev -> surfel gating -> Chebyshev + normal agreement
+    /// -> pure probe interpolation.
     /// GI updates and final shading use the same mode; clear its history.
     pub fn cycle_gi_interpolation_mode(&mut self) -> GiInterpolationMode {
         self.gi_mode = match self.gi_mode {
             GiInterpolationMode::Chebyshev => GiInterpolationMode::Surfel,
             GiInterpolationMode::Surfel => GiInterpolationMode::ChebyshevNormals,
-            GiInterpolationMode::ChebyshevNormals => GiInterpolationMode::Chebyshev,
+            GiInterpolationMode::ChebyshevNormals => GiInterpolationMode::ProbeOnly,
+            GiInterpolationMode::ProbeOnly => GiInterpolationMode::Chebyshev,
         };
         self.reset_gi();
         self.gi_mode
+    }
+
+    fn uses_unweighted_probe_lookup(&self) -> bool {
+        self.ix_style_gi_weighting || self.gi_mode == GiInterpolationMode::ProbeOnly
     }
 
     pub fn probe_spheres_visible(&self) -> bool {
@@ -7856,7 +7865,7 @@ impl Renderer {
             (self.billboard_mode == BillboardMode::Normal
                 && self.scene.world_vertex_count > self.scene.shadow_vertex_count) as u8
                 as f32,
-            self.ix_style_gi_weighting as u8 as f32,
+            self.uses_unweighted_probe_lookup() as u8 as f32,
             swapchain_extent.height as f32,
         ];
         ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
@@ -8169,7 +8178,7 @@ impl Renderer {
             (self.billboard_mode == BillboardMode::Normal
                 && self.scene.world_vertex_count > self.scene.shadow_vertex_count) as u8
                 as f32,
-            self.ix_style_gi_weighting as u8 as f32,
+            self.uses_unweighted_probe_lookup() as u8 as f32,
             height as f32,
         ];
         ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
