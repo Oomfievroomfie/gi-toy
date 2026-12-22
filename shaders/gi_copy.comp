@@ -33,6 +33,7 @@ void main() {
         for (int vx = 0; vx < GI_VIS_W; vx++) {
             ivec3 mc = ivec3(c.x * GI_VIS_W + vx, c.y * GI_VIS_H + vy, c.z);
             imageStore(giVisDst, mc, imageLoad(giVis, mc));
+            imageStore(giNormalDst, mc, imageLoad(giNormal, mc));
         }
     }
     imageStore(dst0, c, imageLoad(gi0, c));

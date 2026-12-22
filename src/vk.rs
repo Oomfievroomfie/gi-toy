@@ -217,6 +217,23 @@ impl ProbeDebugMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GiInterpolationMode {
+    Chebyshev,
+    Surfel,
+    ChebyshevNormals,
+}
+
+impl GiInterpolationMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            GiInterpolationMode::Chebyshev => "pure Chebyshev",
+            GiInterpolationMode::Surfel => "surfel + Chebyshev",
+            GiInterpolationMode::ChebyshevNormals => "Chebyshev + normals",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CsmCascades {
     vps: [Mat4; CASCADE_COUNT],
@@ -3467,6 +3484,7 @@ struct GiImage {
 struct GiResources {
     images: [[GiImage; 8]; 2],
     moments: [GiImage; 2],
+    normals: [GiImage; 2],
     surfel_buffer: vk::Buffer,
     surfel_memory: vk::DeviceMemory,
     pipeline_layout: vk::PipelineLayout,
@@ -3567,6 +3585,31 @@ unsafe fn create_gi_resources(
             view,
         };
     }
+    let mut normals = [GI_EMPTY; 2];
+    for set in 0..2 {
+        let (image, memory) = core.create_image(
+            vk::ImageType::TYPE_3D,
+            vk::Format::R16G16B16A16_SFLOAT,
+            moment_extent,
+            1,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageTiling::OPTIMAL,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let view = core.create_image_view(
+            image,
+            vk::ImageViewType::TYPE_3D,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+        )?;
+        normals[set] = GiImage {
+            image,
+            memory,
+            view,
+        };
+    }
     let (surfel_buffer, surfel_memory) = core.create_buffer(
         GI_SURFEL_TABLE_BYTES,
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -3601,7 +3644,7 @@ unsafe fn create_gi_resources(
                 );
             }
         }
-        for img in &moments {
+        for img in moments.iter().chain(normals.iter()) {
             barrier_image(
                 device,
                 cb,
@@ -3626,7 +3669,7 @@ unsafe fn create_gi_resources(
                 );
             }
         }
-        for img in &moments {
+        for img in moments.iter().chain(normals.iter()) {
             device.cmd_clear_color_image(
                 cb,
                 img.image,
@@ -3653,7 +3696,7 @@ unsafe fn create_gi_resources(
                 );
             }
         }
-        for img in &moments {
+        for img in moments.iter().chain(normals.iter()) {
             barrier_image(
                 device,
                 cb,
@@ -3828,6 +3871,20 @@ unsafe fn create_gi_resources(
                 moments[1 - front].view,
                 vk::ImageLayout::GENERAL,
             );
+            write_storage_image_descriptor(
+                &core.device,
+                set,
+                32,
+                normals[front].view,
+                vk::ImageLayout::GENERAL,
+            );
+            write_storage_image_descriptor(
+                &core.device,
+                set,
+                33,
+                normals[1 - front].view,
+                vk::ImageLayout::GENERAL,
+            );
             write_buffer_descriptor(
                 &core.device,
                 set,
@@ -3891,6 +3948,7 @@ unsafe fn create_gi_resources(
     Ok(GiResources {
         images,
         moments,
+        normals,
         surfel_buffer,
         surfel_memory,
         pipeline_layout,
@@ -4608,6 +4666,13 @@ unsafe fn create_graphics_resources(
                 gi.moments[front].view,
                 vk::ImageLayout::GENERAL,
             );
+            write_storage_image_descriptor(
+                &core.device,
+                set,
+                32,
+                gi.normals[front].view,
+                vk::ImageLayout::GENERAL,
+            );
             write_sampler_descriptor(
                 &core.device,
                 set,
@@ -4737,6 +4802,7 @@ unsafe fn create_gfx_set_layout(
         frag,
     ));
     bindings.push(binding(17, vk::DescriptorType::STORAGE_IMAGE, frag));
+    bindings.push(binding(32, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(19, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(20, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(23, vk::DescriptorType::STORAGE_IMAGE, frag));
@@ -4816,6 +4882,8 @@ unsafe fn create_compute_set_layout(
     bindings.push(binding(10, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(15, vk::DescriptorType::STORAGE_IMAGE, compute));
     bindings.push(binding(16, vk::DescriptorType::STORAGE_IMAGE, compute));
+    bindings.push(binding(32, vk::DescriptorType::STORAGE_IMAGE, compute));
+    bindings.push(binding(33, vk::DescriptorType::STORAGE_IMAGE, compute));
     for b in 19..27 {
         bindings.push(binding(b, vk::DescriptorType::STORAGE_IMAGE, compute));
     }
@@ -5752,8 +5820,8 @@ pub struct Renderer {
     trace_mode: TraceMode,
     /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
-    /// Use the surfel link gate for GI updates and final shading.
-    surfel_links_enabled: bool,
+    /// Probe interpolation mode: pure Chebyshev, surfel gating, or normals.
+    gi_mode: GiInterpolationMode,
     /// Off, probe spheres, or probe spheres plus surfel-link lines.
     probe_debug_mode: ProbeDebugMode,
     vsync: bool,
@@ -5836,7 +5904,7 @@ impl Renderer {
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
                 ix_style_gi_weighting: false,
-                surfel_links_enabled: false,
+                gi_mode: GiInterpolationMode::Chebyshev,
                 probe_debug_mode: ProbeDebugMode::Off,
                 vsync: true,
                 sunlight_mode: SunlightMode::SunAndShadow,
@@ -6012,7 +6080,7 @@ impl Renderer {
                 gi_enabled: true,
                 trace_mode: TraceMode::ImpostorAll,
                 ix_style_gi_weighting: false,
-                surfel_links_enabled: false,
+                gi_mode: GiInterpolationMode::Chebyshev,
                 probe_debug_mode: ProbeDebugMode::Off,
                 vsync: true,
                 sunlight_mode: SunlightMode::SunAndShadow,
@@ -6213,12 +6281,16 @@ impl Renderer {
         self.ix_style_gi_weighting
     }
 
-    /// Toggle between pure Chebyshev GI and surfel-link-gated Chebyshev GI.
-    /// GI updates use the same switch, so accumulated history is cleared.
-    pub fn toggle_surfel_links(&mut self) -> bool {
-        self.surfel_links_enabled = !self.surfel_links_enabled;
+    /// Cycle pure Chebyshev -> surfel gating -> Chebyshev + normal agreement.
+    /// GI updates and final shading use the same mode; clear its history.
+    pub fn cycle_gi_interpolation_mode(&mut self) -> GiInterpolationMode {
+        self.gi_mode = match self.gi_mode {
+            GiInterpolationMode::Chebyshev => GiInterpolationMode::Surfel,
+            GiInterpolationMode::Surfel => GiInterpolationMode::ChebyshevNormals,
+            GiInterpolationMode::ChebyshevNormals => GiInterpolationMode::Chebyshev,
+        };
         self.reset_gi();
-        self.surfel_links_enabled
+        self.gi_mode
     }
 
     pub fn probe_spheres_visible(&self) -> bool {
@@ -6526,6 +6598,7 @@ impl Renderer {
             cmd_clear_gi_set(dev, cb, &self.gi.images[0]);
             cmd_clear_gi_set(dev, cb, &self.gi.images[1]);
             cmd_clear_gi_set(dev, cb, &self.gi.moments);
+            cmd_clear_gi_set(dev, cb, &self.gi.normals);
             dev.cmd_fill_buffer(cb, self.gi.surfel_buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
             barrier_memory(
                 dev,
@@ -7704,7 +7777,9 @@ impl Renderer {
             self.ix_style_gi_weighting as u8 as f32,
             swapchain_extent.height as f32,
         ];
-        ubo.surfel_params[0] = self.surfel_links_enabled as u8 as f32;
+        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
+        ubo.surfel_params[1] =
+            (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
@@ -8015,7 +8090,9 @@ impl Renderer {
             self.ix_style_gi_weighting as u8 as f32,
             height as f32,
         ];
-        ubo.surfel_params[0] = self.surfel_links_enabled as u8 as f32;
+        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
+        ubo.surfel_params[1] =
+            (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
@@ -8281,6 +8358,9 @@ impl Drop for Renderer {
                 }
             }
             for img in &self.gi.moments {
+                destroy_image(dev, img.image, img.memory, img.view);
+            }
+            for img in &self.gi.normals {
                 destroy_image(dev, img.image, img.memory, img.view);
             }
             destroy_buffer(dev, self.gi.surfel_buffer, self.gi.surfel_memory);

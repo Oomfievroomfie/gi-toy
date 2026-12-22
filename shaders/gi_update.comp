@@ -233,6 +233,7 @@ void fillInvalidProbe(ivec3 c, vec3 probePos, Hit classifyHit) {
             ivec3 sc = ivec3(source.x * GI_VIS_W + vx, source.y * GI_VIS_H + vy, source.z);
             ivec3 dc = ivec3(c.x * GI_VIS_W + vx, c.y * GI_VIS_H + vy, c.z);
             imageStore(giVisDst, dc, imageLoad(giVis, sc));
+            imageStore(giNormalDst, dc, imageLoad(giNormal, sc));
         }
     }
 }
@@ -285,6 +286,7 @@ void main() {
     float visDepthSum[GI_VIS_W * GI_VIS_H];
     float visDepth2Sum[GI_VIS_W * GI_VIS_H];
     float visWeight[GI_VIS_W * GI_VIS_H];
+    vec3 visNormalSum[GI_VIS_W * GI_VIS_H];
     // A literal 128-bin loop is fully unrolled by the graphics driver and makes
     // pipeline creation extremely expensive. The push constant has the same
     // value but is unknown to the shader compiler, so these loops stay rolled.
@@ -293,6 +295,7 @@ void main() {
         visDepthSum[b] = 0.0;
         visDepth2Sum[b] = 0.0;
         visWeight[b] = 0.0;
+        visNormalSum[b] = vec3(0.0);
     }
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
@@ -447,6 +450,7 @@ void main() {
                     visDepthSum[bin] += rayDepth * wts;
                     visDepth2Sum[bin] += rayDepth * rayDepth * wts;
                     visWeight[bin] += wts;
+                    visNormalSum[bin] += h.normal * wts;
                 }
             }
         }
@@ -503,6 +507,9 @@ void main() {
         vec2 moments = mix(oldMoments, newMoments, alpha);
         moments.y = max(moments.y, moments.x * moments.x);
         imageStore(giVisDst, coord, vec4(moments, 0.0, 0.0));
+        vec3 newNormal = visNormalSum[b] / visWeight[b];
+        vec3 oldNormal = imageLoad(giNormal, coord).rgb;
+        imageStore(giNormalDst, coord, vec4(mix(oldNormal, newNormal, alpha), 0.0));
     }
     imageStore(dst0, c, vec4(r0, countNew));
     imageStore(dst1, c, vec4(r1, coverageConfidence));

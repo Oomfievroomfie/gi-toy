@@ -48,6 +48,9 @@
 #ifndef GI_VIS_BINDING
 #define GI_VIS_BINDING 17
 #endif
+#ifndef GI_NORMAL_BINDING
+#define GI_NORMAL_BINDING 32
+#endif
 #ifndef SURFEL_BINDING
 #define SURFEL_BINDING 31
 #endif
@@ -198,6 +201,13 @@ const int GI_VIS_H = 8;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
 #ifdef GI_VIS_DST_BINDING
 layout(set = 0, binding = GI_VIS_DST_BINDING, rg16f) uniform image3D giVisDst;
+#ifndef GI_NORMAL_DST_BINDING
+#define GI_NORMAL_DST_BINDING 33
+#endif
+layout(set = 0, binding = GI_NORMAL_BINDING, rgba16f) uniform image3D giNormal;
+layout(set = 0, binding = GI_NORMAL_DST_BINDING, rgba16f) uniform image3D giNormalDst;
+#else
+layout(set = 0, binding = GI_NORMAL_BINDING, rgba16f) uniform image3D giNormal;
 #endif
 
 vec2 giVisibilityUV(vec3 dir) {
@@ -296,6 +306,45 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     // coverage; fully covered probes keep the unmodified Chebyshev result.
     float coverage = clamp(imageLoad(gi1, momentCell).a, 0.0, 1.0);
     return mix(1.0, visibility, coverage);
+}
+
+float giStoredNormalAgreement(vec3 stored, vec3 normal) {
+    float storedLength = length(stored);
+    if (storedLength < 0.05) return 1.0;
+    float agreement = dot(stored / storedLength, normal);
+    return smoothstep(0.10, 0.60, agreement);
+}
+
+// The normal map is accumulated from the same front-surface hits as the
+// distance moments. Return an agreement factor for visibility moments whose
+// recorded surface normal disagrees with the surface being shaded. Coverage
+// limits this to moments that contain real observations.
+float giProbeNormalAgreement(ivec3 cell, vec3 point, vec3 normal) {
+    normal = normalize(normal);
+    ivec3 momentCell = giVisibilitySourceCell(cell);
+    vec3 delta = point - giProbePosition(momentCell);
+    float dist = length(delta);
+    if (dist < 1e-4) return 1.0;
+    vec2 uv = giVisibilityUV(delta / dist);
+    vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
+    ivec2 lo = ivec2(floor(texel));
+    vec2 blend = texel - vec2(lo);
+    ivec3 origin = ivec3(momentCell.x * GI_VIS_W, momentCell.y * GI_VIS_H, momentCell.z);
+    vec3 n00 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(lo), 0)).rgb;
+    vec3 n10 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rgb;
+    vec3 n01 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rgb;
+    vec3 n11 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rgb;
+    float a00 = giStoredNormalAgreement(n00, normal);
+    float a10 = giStoredNormalAgreement(n10, normal);
+    float a01 = giStoredNormalAgreement(n01, normal);
+    float a11 = giStoredNormalAgreement(n11, normal);
+    float agreement = mix(
+        mix(a00, a10, blend.x),
+        mix(a01, a11, blend.x),
+        blend.y
+    );
+    float coverage = clamp(imageLoad(gi1, momentCell).a, 0.0, 1.0);
+    return mix(1.0, agreement, coverage);
 }
 
 // Sparse static probe-to-surfel visibility links. During GI probe sweeps the
@@ -1441,6 +1490,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     vec3 c8 = vec3(0.0);
     float wsum = 0.0;
     float baseWeightSum = 0.0;
+    float normalBaseWeightSum = 0.0;
     bool surfelFallback = false;
 
     // The pyramid/tetrahedron interpolation kernel is combined with the
@@ -1598,6 +1648,12 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
                 // The all-denied fallback also keeps Chebyshev weighting.
                 w *= giProbeVisibility(cell, p);
             }
+#ifndef GI_VIS_DST_BINDING
+            if (!surfelFallback && u.surfel_params.y > 0.5) {
+                normalBaseWeightSum += w;
+                w *= giProbeNormalAgreement(cell, p, n);
+            }
+#endif
             if (w <= 0.0) {
                 continue;
             }
@@ -1669,6 +1725,11 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
             wsum,
             exteriorUp * covered
         );
+    }
+#endif
+#ifndef GI_VIS_DST_BINDING
+    if (u.surfel_params.y > 0.5) {
+        denominator = normalBaseWeightSum;
     }
 #endif
     if (denominator <= 1e-12) {

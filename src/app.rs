@@ -528,14 +528,10 @@ impl ApplicationHandler for App {
                                 );
                             }
                             KeyCode::KeyL => {
-                                let enabled = state.renderer.toggle_surfel_links();
+                                let mode = state.renderer.cycle_gi_interpolation_mode();
                                 println!(
-                                    "surfel links: {} (GI accumulation cleared)",
-                                    if enabled {
-                                        "surfel + Chebyshev"
-                                    } else {
-                                        "pure Chebyshev"
-                                    }
+                                    "GI interpolation: {} (GI accumulation cleared)",
+                                    mode.label()
                                 );
                             }
                             KeyCode::KeyP => {
