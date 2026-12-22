@@ -268,8 +268,10 @@ fn main() {
             // Final world shading does not trace rays: CSM supplies sunlight
             // visibility and GI is a probe gather. J-TRACE and Raycast share
             // this shading path, so fix its trace type and omit RAY_QUERY.
-            // Only the tonemap water-reflection pass needs ray queries.
+            // PATH also uses these world variants, so retain its one runtime
+            // indirect-texture lookup instead of compiling it out below.
             .arg("-DFIXED_TRACE_TYPE=3")
+            .arg("-DRAY_WORLD_RUNTIME_PATH=1")
             .arg(format!("-D{extra}"))
             .arg("-I")
             .arg(&shader_dir)

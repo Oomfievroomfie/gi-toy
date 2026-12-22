@@ -136,7 +136,12 @@ void main() {
     // cool sky ambient on upward-facing surfaces, warm ground bounce below.
     vec3 indirect = vec3(0.0);
     if (gi_enabled) {
-        if (TRACE_TYPE == 4) {
+#ifdef RAY_WORLD_RUNTIME_PATH
+        bool pathLookup = int(u.gi_params.z + 0.5) == 4;
+#else
+        bool pathLookup = TRACE_TYPE == 4;
+#endif
+        if (pathLookup) {
             vec2 pathUV = gl_FragCoord.xy / vec2(float(u.dims.w), u.water_params.w);
             indirect = texture(u_path_gi, pathUV).rgb;
         } else {
