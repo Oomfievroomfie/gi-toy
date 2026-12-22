@@ -29,7 +29,7 @@ gitoy is a Rust/Vulkan 1.3 voxel renderer and procedural game world using `winit
 - PATH water fog is a quarter-resolution six-step Beer-Lambert march with local uniform-sphere path samples (four rotated directions), sampled with a 3×3 filter by `tonemap_path`. Every trace mode fogs underwater reflected-hit segments: probe modes at full resolution, PATH in its separate reflection-fog target. Do not reuse primary-view path fog for reflections.
 - Water renders into a normal + linear-distance G-buffer with no color/depth write. Water color, Fresnel (Schlick, `F0=0.02`), reflections, glint, and fog are composed in `tonemap.frag`.
 - `SCENE_EXPOSURE = 2.0` is applied exactly once at the end of `tonemap.frag`, before Reinhard and gamma. Keep all intermediate buffers linear and unexposed. CSM is only for final direct sunlight; ambient-only disables final direct sun, glint, reflected direct sun, and the sky disc, not sunlight baking inside GI.
-- Regular trimesh-house foundations need the second inward-facing stone lining inset by `0.02`. Without it, a GI probe inside the foundation slab sees sky through the back of the outward-only shell and produces a bright floor leak. Check that geometry before blaming interpolation.
+- Before blaming interpolation or normalization for a lighting artifact, check probe placement and enclosure: a probe inside solid geometry, or geometry that is only outward-facing, can let rays pass through the back side and accept sky or indirect light. Ensure contributing probes occupy real air and that relevant geometry is enclosed or front-facing along probe rays; regular trimesh-house foundations are one case, with a second inward-facing lining inset by `0.02`.
 
 ## Build and workflow
 
