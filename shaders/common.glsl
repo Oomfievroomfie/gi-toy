@@ -308,11 +308,14 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     return mix(1.0, visibility, coverage);
 }
 
-float giStoredNormalAgreement(vec3 stored, vec3 normal) {
-    float storedLength = length(stored);
-    if (storedLength < 0.05) return 1.0;
-    float agreement = dot(stored / storedLength, normal);
-    return smoothstep(-0.95, -0.35, agreement);
+float giStoredPlaneFactor(vec4 storedPlane, vec2 moments, vec3 delta) {
+    float storedLength = length(storedPlane.xyz);
+    if (storedLength < 0.30 || moments.x <= 1e-4) return 1.0;
+    vec3 n = storedPlane.xyz / storedLength;
+    float signedDistance = dot(n, delta) - storedPlane.w;
+    float variance = max(moments.y - moments.x * moments.x, 1e-4);
+    float tolerance = max(0.08, 3.0 * sqrt(variance));
+    return smoothstep(-tolerance, -0.25 * tolerance, signedDistance);
 }
 
 // The normal map is accumulated from the same front-surface hits as the
@@ -324,20 +327,23 @@ float giProbeNormalAgreement(ivec3 cell, vec3 point, vec3 normal) {
     vec3 delta = point - giProbePosition(momentCell);
     float dist = length(delta);
     if (dist < 1e-4) return 1.0;
-    normal = normalize(normal);
     vec2 uv = giVisibilityUV(delta / dist);
     vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
     ivec2 lo = ivec2(floor(texel));
     vec2 blend = texel - vec2(lo);
     ivec3 origin = ivec3(momentCell.x * GI_VIS_W, momentCell.y * GI_VIS_H, momentCell.z);
-    vec3 n00 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(lo), 0)).rgb;
-    vec3 n10 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rgb;
-    vec3 n01 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rgb;
-    vec3 n11 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rgb;
-    float a00 = giStoredNormalAgreement(n00, normal);
-    float a10 = giStoredNormalAgreement(n10, normal);
-    float a01 = giStoredNormalAgreement(n01, normal);
-    float a11 = giStoredNormalAgreement(n11, normal);
+    vec4 n00 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(lo), 0));
+    vec4 n10 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0));
+    vec4 n01 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0));
+    vec4 n11 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0));
+    vec2 m00 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo), 0)).rg;
+    vec2 m10 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rg;
+    vec2 m01 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rg;
+    vec2 m11 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rg;
+    float a00 = giStoredPlaneFactor(n00, m00, delta);
+    float a10 = giStoredPlaneFactor(n10, m10, delta);
+    float a01 = giStoredPlaneFactor(n01, m01, delta);
+    float a11 = giStoredPlaneFactor(n11, m11, delta);
     float agreement = mix(
         mix(a00, a10, blend.x),
         mix(a01, a11, blend.x),
