@@ -292,8 +292,82 @@ struct SceneUbo {
     /// Dynamic geometry callers explicitly take the Chebyshev path instead of
     /// this index.
     surfel_params: [f32; 4],
+    /// L0-L2 spherical harmonics of the sunless sky dome, in the same
+    /// unnormalized radiance-SH convention as the probe field.
+    sky_sh: [[f32; 4]; 9],
 }
-const _: () = assert!(size_of::<SceneUbo>() == 8368);
+const _: () = assert!(size_of::<SceneUbo>() == 8512);
+
+fn sky_dome_radiance_cpu(
+    y: f64,
+    zenith: [f64; 3],
+    horizon: [f64; 3],
+    ground: [f64; 3],
+) -> [f64; 3] {
+    let up = y.clamp(0.0, 1.0);
+    let sky_blend = 1.0 - (-up * 10.0).exp();
+    let ground_blend = 1.0 - (y.min(0.0) * 20.0).exp();
+    let mut result = [0.0; 3];
+    for c in 0..3 {
+        let sky = horizon[c] * (1.0 - sky_blend) + zenith[c] * sky_blend;
+        result[c] = sky * (1.0 - ground_blend) + ground[c] * ground_blend;
+    }
+    result
+}
+
+/// Integrate the sunless `skyRadiance` dome against the nine real SH bases
+/// used by `common.glsl`. The result uses the same raw-radiance projection as
+/// the probe field, so the shared L2 cosine convolution applies unchanged.
+fn sky_sh_coefficients(
+    zenith: [f32; 3],
+    horizon: [f32; 3],
+    ground: [f32; 3],
+) -> [[f32; 4]; 9] {
+    const SH_C0: f64 = 0.28209479177387814;
+    const SH_C1: f64 = 0.4886025119029199;
+    let zenith64 = zenith.map(f64::from);
+    let horizon64 = horizon.map(f64::from);
+    let ground64 = ground.map(f64::from);
+    let mut sh = [[0.0f64; 3]; 9];
+    const Y_SAMPLES: usize = 1024;
+    const PHI_SAMPLES: usize = 16;
+    let dy = 2.0 / Y_SAMPLES as f64;
+    let dphi = std::f64::consts::TAU / PHI_SAMPLES as f64;
+    let domega = dy * dphi;
+    for iy in 0..Y_SAMPLES {
+        let y = -1.0 + (iy as f64 + 0.5) * dy;
+        let radius = (1.0 - y * y).max(0.0).sqrt();
+        let radiance = sky_dome_radiance_cpu(y, zenith64, horizon64, ground64);
+        for ip in 0..PHI_SAMPLES {
+            let phi = (ip as f64 + 0.5) * dphi;
+            let x = radius * phi.cos();
+            let z = radius * phi.sin();
+            let basis = [
+                SH_C0,
+                SH_C1 * x,
+                SH_C1 * y,
+                SH_C1 * z,
+                1.09254843 * x * y,
+                1.09254843 * y * z,
+                0.315391565 * (3.0 * z * z - 1.0),
+                1.09254843 * x * z,
+                0.546274215 * (x * x - y * y),
+            ];
+            for k in 0..9 {
+                for c in 0..3 {
+                    sh[k][c] += radiance[c] * basis[k] * domega;
+                }
+            }
+        }
+    }
+    let mut out = [[0.0f32; 4]; 9];
+    for k in 0..9 {
+        for c in 0..3 {
+            out[k][c] = sh[k][c] as f32;
+        }
+    }
+    out
+}
 
 fn build_view_lut(views: &[views::ViewBasis]) -> [u32; 1536] {
     let mut lut = [0u32; 1536];
@@ -383,8 +457,28 @@ impl SceneUbo {
             zenith_linear[2] * sky_scale,
             0.0,
         ];
-        ubo.sky_horizon = [3.08 * sky_scale, 3.14 * sky_scale, 3.2 * sky_scale, 0.0];
-        ubo.sky_ground = [0.055 * sky_scale, 0.075 * sky_scale, 0.11 * sky_scale, 0.0];
+        let horizon_linear = [3.08 * sky_scale, 3.14 * sky_scale, 3.2 * sky_scale];
+        let ground_linear = [0.055 * sky_scale, 0.075 * sky_scale, 0.11 * sky_scale];
+        ubo.sky_horizon = [
+            horizon_linear[0],
+            horizon_linear[1],
+            horizon_linear[2],
+            0.0,
+        ];
+        ubo.sky_ground = [
+            ground_linear[0],
+            ground_linear[1],
+            ground_linear[2],
+            0.0,
+        ];
+        static SKY_SH: std::sync::OnceLock<[[f32; 4]; 9]> = std::sync::OnceLock::new();
+        ubo.sky_sh = *SKY_SH.get_or_init(|| {
+            sky_sh_coefficients(
+                zenith_linear.map(|c| c * sky_scale),
+                horizon_linear,
+                ground_linear,
+            )
+        });
         ubo.gi_params = [
             SCENE_EXPOSURE,
             if gi_enabled { 1.0 } else { 0.0 },
@@ -8913,5 +9007,56 @@ mod tests {
         assert_eq!(ambient.label(), "ambient only");
         assert_eq!(ambient.code(), 0.0);
         assert_eq!(ambient.next(), shadowed);
+    }
+
+    #[test]
+    fn sky_sh_matches_the_sunless_dome() {
+        let sky_scale = 0.85f32;
+        let zenith = [0.36f32, 0.487529, 0.9].map(|c| {
+            let linear = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+            linear * sky_scale
+        });
+        let horizon = [3.08 * sky_scale, 3.14 * sky_scale, 3.2 * sky_scale];
+        let ground = [0.055 * sky_scale, 0.075 * sky_scale, 0.11 * sky_scale];
+        let sh = sky_sh_coefficients(zenith, horizon, ground);
+        // The sky is symmetric around world Y, so only Y00, Y10 and the two
+        // Y2m bands that combine into the Y-axis zonal harmonic survive.
+        for k in [1usize, 3, 4, 5, 7] {
+            assert!(sh[k][0].abs() < 2e-3);
+            assert!(sh[k][1].abs() < 2e-3);
+            assert!(sh[k][2].abs() < 2e-3);
+        }
+        fn evaluate(sh: &[[f32; 4]; 9], n: [f32; 3]) -> [f32; 3] {
+            let [x, y, z] = n;
+            let c0 = 0.28209479177387814;
+            let c1 = 0.32573500793527993;
+            let mut out = [0.0f32; 3];
+            for c in 0..3 {
+                let l2 = sh[4][c] * (1.09254843 * x * y)
+                    + sh[5][c] * (1.09254843 * y * z)
+                    + sh[6][c] * (0.315391565 * (3.0 * z * z - 1.0))
+                    + sh[7][c] * (1.09254843 * x * z)
+                    + sh[8][c] * (0.546274215 * (x * x - y * y));
+                let l1 = sh[1][c] * x + sh[2][c] * y + sh[3][c] * z;
+                out[c] = sh[0][c] * c0 + l1 * c1 + l2 * 0.25;
+            }
+            out
+        }
+        let up = evaluate(&sh, [0.0, 1.0, 0.0]);
+        let horizontal = evaluate(&sh, [0.0, 0.0, 1.0]);
+        let down = evaluate(&sh, [0.0, -1.0, 0.0]);
+        assert!((up[0] - 0.186).abs() < 0.01);
+        assert!((up[1] - 0.267).abs() < 0.01);
+        assert!((up[2] - 0.751).abs() < 0.01);
+        assert!((horizontal[0] - 0.316).abs() < 0.01);
+        assert!((horizontal[1] - 0.365).abs() < 0.01);
+        assert!((horizontal[2] - 0.600).abs() < 0.01);
+        assert!((down[0] - 0.105).abs() < 0.01);
+        assert!((down[1] - 0.122).abs() < 0.01);
+        assert!((down[2] - 0.147).abs() < 0.01);
     }
 }

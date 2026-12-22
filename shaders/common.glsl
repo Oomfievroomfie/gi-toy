@@ -99,6 +99,7 @@ struct Scene {
     uvec4 view_lut[384]; // 6 faces * 32x32 cells, four view-index bytes per u32
     vec4 water_params;   // x = camera under water, y = water gbuffer valid, z = IX-style GI lookup, w = render height
     vec4 surfel_params;  // x = surfel index, y = normal-plane mode, z = PATH guide enabled
+    vec4 sky_sh[9];      // L0-L2 sunless sky-dome radiance SH, same convention as probes
 };
 
 layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
@@ -573,9 +574,22 @@ vec3 skyRadiance(vec3 d) {
 }
 
 vec3 hemisphereAmbient(vec3 n) {
-    vec3 sky_ambient = vec3(0.36, 0.44, 0.56);
-    vec3 ground_ambient = vec3(0.18, 0.16, 0.14);
-    return mix(ground_ambient, sky_ambient, 0.5 + 0.5 * n.y);
+    // L0-L2 sky radiance projected from skyRadiance (without the sun glow or
+    // disc), convolved with the clamped-cosine Lambert kernel exactly as the
+    // probe field is evaluated.
+    float x = n.x;
+    float y = n.y;
+    float z = n.z;
+    vec3 result = u.sky_sh[0].rgb * SH_C0
+        + (u.sky_sh[1].rgb * x
+            + u.sky_sh[2].rgb * y
+            + u.sky_sh[3].rgb * z) * SH_IRR1;
+    vec3 l2 = u.sky_sh[4].rgb * (1.09254843 * x * y)
+        + u.sky_sh[5].rgb * (1.09254843 * y * z)
+        + u.sky_sh[6].rgb * (0.315391565 * (3.0 * z * z - 1.0))
+        + u.sky_sh[7].rgb * (1.09254843 * x * z)
+        + u.sky_sh[8].rgb * (0.546274215 * (x * x - y * y));
+    return max(result + l2 * 0.25, vec3(0.0));
 }
 
 // ---------------------------------------------------------------------------
