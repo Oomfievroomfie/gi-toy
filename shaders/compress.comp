@@ -319,7 +319,10 @@ void main() {
                     ivec2 d = p - c;
                     bestD2 = d.x * d.x + d.y * d.y;
                 }
-                for (int neighbor = 0; neighbor < int(pc.paletteMax) - 5; neighbor++) {
+                // Nine candidate offsets include the center, which is skipped:
+                // all eight jump-flood neighbors must be visited. Keeping the
+                // bound tied to the push constant leaves the loop rolled.
+                for (int neighbor = 0; neighbor < int(pc.paletteMax) + 1; neighbor++) {
                     ivec2 offset = ivec2(neighbor % 3, neighbor / 3) - 1;
                     if (offset.x == 0 && offset.y == 0) {
                         continue;
