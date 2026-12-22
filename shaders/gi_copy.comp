@@ -17,6 +17,9 @@ layout(set = 0, binding = 21, rgba16f) uniform image3D dst4;
 layout(set = 0, binding = 22, rgba16f) uniform image3D dst5;
 layout(set = 0, binding = 25, rgba16f) uniform image3D dst6;
 layout(set = 0, binding = 26, rgba16f) uniform image3D dst7;
+layout(set = 0, binding = 37, rgba16f) uniform image3D dstLum0;
+layout(set = 0, binding = 38, rgba16f) uniform image3D dstLum1;
+layout(set = 0, binding = 39, rgba16f) uniform image3D dstLum2;
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -44,4 +47,7 @@ void main() {
     imageStore(dst5, c, imageLoad(gi5, c));
     imageStore(dst6, c, imageLoad(gi6, c));
     imageStore(dst7, c, imageLoad(gi7, c));
+    imageStore(dstLum0, c, imageLoad(giLum0, c));
+    imageStore(dstLum1, c, imageLoad(giLum1, c));
+    imageStore(dstLum2, c, imageLoad(giLum2, c));
 }

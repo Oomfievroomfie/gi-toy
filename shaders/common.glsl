@@ -51,6 +51,11 @@
 #ifndef GI_NORMAL_BINDING
 #define GI_NORMAL_BINDING 32
 #endif
+#ifndef GI_LUM0_BINDING
+#define GI_LUM0_BINDING 34
+#define GI_LUM1_BINDING 35
+#define GI_LUM2_BINDING 36
+#endif
 #ifndef SURFEL_BINDING
 #define SURFEL_BINDING 31
 #endif
@@ -93,7 +98,7 @@ struct Scene {
     vec4 shadow_params;  // x = sunlight mode (1 sun+shadow, 0.5 just sun, 0 ambient only), y = CSM depth-range base, z = lit billboard debug, w = active view count
     uvec4 view_lut[384]; // 6 faces * 32x32 cells, four view-index bytes per u32
     vec4 water_params;   // x = camera under water, y = water gbuffer valid, z = IX-style GI lookup, w = render height
-    vec4 surfel_params;  // x = static surfel-visibility index enabled
+    vec4 surfel_params;  // x = surfel index, y = normal-plane mode, z = PATH guide enabled
 };
 
 layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
@@ -203,6 +208,11 @@ layout(set = 0, binding = SH4_BINDING, rgba16f) uniform image3D gi4;
 layout(set = 0, binding = SH5_BINDING, rgba16f) uniform image3D gi5;
 layout(set = 0, binding = SH6_BINDING, rgba16f) uniform image3D gi6;
 layout(set = 0, binding = SH7_BINDING, rgba16f) uniform image3D gi7;
+// Luminance SH cached per probe when its RGB SH is updated. The last alpha is
+// a filled flag: zero for an unfilled vertex, one otherwise.
+layout(set = 0, binding = GI_LUM0_BINDING, rgba16f) uniform image3D giLum0;
+layout(set = 0, binding = GI_LUM1_BINDING, rgba16f) uniform image3D giLum1;
+layout(set = 0, binding = GI_LUM2_BINDING, rgba16f) uniform image3D giLum2;
 
 // Per-probe directional visibility moments on a 16x8 equirectangular map:
 // longitude wraps at the left/right edge, latitude is clamped at the poles.
@@ -1243,14 +1253,16 @@ void giInterpolationCells(vec3 p, out ivec3 cells[5], out float weights[5]) {
 // subtracting three keeps the driver from unrolling the interpolation loop.
 int giInterpolationCount() { return int(u.cube_dims.w) - 3; }
 
-// Pure five-node barycentric interpolation of the probe SH field. This
-// deliberately skips Chebyshev moments, surfel/normal gating and facing
-// weights: PATH uses it only to choose path directions, never as a radiance
-// replacement. Zero/unfilled probes contribute no weight.
-bool giPureProbeSH(vec3 p, out vec3 sh[9]) {
-    sh[0] = vec3(0.0); sh[1] = vec3(0.0); sh[2] = vec3(0.0);
-    sh[3] = vec3(0.0); sh[4] = vec3(0.0); sh[5] = vec3(0.0);
-    sh[6] = vec3(0.0); sh[7] = vec3(0.0); sh[8] = vec3(0.0);
+// Luminance of the pure five-node barycentric probe-SH field. The per-probe
+// luminance SH is computed and stored with the probe update, so PATH reads
+// scalar coefficients instead of re-luminating all nine RGB coefficients for
+// every path sample. This deliberately skips Chebyshev moments, surfel/normal
+// gating and facing weights: PATH uses it to choose path directions, never as
+// final radiance. Zero/unfilled probes contribute no weight.
+bool giPureProbeLuminanceSH(vec3 p, out float sh[9]) {
+    sh[0] = 0.0; sh[1] = 0.0; sh[2] = 0.0;
+    sh[3] = 0.0; sh[4] = 0.0; sh[5] = 0.0;
+    sh[6] = 0.0; sh[7] = 0.0; sh[8] = 0.0;
     ivec3 dims = giDims();
     ivec3 cells[5];
     float kernels[5];
@@ -1266,23 +1278,21 @@ bool giPureProbeSH(vec3 p, out vec3 sh[9]) {
         if (w <= 0.0) {
             continue;
         }
-        vec4 g0 = imageLoad(gi0, cell);
-        if (g0.a == 0.0) {
+        vec4 l0 = imageLoad(giLum0, cell);
+        vec4 l1 = imageLoad(giLum1, cell);
+        vec4 l2 = imageLoad(giLum2, cell);
+        if (l2.a == 0.0) {
             continue;
         }
-        vec4 g1 = imageLoad(gi1, cell);
-        vec4 g2 = imageLoad(gi2, cell);
-        vec4 g3 = imageLoad(gi3, cell);
-        vec4 g4 = imageLoad(gi4, cell);
-        sh[0] += g0.rgb * w;
-        sh[1] += g1.rgb * w;
-        sh[2] += g2.rgb * w;
-        sh[3] += g3.rgb * w;
-        sh[4] += g4.rgb * w;
-        sh[5] += imageLoad(gi5, cell).rgb * w;
-        sh[6] += imageLoad(gi6, cell).rgb * w;
-        sh[7] += imageLoad(gi7, cell).rgb * w;
-        sh[8] += vec3(g2.a, g3.a, g4.a) * w;
+        sh[0] += l0.x * w;
+        sh[1] += l0.y * w;
+        sh[2] += l0.z * w;
+        sh[3] += l0.w * w;
+        sh[4] += l1.x * w;
+        sh[5] += l1.y * w;
+        sh[6] += l1.z * w;
+        sh[7] += l1.w * w;
+        sh[8] += l2.x * w;
         weightSum += w;
     }
     if (weightSum <= 1e-20) {
@@ -1295,18 +1305,22 @@ bool giPureProbeSH(vec3 p, out vec3 sh[9]) {
     return true;
 }
 
-vec3 giEvaluateL2(const vec3 sh[9], vec3 n) {
+// Evaluate the reconstructed incident-radiance luminance in a direction.
+// This is the actual L2 SH reconstruction (not the cosine-convolved irradiance
+// response used for radiance lookups): a cosine-weighted bounce needs a
+// residual target proportional to incident radiance in the sampled direction.
+float giEvaluateProbeRadianceLuminance(const float sh[9], vec3 n) {
     float x = n.x;
     float y = n.y;
     float z = n.z;
-    vec3 result = sh[0] * SH_C0
-        + (sh[1] * x + sh[2] * y + sh[3] * z) * SH_IRR1;
-    vec3 l2 = sh[4] * (1.09254843 * x * y)
+    float result = sh[0] * SH_C0
+        + (sh[1] * x + sh[2] * y + sh[3] * z) * SH_C1;
+    float l2 = sh[4] * (1.09254843 * x * y)
         + sh[5] * (1.09254843 * y * z)
         + sh[6] * (0.315391565 * (3.0 * z * z - 1.0))
         + sh[7] * (1.09254843 * x * z)
         + sh[8] * (0.546274215 * (x * x - y * y));
-    return result + l2 * 0.25;
+    return result + l2;
 }
 
 // Last-resort coverage for the body-centered lattice. Sparse interpolation

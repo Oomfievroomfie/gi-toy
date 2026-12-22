@@ -287,8 +287,10 @@ struct SceneUbo {
     /// x = camera center is inside a water volume, y = water pass was drawn,
     /// z = IX-style final GI weighting, w = full-resolution render height.
     water_params: [f32; 4],
-    /// x = static surfel-visibility lookup enabled. Dynamic geometry callers
-    /// explicitly take the Chebyshev path instead of this index.
+    /// x = static surfel-visibility lookup enabled, y = normal-plane mode,
+    /// z = PATH probe guidance enabled after the history set is publishable.
+    /// Dynamic geometry callers explicitly take the Chebyshev path instead of
+    /// this index.
     surfel_params: [f32; 4],
 }
 const _: () = assert!(size_of::<SceneUbo>() == 8368);
@@ -1846,7 +1848,7 @@ unsafe fn create_descriptor_pool(device: &Device) -> Result<vk::DescriptorPool, 
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_IMAGE,
-            descriptor_count: 160,
+            descriptor_count: 224,
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -3500,6 +3502,10 @@ struct SurfelTable {
 
 struct GiResources {
     images: [[GiImage; 8]; 2],
+    /// Per-probe luminance SH, cached with the RGB SH update so PATH does not
+    /// re-evaluate it for every path sample. Alpha of the last image is the
+    /// filled flag.
+    lum: [[GiImage; 3]; 2],
     moments: [GiImage; 2],
     normals: [GiImage; 2],
     surfel_table: Option<SurfelTable>,
@@ -3517,6 +3523,7 @@ struct GiResources {
     progress_sweep_end: bool,
     progress_next_slice: i32,
     progress_next_frame: u32,
+    progress_next_front: usize,
     result_ready: bool,
     gi_ubo_buffer: vk::Buffer,
     gi_ubo_memory: vk::DeviceMemory,
@@ -3540,6 +3547,7 @@ unsafe fn create_gi_resources(
     impostor: &ImpostorResources,
 ) -> Result<GiResources, String> {
     let mut images = [[GI_EMPTY; 8]; 2];
+    let mut lum = [[GI_EMPTY; 3]; 2];
     let extent = vk::Extent3D {
         width: GI_WX as u32,
         height: GI_WY as u32,
@@ -3565,6 +3573,30 @@ unsafe fn create_gi_resources(
                 1,
             )?;
             images[set][i] = GiImage {
+                image,
+                memory,
+                view,
+            };
+        }
+        for i in 0..3 {
+            let (image, memory) = core.create_image(
+                vk::ImageType::TYPE_3D,
+                GI_FORMAT,
+                extent,
+                1,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageTiling::OPTIMAL,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
+            let view = core.create_image_view(
+                image,
+                vk::ImageViewType::TYPE_3D,
+                GI_FORMAT,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+            )?;
+            lum[set][i] = GiImage {
                 image,
                 memory,
                 view,
@@ -3653,6 +3685,20 @@ unsafe fn create_gi_resources(
                     vk::AccessFlags2::TRANSFER_WRITE,
                 );
             }
+            for img in &lum[set] {
+                barrier_image(
+                    device,
+                    cb,
+                    img.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                );
+            }
         }
         for img in moments.iter().chain(normals.iter()) {
             barrier_image(
@@ -3678,6 +3724,15 @@ unsafe fn create_gi_resources(
                     &[range],
                 );
             }
+            for img in &lum[set] {
+                device.cmd_clear_color_image(
+                    cb,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
         }
         for img in moments.iter().chain(normals.iter()) {
             device.cmd_clear_color_image(
@@ -3690,6 +3745,21 @@ unsafe fn create_gi_resources(
         }
         for set in 0..2 {
             for img in &images[set] {
+                barrier_image(
+                    device,
+                    cb,
+                    img.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                );
+            }
+            for img in &lum[set] {
                 barrier_image(
                     device,
                     cb,
@@ -3866,6 +3936,22 @@ unsafe fn create_gi_resources(
                     vk::ImageLayout::GENERAL,
                 );
             }
+            for i in 0..3 {
+                write_storage_image_descriptor(
+                    &core.device,
+                    set,
+                    34 + i as u32,
+                    lum[front][i].view,
+                    vk::ImageLayout::GENERAL,
+                );
+                write_storage_image_descriptor(
+                    &core.device,
+                    set,
+                    37 + i as u32,
+                    lum[1 - front][i].view,
+                    vk::ImageLayout::GENERAL,
+                );
+            }
             write_storage_image_descriptor(
                 &core.device,
                 set,
@@ -3959,6 +4045,7 @@ unsafe fn create_gi_resources(
 
     Ok(GiResources {
         images,
+        lum,
         moments,
         normals,
         surfel_table: None,
@@ -3976,6 +4063,7 @@ unsafe fn create_gi_resources(
         progress_sweep_end: false,
         progress_next_slice: 0,
         progress_next_frame: 0,
+        progress_next_front: 0,
         result_ready: false,
         gi_ubo_buffer,
         gi_ubo_memory,
@@ -4684,6 +4772,15 @@ unsafe fn create_graphics_resources(
                 gi.normals[front].view,
                 vk::ImageLayout::GENERAL,
             );
+            for i in 0..3 {
+                write_storage_image_descriptor(
+                    &core.device,
+                    set,
+                    34 + i as u32,
+                    gi.lum[front][i].view,
+                    vk::ImageLayout::GENERAL,
+                );
+            }
             write_sampler_descriptor(
                 &core.device,
                 set,
@@ -4814,6 +4911,9 @@ unsafe fn create_gfx_set_layout(
     ));
     bindings.push(binding(17, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(32, vk::DescriptorType::STORAGE_IMAGE, frag));
+    for b in 34..37 {
+        bindings.push(binding(b, vk::DescriptorType::STORAGE_IMAGE, frag));
+    }
     bindings.push(binding(19, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(20, vk::DescriptorType::STORAGE_IMAGE, frag));
     bindings.push(binding(23, vk::DescriptorType::STORAGE_IMAGE, frag));
@@ -4895,6 +4995,9 @@ unsafe fn create_compute_set_layout(
     bindings.push(binding(16, vk::DescriptorType::STORAGE_IMAGE, compute));
     bindings.push(binding(32, vk::DescriptorType::STORAGE_IMAGE, compute));
     bindings.push(binding(33, vk::DescriptorType::STORAGE_IMAGE, compute));
+    for b in 34..40 {
+        bindings.push(binding(b, vk::DescriptorType::STORAGE_IMAGE, compute));
+    }
     for b in 19..27 {
         bindings.push(binding(b, vk::DescriptorType::STORAGE_IMAGE, compute));
     }
@@ -5301,7 +5404,7 @@ unsafe fn create_render_assets(
         path.reflection_fog_view,
         path.fog_view,
     );
-    let gi_mib = (2.0 * 8.0 * GI_WX as f64 * GI_WY as f64 * GI_STORAGE_WZ as f64 * 8.0) / (1024.0 * 1024.0);
+    let gi_mib = (2.0 * 11.0 * GI_WX as f64 * GI_WY as f64 * GI_STORAGE_WZ as f64 * 8.0) / (1024.0 * 1024.0);
     let vis_mib = (2.0
         * GI_VIS_W as f64
         * GI_VIS_H as f64
@@ -5311,7 +5414,7 @@ unsafe fn create_render_assets(
         * 4.0)
         / (1024.0 * 1024.0);
     println!(
-        "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 packed images each, {:.1} MiB), {}x{} equirectangular visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
+        "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 radiance + 3 luminance images each, {:.1} MiB), {}x{} equirectangular visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
         GI_WX * GI_WY * GI_STORAGE_WZ,
         gi_mib,
         GI_VIS_W,
@@ -6456,7 +6559,7 @@ impl Renderer {
         let sweep_end = self.gi.progress_sweep_end;
         self.gi_slice = self.gi.progress_next_slice;
         if sweep_end {
-            self.gi_front = 1 - self.gi_front;
+            self.gi_front = self.gi.progress_next_front;
             self.gi_frame = self.gi.progress_next_frame;
         }
         if self.gi_reset_pending {
@@ -6523,15 +6626,42 @@ impl Renderer {
         let active = self.gi_enabled
             && self.impostor.done
             && self.trace_mode.sweeps_probe_field();
-        let (_, stepped, sweep_end) = self.record_gi_commands(
-            cb,
-            0,
-            self.gi_front,
-            active,
-            reset,
-            self.gi_slice,
-            self.gi_frame,
-        );
+        // PATH only uses the probe field as a sampling guide. While its first
+        // solve is in flight, path sampling must not read the ping-pong sets
+        // that the compute queue is rewriting, so that solve runs its entire
+        // remaining fixed sweep budget in this one background submission.
+        // Other modes keep the one-slice-batch-per-frame cadence because their
+        // final shading publishes each completed sweep. The UBO only enables
+        // PATH guidance after this submission's fence has been signalled.
+        let full_solve = active && self.trace_mode == TraceMode::PathTrace;
+        let mut front = self.gi_front;
+        let mut slice = self.gi_slice;
+        let mut frame = self.gi_frame;
+        let mut first_batch = reset;
+        let mut sweep_end;
+        loop {
+            let (next_front, did_step, did_end) = self.record_gi_commands(
+                cb,
+                0,
+                front,
+                active,
+                first_batch,
+                slice,
+                frame,
+            );
+            sweep_end = did_end;
+            first_batch = false;
+            if did_end {
+                front = next_front;
+                frame = frame.wrapping_add(1);
+                slice = 0;
+            } else if did_step {
+                slice = (slice + GI_SLICES_PER_FRAME) % GI_WZ;
+            }
+            if !did_step || !full_solve || (sweep_end && frame >= GI_SWEEP_COUNT) {
+                break;
+            }
+        }
         vk_try!(
             self.core.device.end_command_buffer(cb),
             "end GI progress command buffer"
@@ -6555,19 +6685,11 @@ impl Renderer {
         self.gi.progress_in_flight = true;
         self.gi.progress_sweep_end = sweep_end;
         // A reset submitted while GI progress is inactive (GI off or a billboard
-        // debug view) clears the history but dispatches no slice batch. Do not
-        // advance the slice cursor for it: when accumulation resumes it must
-        // still start at slice zero, where the write generation is seeded.
-        self.gi.progress_next_slice = if stepped {
-            (self.gi_slice + GI_SLICES_PER_FRAME) % GI_WZ
-        } else {
-            self.gi_slice
-        };
-        self.gi.progress_next_frame = if sweep_end {
-            self.gi_frame.wrapping_add(1)
-        } else {
-            self.gi_frame
-        };
+        // debug view) clears the history but dispatches no slice batch. The
+        // unchanged cursors keep it at slice zero for when accumulation resumes.
+        self.gi.progress_next_slice = slice;
+        self.gi.progress_next_frame = frame;
+        self.gi.progress_next_front = front;
         self.gi.result_ready = false;
         self.gi_reset_pending = false;
         Ok(())
@@ -6611,6 +6733,8 @@ impl Renderer {
             // survive a GI off/on cycle or an explicit reset.
             cmd_clear_gi_set(dev, cb, &self.gi.images[0]);
             cmd_clear_gi_set(dev, cb, &self.gi.images[1]);
+            cmd_clear_gi_set(dev, cb, &self.gi.lum[0]);
+            cmd_clear_gi_set(dev, cb, &self.gi.lum[1]);
             cmd_clear_gi_set(dev, cb, &self.gi.moments);
             cmd_clear_gi_set(dev, cb, &self.gi.normals);
             if let Some(table) = self.gi.surfel_table {
@@ -7875,6 +7999,12 @@ impl Renderer {
         ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
         ubo.surfel_params[1] =
             (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
+        // PATH may read the probe field only after the background solve has
+        // published a complete, graphics-idle generation. During the batched
+        // initial solve the compute queue rewrites both history sets.
+        ubo.surfel_params[2] = (self.trace_mode == TraceMode::PathTrace
+            && self.gi_enabled
+            && self.gi_converged) as u8 as f32;
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
@@ -8188,6 +8318,12 @@ impl Renderer {
         ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
         ubo.surfel_params[1] =
             (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
+        // PATH may read the probe field only after the background solve has
+        // published a complete, graphics-idle generation. During the batched
+        // initial solve the compute queue rewrites both history sets.
+        ubo.surfel_params[2] = (self.trace_mode == TraceMode::PathTrace
+            && self.gi_enabled
+            && self.gi_converged) as u8 as f32;
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;

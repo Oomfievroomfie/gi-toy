@@ -29,12 +29,17 @@ vec3 pathCosineHemisphere(vec3 n, vec2 xi) {
     return normalize(tangent * x + bitangent * y + n * z);
 }
 
-// Select one of several cosine-hemisphere candidates with probability
-// proportional to the probe-predicted incident radiance in that direction.
-// The returned scale is the one-sample balance-heuristic weight
-// (mean candidate weight / selected weight), so the full path estimator
-// remains unbiased for any positive probe-derived weights. The candidate
-// count comes from the UBO to keep this loop rolled.
+// Resampled importance sampling for the first diffuse direction. Draw two
+// independent cosine-hemisphere proposals and choose one by weighted reservoir
+// sampling. The target weight is the probe-predicted incident-radiance
+// luminance along the candidate direction, clamped nonnegative and given a
+// positive floor so every proposal is selectable. Since the candidates come
+// from cosine sampling, the RIS output weight is simply
+// mean(candidateWeight) / selectedWeight. Multiplying the whole suffix by that
+// weight is unbiased for any positive probe weights; the probe field only
+// changes the noise distribution, never the expected image. The count comes
+// from the UBO to keep this loop rolled. Only the first direction is guided:
+// that avoids paying the target evaluation at every bounce.
 const float PATH_PROBE_WEIGHT_FLOOR = 0.05;
 
 vec3 pathProbeGuidedDirection(
@@ -45,9 +50,9 @@ vec3 pathProbeGuidedDirection(
     out float importanceWeight
 ) {
     importanceWeight = 1.0;
-    if (u.gi_params.y > 0.5 && u.gi_params.y < 1.5) {
-        vec3 sh[9];
-        if (giPureProbeSH(position + normal * 0.75, sh)) {
+    if (u.surfel_params.z > 0.5) {
+        float sh[9];
+        if (giPureProbeLuminanceSH(position + normal * 0.75, sh)) {
             int candidateCount = int(u.cube_dims.w) - 6;
             float weightSum = 0.0;
             float selectedWeight = 0.0;
@@ -63,10 +68,7 @@ vec3 pathProbeGuidedDirection(
                 rng = pathHash(rng ^ 0x85EBCA6Bu);
                 float pick = float(rng & 0xFFFFFFu) / 16777216.0;
                 float luminance = max(
-                    dot(
-                        giEvaluateL2(sh, direction),
-                        vec3(0.2126, 0.7152, 0.0722)
-                    ),
+                    giEvaluateProbeRadianceLuminance(sh, direction),
                     0.0
                 );
                 float w = luminance + PATH_PROBE_WEIGHT_FLOOR;
@@ -112,15 +114,13 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
     float importanceWeight = 1.0;
-    float directionWeight;
     vec3 direction = pathProbeGuidedDirection(
         position,
         normal,
         xi,
         seed,
-        directionWeight
+        importanceWeight
     );
-    importanceWeight *= directionWeight;
     vec3 origin = position + normal * 0.05;
     uint rng = seed;
     // Four indirect surface hits per path after the primary surface. The
@@ -150,15 +150,7 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
             float(rng & 0xFFFFFFu) / 16777216.0,
             float((rng >> 8) & 0xFFFFFFu) / 16777216.0
         );
-        uint nextSeed = pathHash(rng ^ 0x85EBCA6Bu);
-        direction = pathProbeGuidedDirection(
-            hit.pos,
-            hitNormal,
-            nextXi,
-            nextSeed,
-            directionWeight
-        );
-        importanceWeight *= directionWeight;
+        direction = pathCosineHemisphere(hitNormal, nextXi);
         origin = hit.pos + hitNormal * 0.05;
     }
     return radiance;
