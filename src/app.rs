@@ -244,7 +244,7 @@ impl AppState {
             "off"
         };
         self.window.set_title(&format!(
-            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {}{}{} | click: capture mouse  G: cycle lighting  R: reset  V: impostor view  N: 34/32/26/16 views  B: cycle trace  K: toggle GI visibility weighting  P: cycle probe debug  U: vsync  M: cycle sun  X: slow movement  F12: screenshot  Esc: release mouse",
+            "gitoy | {:.0} fps | {} | {} | trace {} | impostor views {} | vsync {} | sun {}{}{} | click: capture mouse  G: lighting  R: reset GI  V: view  N: 34/32/26/16 views  B: trace  K: GI visibility toggle  L: GI interpolation  P: probe debug  T: reflection DDA  U: vsync  M: sun  X: slow movement  F12: screenshot  Esc: release mouse",
             fps,
             lighting.label(),
             view,
@@ -376,7 +376,7 @@ impl ApplicationHandler for App {
             }
         };
         renderer.set_sunlight_mode(SunlightMode::SunAndShadow);
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, X slow movement, mouse look, G cycle lighting (GI / no GI no shadows), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / IX), U toggle vsync, M cycle sunlight (sun+shadow / just sun / ambient only), F12 screenshot, Esc release mouse.");
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, X slow movement, mouse look, G cycle lighting (GI / no GI), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug / impostor trace), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / PATH / IX), K toggle final GI visibility weighting, L cycle GI interpolation (Chebyshev / surfel / normals), P cycle probe debug, T toggle reflection DDA debug, U toggle vsync, M cycle sunlight (sun+shadow / just sun / ambient only), F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
         let now = Instant::now();

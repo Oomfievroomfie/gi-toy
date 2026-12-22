@@ -5300,7 +5300,7 @@ unsafe fn create_render_assets(
         * 4.0)
         / (1024.0 * 1024.0);
     println!(
-        "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 packed images each, {:.1} MiB), {}x{} 2:1-packed octahedral visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
+        "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 packed images each, {:.1} MiB), {}x{} equirectangular visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
         GI_WX * GI_WY * GI_WZ,
         gi_mib,
         GI_VIS_W,

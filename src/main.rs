@@ -60,7 +60,7 @@ WINDOW CONTROLS:
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
   B                   Cycle GI trace type: J-TRACE -> Raycast -> PATH -> IX, clears GI history
   K                   Toggle IX-style GI lookup for J-TRACE/Raycast (skip moment/exact visibility weighting)
-  L                   Toggle GI surfel links: surfel+Chebyshev <-> pure Chebyshev
+  L                   Cycle GI interpolation: pure Chebyshev -> surfel+Chebyshev -> Chebyshev+normals
   P                   Cycle probe debug: off -> spheres -> spheres + surfel links
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Cycle sunlight: sun+shadow -> just sun -> ambient only
