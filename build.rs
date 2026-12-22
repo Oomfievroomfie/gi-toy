@@ -265,7 +265,11 @@ fn main() {
         let status = Command::new(&glslc)
             .arg("--target-env=vulkan1.3")
             .arg("-O")
-            .arg("-DRAY_QUERY=1")
+            // Final world shading does not trace rays: CSM supplies sunlight
+            // visibility and GI is a probe gather. J-TRACE and Raycast share
+            // this shading path, so fix its trace type and omit RAY_QUERY.
+            // Only the tonemap water-reflection pass needs ray queries.
+            .arg("-DFIXED_TRACE_TYPE=3")
             .arg(format!("-D{extra}"))
             .arg("-I")
             .arg(&shader_dir)

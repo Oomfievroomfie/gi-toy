@@ -103,13 +103,18 @@ void main() {
 #else
     bool shadeWater = isWater;
 #endif
+    vec3 n = normalize(v_normal);
+    if (shadeWater) {
+        // Water shading happens entirely in tonemap.frag; the world pass
+        // supplies only this normal and depth.
+        out_color = vec4(n, 1.0);
+        out_water_depth = distance(u.camera_pos.xyz, v_pos);
+        return;
+    }
     vec3 albedo = vec3(1.0);
 #ifndef WATER_ONLY
-    if (!isWater) {
-        albedo = texture(u_atlas, vec3(v_uv, v_layer)).rgb;
-    }
+    albedo = texture(u_atlas, vec3(v_uv, v_layer)).rgb;
 #endif
-    vec3 n = normalize(v_normal);
     vec3 viewDir = normalize(u.camera_pos.xyz - v_pos);
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = LIGHTING_MODE;
@@ -141,14 +146,6 @@ void main() {
         indirect = hemisphereAmbient(n);
     }
 
-    if (shadeWater) {
-        // Water G-buffer: only surface normal and linear camera distance.
-        // All water color, reflection, fog and compositing are done in the
-        // fullscreen composition pass after both gbuffers are complete.
-        out_color = vec4(normalize(n), 1.0);
-        out_water_depth = distance(u.camera_pos.xyz, v_pos);
-        return;
-    }
     vec3 col = albedo * (direct + indirect);
     out_water_depth = 0.0;
     out_color = vec4(col, 1.0);
