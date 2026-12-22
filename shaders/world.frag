@@ -25,6 +25,8 @@
 
 layout(set = 0, binding = 9) uniform sampler2DArrayShadow u_shadow;
 layout(set = 0, binding = 21) uniform sampler2D u_path_gi;
+layout(set = 0, binding = 25) uniform sampler2D u_path_surface;
+#include "path_upsample.glsl"
 
 layout(location = 0) in vec3 v_pos;
 layout(location = 1) in vec3 v_normal;
@@ -143,7 +145,13 @@ void main() {
 #endif
         if (pathLookup) {
             vec2 pathUV = gl_FragCoord.xy / vec2(float(u.dims.w), u.water_params.w);
-            indirect = texture(u_path_gi, pathUV).rgb;
+            indirect = pathGiBilinearSurface(
+                u_path_gi,
+                u_path_surface,
+                pathUV,
+                v_pos,
+                n
+            );
         } else {
             indirect = sampleGiBounce(v_pos + n * 0.75, n);
         }

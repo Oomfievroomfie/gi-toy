@@ -28,9 +28,12 @@ layout(set = 0, binding = 12) uniform sampler2D u_water_normal;
 layout(set = 0, binding = 15) uniform sampler2D u_world_depth;
 layout(set = 0, binding = 16) uniform sampler2D u_water_depth;
 layout(set = 0, binding = 21) uniform sampler2D u_path_gi;
+layout(set = 0, binding = 25) uniform sampler2D u_path_surface;
+layout(set = 0, binding = 27) uniform sampler2D u_path_reflection_surface;
 layout(set = 0, binding = 28) uniform sampler2D u_path_reflection;
 layout(set = 0, binding = 29) uniform sampler2D u_path_fog;
 layout(set = 0, binding = 30) uniform sampler2D u_path_reflection_fog;
+#include "path_upsample.glsl"
 
 layout(location = 0) out vec4 out_color;
 
@@ -270,7 +273,12 @@ void main() {
             if (gi_enabled) {
                 if (traceType == 4) {
                     vec2 pathUV = gl_FragCoord.xy / vec2(float(u.dims.w), u.water_params.w);
-                    indirect = texture(u_path_gi, pathUV).rgb;
+                    indirect = pathGiBilinearPosition(
+                        u_path_gi,
+                        u_path_surface,
+                        pathUV,
+                        worldPos
+                    );
                 } else {
                     indirect = sampleGiBounce(v_pos + n * 0.75, n);
                 }
@@ -302,11 +310,21 @@ void main() {
                 if (pathFog) {
                     vec2 reflectionUV = gl_FragCoord.xy
                         / vec2(float(u.dims.w), u.water_params.w);
+                    vec3 reflectedNormal = normalize(rh.normal);
+                    if (dot(reflectedNormal, -reflDir) < 0.0) {
+                        reflectedNormal = -reflectedNormal;
+                    }
                     reflection = shadeReflectedHit(
                         rh,
                         reflectionDda,
                         reflDir,
-                        texture(u_path_reflection, reflectionUV).rgb,
+                        pathGiBilinearSurface(
+                            u_path_reflection,
+                            u_path_reflection_surface,
+                            reflectionUV,
+                            rh.pos,
+                            reflectedNormal
+                        ),
                         true
                     );
                 } else {

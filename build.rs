@@ -49,6 +49,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         shader_dir.join("path_shared.glsl").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        shader_dir.join("path_upsample.glsl").display()
+    );
     println!("cargo:rerun-if-env-changed=GLSLC");
 
     let glslc = find_glslc();
