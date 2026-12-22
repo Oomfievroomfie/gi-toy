@@ -1090,7 +1090,7 @@ bool raycastWorldFrontface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 //   1 = J-TRACE (hardware ray query with jittered probe origins)
 //   2 = IX (impostor views for every cube, including the origin cube)
 //   3 = Raycast (hardware ray query over the opaque triangle mesh)
-//   4 = PATH (low-resolution probe-free path tracing; using ray queries)
+//   4 = PATH (low-resolution path tracing with probe-guided sampling)
 // ---------------------------------------------------------------------------
 bool traceSceneHintJitter(vec3 origin, vec3 dir, float maxDist, int viewHint, bool alignedHint, vec2 texelJitter, out Hit hit) {
     hit.pos = origin;
@@ -1242,6 +1242,72 @@ void giInterpolationCells(vec3 p, out ivec3 cells[5], out float weights[5]) {
 // Runtime-opaque five-node loop bound. The cube-size uniform is always eight;
 // subtracting three keeps the driver from unrolling the interpolation loop.
 int giInterpolationCount() { return int(u.cube_dims.w) - 3; }
+
+// Pure five-node barycentric interpolation of the probe SH field. This
+// deliberately skips Chebyshev moments, surfel/normal gating and facing
+// weights: PATH uses it only to choose path directions, never as a radiance
+// replacement. Zero/unfilled probes contribute no weight.
+bool giPureProbeSH(vec3 p, out vec3 sh[9]) {
+    sh[0] = vec3(0.0); sh[1] = vec3(0.0); sh[2] = vec3(0.0);
+    sh[3] = vec3(0.0); sh[4] = vec3(0.0); sh[5] = vec3(0.0);
+    sh[6] = vec3(0.0); sh[7] = vec3(0.0); sh[8] = vec3(0.0);
+    ivec3 dims = giDims();
+    ivec3 cells[5];
+    float kernels[5];
+    giInterpolationCells(p, cells, kernels);
+    float weightSum = 0.0;
+    for (int ci = 0; ci < giInterpolationCount(); ci++) {
+        ivec3 cell = cells[ci];
+        if (any(lessThan(cell, ivec3(0)))
+            || any(greaterThanEqual(cell, dims))) {
+            continue;
+        }
+        float w = kernels[ci];
+        if (w <= 0.0) {
+            continue;
+        }
+        vec4 g0 = imageLoad(gi0, cell);
+        if (g0.a == 0.0) {
+            continue;
+        }
+        vec4 g1 = imageLoad(gi1, cell);
+        vec4 g2 = imageLoad(gi2, cell);
+        vec4 g3 = imageLoad(gi3, cell);
+        vec4 g4 = imageLoad(gi4, cell);
+        sh[0] += g0.rgb * w;
+        sh[1] += g1.rgb * w;
+        sh[2] += g2.rgb * w;
+        sh[3] += g3.rgb * w;
+        sh[4] += g4.rgb * w;
+        sh[5] += imageLoad(gi5, cell).rgb * w;
+        sh[6] += imageLoad(gi6, cell).rgb * w;
+        sh[7] += imageLoad(gi7, cell).rgb * w;
+        sh[8] += vec3(g2.a, g3.a, g4.a) * w;
+        weightSum += w;
+    }
+    if (weightSum <= 1e-20) {
+        return false;
+    }
+    float inv = 1.0 / weightSum;
+    for (int i = 0; i < 9; i++) {
+        sh[i] *= inv;
+    }
+    return true;
+}
+
+vec3 giEvaluateL2(const vec3 sh[9], vec3 n) {
+    float x = n.x;
+    float y = n.y;
+    float z = n.z;
+    vec3 result = sh[0] * SH_C0
+        + (sh[1] * x + sh[2] * y + sh[3] * z) * SH_IRR1;
+    vec3 l2 = sh[4] * (1.09254843 * x * y)
+        + sh[5] * (1.09254843 * y * z)
+        + sh[6] * (0.315391565 * (3.0 * z * z - 1.0))
+        + sh[7] * (1.09254843 * x * z)
+        + sh[8] * (0.546274215 * (x * x - y * y));
+    return result + l2 * 0.25;
+}
 
 // Last-resort coverage for the body-centered lattice. Sparse interpolation
 // cells can have every contributing probe inside solid geometry. That is a

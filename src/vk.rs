@@ -150,7 +150,7 @@ pub enum TraceMode {
     ImpostorAll,
     /// 3 = hardware ray query over the opaque triangle mesh.
     Raycast,
-    /// 4 = low-resolution, probe-free brute-force path tracing.
+    /// 4 = low-resolution path tracing with probe-guided importance sampling.
     PathTrace,
 }
 
@@ -179,6 +179,13 @@ impl TraceMode {
 
     pub fn uses_probe_gi(self) -> bool {
         self != TraceMode::PathTrace
+    }
+
+    /// PATH also builds and sweeps the probe field, but uses it only as a
+    /// direction-sampling heuristic. Final PATH shading never reads it as
+    /// radiance, so this remains separate from `uses_probe_gi`.
+    pub fn sweeps_probe_field(self) -> bool {
+        true
     }
 }
 
@@ -6105,14 +6112,10 @@ impl Renderer {
         }
     }
 
-    /// Whether the staged probe GI solve has completed its sweep budget, or
-    /// PATH mode has drained its one-time probe reset and can shade per frame.
+    /// Whether the staged probe GI solve has completed its sweep budget.
+    /// PATH also builds the probe field, using it only to guide path sampling.
     pub fn gi_converged(&self) -> bool {
-        if self.trace_mode == TraceMode::PathTrace && self.gi_enabled {
-            !self.gi_reset_pending && !self.gi.progress_in_flight
-        } else {
-            self.gi_converged
-        }
+        self.gi_converged
     }
 
     pub fn gi_progress_active(&self) -> bool {
@@ -6473,7 +6476,7 @@ impl Renderer {
         }
         let active = self.gi_enabled
             && self.impostor.done
-            && self.trace_mode.uses_probe_gi();
+            && self.trace_mode.sweeps_probe_field();
         !self.gi.progress_in_flight
             && (self.gi_reset_pending || (active && !self.gi_converged))
     }
@@ -6519,7 +6522,7 @@ impl Renderer {
         }
         let active = self.gi_enabled
             && self.impostor.done
-            && self.trace_mode.uses_probe_gi();
+            && self.trace_mode.sweeps_probe_field();
         let (_, stepped, sweep_end) = self.record_gi_commands(
             cb,
             0,

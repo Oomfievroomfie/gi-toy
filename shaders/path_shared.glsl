@@ -29,6 +29,61 @@ vec3 pathCosineHemisphere(vec3 n, vec2 xi) {
     return normalize(tangent * x + bitangent * y + n * z);
 }
 
+// Select one of several cosine-hemisphere candidates with probability
+// proportional to the probe-predicted incident radiance in that direction.
+// The returned scale is the one-sample balance-heuristic weight
+// (mean candidate weight / selected weight), so the full path estimator
+// remains unbiased for any positive probe-derived weights. The candidate
+// count comes from the UBO to keep this loop rolled.
+const float PATH_PROBE_WEIGHT_FLOOR = 0.05;
+
+vec3 pathProbeGuidedDirection(
+    vec3 position,
+    vec3 normal,
+    vec2 xi,
+    uint seed,
+    out float importanceWeight
+) {
+    importanceWeight = 1.0;
+    if (u.gi_params.y > 0.5 && u.gi_params.y < 1.5) {
+        vec3 sh[9];
+        if (giPureProbeSH(position + normal * 0.75, sh)) {
+            int candidateCount = int(u.cube_dims.w) - 6;
+            float weightSum = 0.0;
+            float selectedWeight = 0.0;
+            vec3 selected = vec3(0.0);
+            uint rng = pathHash(seed ^ 0xC2B2AE35u);
+            for (int i = 0; i < candidateCount; i++) {
+                rng = pathHash(rng + 0x9E3779B9u);
+                vec2 candidateXi = vec2(
+                    float(rng & 0xFFFFFFu) / 16777216.0,
+                    float((rng >> 8) & 0xFFFFFFu) / 16777216.0
+                );
+                vec3 direction = pathCosineHemisphere(normal, candidateXi);
+                rng = pathHash(rng ^ 0x85EBCA6Bu);
+                float pick = float(rng & 0xFFFFFFu) / 16777216.0;
+                float luminance = max(
+                    dot(
+                        giEvaluateL2(sh, direction),
+                        vec3(0.2126, 0.7152, 0.0722)
+                    ),
+                    0.0
+                );
+                float w = luminance + PATH_PROBE_WEIGHT_FLOOR;
+                weightSum += w;
+                if (pick * weightSum < w) {
+                    selected = direction;
+                    selectedWeight = w;
+                }
+            }
+            importanceWeight = weightSum
+                / (float(candidateCount) * max(selectedWeight, 1e-6));
+            return selected;
+        }
+    }
+    return pathCosineHemisphere(normal, xi);
+}
+
 vec3 pathDirectSun(vec3 position, vec3 normal, bool backface) {
     if (backface) {
         return vec3(0.0);
@@ -56,7 +111,16 @@ vec3 pathDirectSun(vec3 position, vec3 normal, bool backface) {
 vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
-    vec3 direction = pathCosineHemisphere(normal, xi);
+    float importanceWeight = 1.0;
+    float directionWeight;
+    vec3 direction = pathProbeGuidedDirection(
+        position,
+        normal,
+        xi,
+        seed,
+        directionWeight
+    );
+    importanceWeight *= directionWeight;
     vec3 origin = position + normal * 0.05;
     uint rng = seed;
     // Four indirect surface hits per path after the primary surface. The
@@ -66,7 +130,7 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
     for (int b = 0; b < maxHits; b++) {
         Hit hit;
         if (!raycastWorld(origin, direction, PATH_MAX_DIST, hit)) {
-            radiance += throughput * skyRadiance(direction);
+            radiance += throughput * importanceWeight * skyRadiance(direction);
             break;
         }
         vec3 hitNormal = normalize(hit.normal);
@@ -80,13 +144,21 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
             hit.pos,
             hitNormal,
             hit.backface
-        );
+        ) * importanceWeight;
         rng = pathHash(rng ^ 0x9E3779B9u);
         vec2 nextXi = vec2(
             float(rng & 0xFFFFFFu) / 16777216.0,
             float((rng >> 8) & 0xFFFFFFu) / 16777216.0
         );
-        direction = pathCosineHemisphere(hitNormal, nextXi);
+        uint nextSeed = pathHash(rng ^ 0x85EBCA6Bu);
+        direction = pathProbeGuidedDirection(
+            hit.pos,
+            hitNormal,
+            nextXi,
+            nextSeed,
+            directionWeight
+        );
+        importanceWeight *= directionWeight;
         origin = hit.pos + hitNormal * 0.05;
     }
     return radiance;
