@@ -308,16 +308,11 @@ float giProbeVisibility(ivec3 cell, vec3 point) {
     return mix(1.0, visibility, coverage);
 }
 
-float giStoredNormalPlaneFactor(
-    vec3 storedNormal, vec2 moments, vec3 direction, float dist
-) {
-    float storedLength = length(storedNormal);
-    if (storedLength < 0.05 || moments.x <= 1e-4) return 1.0;
-    vec3 n = storedNormal / storedLength;
-    float planeDistance = (dist - moments.x) * dot(n, direction);
-    float variance = max(moments.y - moments.x * moments.x, 1e-4);
-    float tolerance = max(0.08, 1.5 * sqrt(variance));
-    return smoothstep(-tolerance, -0.25 * tolerance, planeDistance);
+float giStoredNormalAgreement(vec3 stored, vec3 normal) {
+    float storedLength = length(stored);
+    if (storedLength < 0.05) return 1.0;
+    float agreement = dot(stored / storedLength, normal);
+    return smoothstep(-0.95, -0.35, agreement);
 }
 
 // The normal map is accumulated from the same front-surface hits as the
@@ -329,8 +324,8 @@ float giProbeNormalAgreement(ivec3 cell, vec3 point, vec3 normal) {
     vec3 delta = point - giProbePosition(momentCell);
     float dist = length(delta);
     if (dist < 1e-4) return 1.0;
-    vec3 direction = delta / dist;
-    vec2 uv = giVisibilityUV(direction);
+    normal = normalize(normal);
+    vec2 uv = giVisibilityUV(delta / dist);
     vec2 texel = vec2(uv.x * float(GI_VIS_W), uv.y * float(GI_VIS_H)) - 0.5;
     ivec2 lo = ivec2(floor(texel));
     vec2 blend = texel - vec2(lo);
@@ -339,14 +334,10 @@ float giProbeNormalAgreement(ivec3 cell, vec3 point, vec3 normal) {
     vec3 n10 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rgb;
     vec3 n01 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rgb;
     vec3 n11 = imageLoad(giNormal, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rgb;
-    vec2 m00 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo), 0)).rg;
-    vec2 m10 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x + 1, lo.y)), 0)).rg;
-    vec2 m01 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(ivec2(lo.x, lo.y + 1)), 0)).rg;
-    vec2 m11 = imageLoad(giVis, origin + ivec3(giVisibilityWrap(lo + ivec2(1)), 0)).rg;
-    float a00 = giStoredNormalPlaneFactor(n00, m00, direction, dist);
-    float a10 = giStoredNormalPlaneFactor(n10, m10, direction, dist);
-    float a01 = giStoredNormalPlaneFactor(n01, m01, direction, dist);
-    float a11 = giStoredNormalPlaneFactor(n11, m11, direction, dist);
+    float a00 = giStoredNormalAgreement(n00, normal);
+    float a10 = giStoredNormalAgreement(n10, normal);
+    float a01 = giStoredNormalAgreement(n01, normal);
+    float a11 = giStoredNormalAgreement(n11, normal);
     float agreement = mix(
         mix(a00, a10, blend.x),
         mix(a01, a11, blend.x),
@@ -1499,7 +1490,6 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     vec3 c8 = vec3(0.0);
     float wsum = 0.0;
     float baseWeightSum = 0.0;
-    float normalBaseWeightSum = 0.0;
     bool surfelFallback = false;
 
     // The pyramid/tetrahedron interpolation kernel is combined with the
@@ -1659,7 +1649,6 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
             }
 #ifndef GI_VIS_DST_BINDING
             if (!surfelFallback && u.surfel_params.y > 0.5) {
-                normalBaseWeightSum += w;
                 w *= giProbeNormalAgreement(cell, p, n);
             }
 #endif
@@ -1734,11 +1723,6 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
             wsum,
             exteriorUp * covered
         );
-    }
-#endif
-#ifndef GI_VIS_DST_BINDING
-    if (u.surfel_params.y > 0.5) {
-        denominator = normalBaseWeightSum;
     }
 #endif
     if (denominator <= 1e-12) {
