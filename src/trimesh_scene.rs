@@ -531,7 +531,7 @@ fn push_curtain_wall_run(
             world_mesh,
             cube_verts,
             Vec3::new(cx, g + 5.10, cz),
-            Vec3::new(len * 0.5 + 0.16, 0.18, 0.66),
+            Vec3::new(len * 0.5, 0.18, 0.66),
             yaw,
             layer,
             layer,
@@ -955,11 +955,12 @@ fn push_well(
         let a = std::f32::consts::TAU * k as f32 / 10.0;
         let cx = x + 0.82 * a.cos();
         let cz = z + 0.82 * a.sin();
+        let height_extra = if k % 2 == 0 { 0.0 } else { 0.035 };
         push_box(
             world_mesh,
             cube_verts,
-            Vec3::new(cx, ground + 0.54, cz),
-            Vec3::new(0.23, 0.54, 0.32),
+            Vec3::new(cx, ground + 0.54 + height_extra * 0.5, cz),
+            Vec3::new(0.23, 0.54 + height_extra * 0.5, 0.32),
             a,
             stone_layer,
             stone_layer,
@@ -1160,7 +1161,7 @@ fn push_amphora(
         world_mesh,
         cube_verts,
         center,
-        0.55,
+        0.57,
         ground + 0.93,
         ground + 0.99,
         12,
@@ -1590,7 +1591,9 @@ fn push_house(
     // houses have real interiors that GI and shadows can reach and occlude.
     let wall_center_y = base + wall_h * 0.5;
     let wall_half = Vec3::new(outer_half_x, wall_h * 0.5, half_t);
-    let side_half = Vec3::new(half_t, wall_h * 0.5, outer_half_z);
+    // The front and back walls already occupy the corners. Side walls stop at
+    // their inner faces so the overlapping corner surfaces are not coplanar.
+    let side_half = Vec3::new(half_t, wall_h * 0.5, inner_half_z);
     let back_front = outer_half_z - half_t;
     for (lx, lz, half) in [
         (0.0, -back_front, wall_half),
@@ -2037,7 +2040,7 @@ pub fn generate(seed: u64) -> TrimeshData {
         &mut world_mesh,
         &mut cube_verts,
         Vec3::new(gate_x, gate_ground + 5.55, gate_z),
-        Vec3::new(3.25, 0.35, 1.15),
+        Vec3::new(3.30, 0.35, 1.15),
         0.0,
         stone_layer,
         stone_layer,
@@ -2445,15 +2448,20 @@ pub fn generate(seed: u64) -> TrimeshData {
             let x = a.0 + (b.0 - a.0) * t;
             let z = a.1 + (b.1 - a.1) * t;
             let g = height_at(x, z);
-            push_box(
-                &mut world_mesh,
-                &mut cube_verts,
-                Vec3::new(x, g + 0.65, z),
-                Vec3::new(0.12, 0.75, 0.12),
-                0.0,
-                log_layer,
-                log_layer,
-            );
+            // Each corner is shared with the next edge. The rail loop still
+            // visits the endpoint, but the post is emitted only by the edge
+            // that starts there.
+            if i < steps {
+                push_box(
+                    &mut world_mesh,
+                    &mut cube_verts,
+                    Vec3::new(x, g + 0.65, z),
+                    Vec3::new(0.12, 0.75, 0.12),
+                    0.0,
+                    log_layer,
+                    log_layer,
+                );
+            }
             if let Some(p) = prev {
                 for h in [0.42f32, 0.95f32] {
                     push_beam(
