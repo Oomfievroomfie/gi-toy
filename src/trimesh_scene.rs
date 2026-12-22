@@ -2584,9 +2584,11 @@ pub fn generate(seed: u64) -> TrimeshData {
         tori += 1;
     }
 
-    // Quarry-pond water surface just below the clearing's y=20.5 rim. Water
-    // is appended last so the CSM shadow pass can exclude it by stopping
-    // before the first WATER_LAYER vertex.
+    // Quarry-pond water surface just below the clearing's y=20.5 rim. The
+    // rectangular plane spans the whole depression, so terrain hides its edge
+    // all the way around; the shoreline is the terrain/plane intersection, not
+    // a grid-cell boundary. Water is appended last so the CSM shadow pass can
+    // exclude it by stopping before the first WATER_LAYER vertex.
     let water_top = 20.0f32;
     let water_layer = blocks::WATER_LAYER as f32;
     let water_x0 = 49.5f32;
@@ -2613,22 +2615,20 @@ pub fn generate(seed: u64) -> TrimeshData {
                 bottom,
                 top: water_top,
             });
-            let x1 = x + water_step;
-            let z1 = z + water_step;
-            let p00 = [x, water_top, z];
-            let p10 = [x1, water_top, z];
-            let p01 = [x, water_top, z1];
-            let p11 = [x1, water_top, z1];
-            let uv = |px: f32, pz: f32| [px * 0.4, pz * 0.4];
-            for pos in [p00, p01, p10, p10, p01, p11] {
-                world_mesh.push(WorldVertex {
-                    pos,
-                    normal: [0.0, 1.0, 0.0],
-                    uv: uv(pos[0], pos[2]),
-                    layer: water_layer,
-                });
-            }
         }
+    }
+    let p00 = [water_x0, water_top, water_z0];
+    let p10 = [water_x1, water_top, water_z0];
+    let p01 = [water_x0, water_top, water_z1];
+    let p11 = [water_x1, water_top, water_z1];
+    let water_uv = |px: f32, pz: f32| [px * 0.4, pz * 0.4];
+    for pos in [p00, p01, p10, p10, p01, p11] {
+        world_mesh.push(WorldVertex {
+            pos,
+            normal: [0.0, 1.0, 0.0],
+            uv: water_uv(pos[0], pos[2]),
+            layer: water_layer,
+        });
     }
 
     let mut impostor_mesh = Vec::new();
