@@ -102,17 +102,10 @@ layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
 
 const float GI_SPACING = 2.0;
 ivec3 giDims() { return ivec3(u.dims.xyz) >> 1; }
-// The storage lattice stays rectangular, but alternate horizontal layers are
-// displaced by half a grid cell in both x and z. A probe position is always
-// derived from its storage cell so updating, visibility, and interpolation
-// cannot disagree about the staggered geometry.
+// A probe position is always derived from its storage cell so updating,
+// visibility, and interpolation cannot disagree about the lattice geometry.
 vec3 giProbePosition(ivec3 cell) {
-    float stagger = float(cell.y & 1);
-    // Keep the full grid's half-cell world-space origin. The coarse cell c
-    // then corresponds to full-grid cell 2*c, not to the block boundary at
-    // (c + 0.5) * GI_SPACING. The staggered axes add half a coarse step.
-    return vec3(cell) * GI_SPACING + vec3(0.5)
-        + 0.5 * GI_SPACING * stagger * vec3(1.0, 0.0, 1.0);
+    return vec3(cell) * GI_SPACING + vec3(0.5);
 }
 
 int activeViewCount() {
@@ -357,7 +350,7 @@ float giProbeNormalAgreement(ivec3 cell, vec3 point, vec3 normal) {
 // existing near-range visibility rays insert (surfel cell, normal face, probe
 // cell) keys. Final shading can then recognise a probe that really saw this
 // surfel and undo the Chebyshev false occlusion from coarse angular bins.
-// Unknown surfels fall back to pure barycentric weights. A known surfel is
+// Unknown surfels fall back to pure trilinear weights. A known surfel is
 // gated to the probes whose rays actually reached it. Moving/dynamic objects
 // bypass the static index explicitly with sampleGiBounce(..., false).
 const int GI_SURFEL_TABLE_SIZE = 1 << 23;
@@ -419,7 +412,7 @@ void giSurfelInsert(vec3 point, vec3 normal, ivec3 probeCell) {
     uvec2 key = giSurfelKey(point, normal, probeCell);
     giSurfelInsertKey(key);
     // A surfel-level marker distinguishes "known surfel, probe not allowed"
-    // from "no information about this surfel", which uses barycentric fallback.
+    // from "no information about this surfel", which uses trilinear fallback.
     giSurfelInsertKey(uvec2(key.x, 0xFFFFFFFFu));
 }
 
@@ -1152,224 +1145,46 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 }
 
 // ---------------------------------------------------------------------------
-// Interpolation on the staggered probe lattice. Alternate y layers are offset
-// by half a cell in x and z, so the regular-grid trilinear cube no longer
-// matches the sample neighbourhood. In coordinates local to one slab, lower
-// probes sit at integer (a,b) and upper probes at (a+1/2,b+1/2).
-//
-// Each slab is tiled by:
-//   * upward square pyramids: a lower-layer square with an upper probe as apex;
-//   * inverted square pyramids: a lower probe as apex with an upper-layer
-//     square as base; and
-//   * two edge tetrahedra per cell, filling the corridors left between those
-//     pyramids (the two pyramid families alone cover only 2/3 of the slab).
-//
-// The two five-node pyramid types use barycentric subdivision about the mean
-// of their five nodes. The separate gap cells are four-node tetrahedra with
-// ordinary barycentric coordinates. Together these closed cells form a
-// conforming Delaunay partition: weights are nonnegative, sum to one, and
-// reproduce every probe position exactly. Up to six probes contribute to a
-// sample. Outside the y extent, the nearest layer is sampled bilinearly.
-// ---------------------------------------------------------------------------
-// Closed-form barycentric weights for the six tetrahedral cones around the
-// pyramid centroid. Keeping these as scalar expressions avoids compiling the
-// generic 3D matrix inversions and indexed arrays into every consumer shader.
-void giPyramidBarycentric(vec3 q, bool inverted, out float result[5]) {
-    float x = q.x;
-    float y = q.y;
-    float z = inverted ? 1.0 - q.z : q.z;
-    if (z >= 0.0 && z <= 1.0
-        && 0.5 - x - 2.5 * z >= -1e-5
-        && x - y >= -1e-5
-        && 0.5 + y - 2.5 * z >= -1e-5) {
-        result[0] = 0.5 - x - 1.5 * z;
-        result[1] = x - y + z;
-        result[2] = z;
-        result[3] = 0.5 + y - 1.5 * z;
-        result[4] = z;
-    } else if (z >= 0.0 && z <= 1.0
-        && 0.5 - y - 2.5 * z >= -1e-5
-        && -x + y >= -1e-5
-        && 0.5 + x - 2.5 * z >= -1e-5) {
-        result[0] = 0.5 - y - 1.5 * z;
-        result[1] = z;
-        result[2] = -x + y + z;
-        result[3] = 0.5 + x - 1.5 * z;
-        result[4] = z;
-    } else if (-x - y >= -1e-5
-        && x - y >= -1e-5
-        && -0.25 - 0.5 * y + 1.25 * z >= -1e-5
-        && 1.25 + 2.5 * y - 1.25 * z >= -1e-5) {
-        result[0] = 0.25 - x - 0.5 * y - 0.25 * z;
-        result[1] = 0.25 + x - 0.5 * y - 0.25 * z;
-        result[2] = 0.25 + 0.5 * y - 0.25 * z;
-        result[3] = result[2];
-        result[4] = z;
-    } else if (x - y >= -1e-5
-        && x + y >= -1e-5
-        && -0.25 + 0.5 * x + 1.25 * z >= -1e-5
-        && 1.25 - 2.5 * x - 1.25 * z >= -1e-5) {
-        result[0] = 0.25 - 0.5 * x - 0.25 * z;
-        result[1] = 0.25 + 0.5 * x - y - 0.25 * z;
-        result[2] = result[0];
-        result[3] = 0.25 + 0.5 * x + y - 0.25 * z;
-        result[4] = z;
-    } else if (-x + y >= -1e-5
-        && x + y >= -1e-5
-        && -0.25 + 0.5 * y + 1.25 * z >= -1e-5
-        && 1.25 - 2.5 * y - 1.25 * z >= -1e-5) {
-        result[0] = 0.25 - 0.5 * y - 0.25 * z;
-        result[1] = result[0];
-        result[2] = 0.25 - x + 0.5 * y - 0.25 * z;
-        result[3] = 0.25 + x + 0.5 * y - 0.25 * z;
-        result[4] = z;
-    } else {
-        // Fifth lateral cone; any remaining boundary roundoff belongs here.
-        result[0] = 0.25 - 0.5 * x - y - 0.25 * z;
-        result[1] = 0.25 + 0.5 * x - 0.25 * z;
-        result[2] = 0.25 - 0.5 * x + y - 0.25 * z;
-        result[3] = result[1];
-        result[4] = z;
-    }
-}
-
-void giInterpolationCells(vec3 p, out ivec3 cells[6], out float weights[6]) {
-    // u.cube_dims.w is CUBE_SIZE (8), so this runtime bound is the six slots.
-    // Keep it rolled: a literal bound here gets inlined and unrolled into every
-    // caller by the graphics driver.
-    for (int i = 0; i < int(u.cube_dims.w) - 2; i++) {
-        cells[i] = ivec3(0);
-        weights[i] = 0.0;
-    }
-    // giProbePosition(0) was moved back from 1.0 to 0.5 world units, so the
-    // normalized lattice origin moves by the same quarter coarse cell.
-    vec3 g = p / GI_SPACING + vec3(0.25);
+// Interpolation on the cubic probe lattice. A storage cell c is at
+// c * GI_SPACING + 0.5, so p / GI_SPACING - 0.25 is its normalized cell
+// coordinate. Every interior cell is an eight-node cube with ordinary
+// trilinear weights: nonnegative, summing to one, reproducing every probe
+// position exactly, and continuous across cells. Outside the y extent the
+// nearest layer is sampled bilinearly.
+void giInterpolationCells(vec3 p, out ivec3 cells[8], out float weights[8]) {
+    vec3 g = p / GI_SPACING - vec3(0.25);
     ivec3 dims = giDims();
-    if (g.y < 0.0 || g.y >= float(dims.y) + 0.5) {
-        return;
-    }
-
-    // Below the first / above the last layer, interpolate on that layer.
-    if (g.y < 0.5 || g.y >= float(dims.y) - 0.5) {
-        int layer = g.y < 0.5 ? 0 : dims.y - 1;
-        int parity = layer & 1;
-        float a = g.x - (0.5 + 0.5 * float(parity));
-        float b = g.z - (0.5 + 0.5 * float(parity));
-        int i = int(floor(a));
-        int k = int(floor(b));
-        float fu = a - float(i);
-        float fv = b - float(k);
-        cells[0] = ivec3(i, layer, k);
-        cells[1] = ivec3(i + 1, layer, k);
-        cells[2] = ivec3(i, layer, k + 1);
-        cells[3] = ivec3(i + 1, layer, k + 1);
-        weights[0] = (1.0 - fu) * (1.0 - fv);
-        weights[1] = fu * (1.0 - fv);
-        weights[2] = (1.0 - fu) * fv;
-        weights[3] = fu * fv;
-        return;
-    }
-
-    int j = int(floor(g.y - 0.5));
-    float t = g.y - (float(j) + 0.5);
-    int parity = j & 1;
-    float a = g.x - (0.5 + 0.5 * float(parity));
-    float b = g.z - (0.5 + 0.5 * float(parity));
-    int i = int(floor(a));
-    int k = int(floor(b));
-    float u = a - float(i);
-    float v = b - float(k);
-    int ai = int(floor(a + 0.5));
-    int bk = int(floor(b + 0.5));
-    float da = abs(a - float(ai));
-    float db = abs(b - float(bk));
-    float halfT = 0.5 * t;
-
-    // The four comparisons (da,db against t/2) select the Delaunay cell.
-    // At the upper layer choose the inverted pyramids outright; otherwise
-    // the measure-zero equality cases could select a collapsed cell and
-    // divide by (1-t). The tiny bias here is far below probe spacing.
-    bool upperPyramid = t >= 1.0 - 1e-6
-        || (da < halfT && db < halfT);
-    if (upperPyramid) {
-        float dx = a - float(ai);
-        float dz = b - float(bk);
-        // In the regular t<1 region the down-pyramid inequalities already
-        // keep these in [0,1]. The forced upper-layer branch can round a
-        // boundary coordinate a few ulps outside, so clamp explicitly to
-        // keep every kernel weight nonnegative.
-        float bu = clamp(0.5 + dx / t, 0.0, 1.0);
-        float bv = clamp(0.5 + dz / t, 0.0, 1.0);
-        cells[0] = ivec3(ai, j, bk);
-        weights[0] = 1.0 - t;
-        cells[1] = ivec3(ai - 1 + parity, j + 1, bk - 1 + parity);
-        cells[2] = ivec3(ai + parity, j + 1, bk - 1 + parity);
-        cells[3] = ivec3(ai - 1 + parity, j + 1, bk + parity);
-        cells[4] = ivec3(ai + parity, j + 1, bk + parity);
-        float pb[5];
-        giPyramidBarycentric(vec3(t * (bu - 0.5), t * (bv - 0.5), t), true, pb);
-        weights[0] = pb[4];
-        weights[1] = pb[0];
-        weights[2] = pb[1];
-        weights[3] = pb[2];
-        weights[4] = pb[3];
-    } else if (da >= halfT && db >= halfT) {
-        // Upward pyramid: lower square base, upper probe at its centre.
-        float inv = 1.0 / (1.0 - t);
-        float bu = (u - 0.5 * t) * inv;
-        float bv = (v - 0.5 * t) * inv;
-        float baseWeight = 1.0 - t;
-        cells[0] = ivec3(i, j, k);
-        cells[1] = ivec3(i + 1, j, k);
-        cells[2] = ivec3(i, j, k + 1);
-        cells[3] = ivec3(i + 1, j, k + 1);
-        cells[4] = ivec3(i + parity, j + 1, k + parity);
-        float pb[5];
-        giPyramidBarycentric(
-            vec3((1.0 - t) * (bu - 0.5), (1.0 - t) * (bv - 0.5), t),
-            false,
-            pb
-        );
-        weights[0] = pb[0];
-        weights[1] = pb[1];
-        weights[2] = pb[2];
-        weights[3] = pb[3];
-        weights[4] = pb[4];
-    } else if (da >= halfT) {
-        // Tetrahedron around a lower-layer x-aligned edge. Its opposite edge
-        // joins two upper probes flanking that edge in z.
-        float bu = (a - float(i) - 0.5 * t) / (1.0 - t);
-        float dz = b - float(bk);
-        float lowerWeight = 1.0 - t;
-        cells[0] = ivec3(i, j, bk);
-        cells[1] = ivec3(i + 1, j, bk);
-        cells[2] = ivec3(i + parity, j + 1, bk - 1 + parity);
-        cells[3] = ivec3(i + parity, j + 1, bk + parity);
-        weights[0] = lowerWeight * (1.0 - bu);
-        weights[1] = lowerWeight * bu;
-        weights[2] = halfT - dz;
-        weights[3] = halfT + dz;
-    } else if (db >= halfT) {
-        // Tetrahedron around a lower-layer z-aligned edge.
-        float bv = (b - float(k) - 0.5 * t) / (1.0 - t);
-        float dx = a - float(ai);
-        float lowerWeight = 1.0 - t;
-        cells[0] = ivec3(ai, j, k);
-        cells[1] = ivec3(ai, j, k + 1);
-        cells[2] = ivec3(ai - 1 + parity, j + 1, k + parity);
-        cells[3] = ivec3(ai + parity, j + 1, k + parity);
-        weights[0] = lowerWeight * (1.0 - bv);
-        weights[1] = lowerWeight * bv;
-        weights[2] = halfT - dx;
-        weights[3] = halfT + dx;
-    } else {
-        // The comparisons above are exhaustive. Keep a defensive fallback so
-        // an unexpected NaN or precision edge never reads uninitialised cells.
-        weights[0] = 0.0;
-    }
+    // The first and last probe layers take over beyond the y extent; x and z
+    // keep extending so out-of-range corners are skipped by the caller.
+    float gy = clamp(g.y, 0.0, float(dims.y - 1));
+    int i = int(floor(g.x));
+    int j = int(floor(gy));
+    int k = int(floor(g.z));
+    float fx = g.x - float(i);
+    float fy = gy - float(j);
+    float fz = g.z - float(k);
+    float wx0 = 1.0 - fx;
+    float wy0 = 1.0 - fy;
+    float wz0 = 1.0 - fz;
+    cells[0] = ivec3(i, j, k);
+    cells[1] = ivec3(i + 1, j, k);
+    cells[2] = ivec3(i, j + 1, k);
+    cells[3] = ivec3(i + 1, j + 1, k);
+    cells[4] = ivec3(i, j, k + 1);
+    cells[5] = ivec3(i + 1, j, k + 1);
+    cells[6] = ivec3(i, j + 1, k + 1);
+    cells[7] = ivec3(i + 1, j + 1, k + 1);
+    weights[0] = wx0 * wy0 * wz0;
+    weights[1] = fx * wy0 * wz0;
+    weights[2] = wx0 * fy * wz0;
+    weights[3] = fx * fy * wz0;
+    weights[4] = wx0 * wy0 * fz;
+    weights[5] = fx * wy0 * fz;
+    weights[6] = wx0 * fy * fz;
+    weights[7] = fx * fy * fz;
 }
 
-// Last-resort coverage for the staggered half grid. Sparse Delaunay cells can
+// Last-resort coverage for the cubic half grid. Sparse interpolation cells can
 // have every contributing probe inside solid geometry. That is a coverage hole
 // in the probe lattice, not a zero-irradiance sample: flat display ambient in
 // that hole produced hard wall-sized triangles in final shading. Prefer axial
@@ -1407,8 +1222,7 @@ bool giNearestValidProbe(vec3 p, out ivec3 bestCell) {
         return true;
     }
     // Then all remaining neighbors, closest first by their actual lattice
-    // positions. On the staggered lattice vertical neighbors may precede
-    // horizontal diagonals; on the regular lattice this follows its distances.
+    // positions.
     bestDist2 = 1e30;
     found = false;
     // Runtime-opaque bounds keep the driver from unrolling this 3x3x3 search
@@ -1467,8 +1281,8 @@ vec3 giProbeRadiance(ivec3 cell, vec3 n) {
 vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) {
     ivec3 dims = giDims();
     vec3 surfacePoint = p - n * 0.75;
-    ivec3 probeCells[6];
-    float kernels[6];
+    ivec3 probeCells[8];
+    float kernels[8];
     giInterpolationCells(p, probeCells, kernels);
     bool surfelInterpolation = useSurfel
         && (TRACE_TYPE == 1 || TRACE_TYPE == 3);
@@ -1498,11 +1312,11 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     float baseWeightSum = 0.0;
     bool surfelFallback = false;
 
-    // The pyramid/tetrahedron interpolation kernel is combined with the
+    // The trilinear interpolation kernel is combined with the
     // probe's facing of the surface, inverse-square proximity, and its
     // depth-moment visibility.
     for (int pass = 0; pass < 2; pass++) {
-    for (int ci = 0; ci < int(u.cube_dims.w) - 2; ci++) {
+    for (int ci = 0; ci < int(u.cube_dims.w); ci++) {
         ivec3 cell = probeCells[ci];
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
             continue;
@@ -1681,7 +1495,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     if (useVisibility && useSurfel && giSurfelGateActive && wsum <= 1e-20) {
         // A known surfel with every wanted probe denied is more likely a
         // sparse-lookup miss than a pitch-black surface. Fall back directly
-        // to the pure barycentric reconstruction without any moment lookup.
+        // to the pure trilinear reconstruction without any moment lookup.
         c0 = vec3(0.0); c1 = vec3(0.0); c2 = vec3(0.0);
         c3 = vec3(0.0); c4 = vec3(0.0); c5 = vec3(0.0);
         c6 = vec3(0.0); c7 = vec3(0.0); c8 = vec3(0.0);
