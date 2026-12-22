@@ -14,17 +14,19 @@ const float LINK_DEBUG_RADIUS = 4.0;
 
 bool surfelCubeTouchesProbe(vec3 center, ivec3 probeCell, vec3 probePos) {
     float halfSize = GI_SURFEL_CELL * 0.5;
-    // A cubic-lattice probe is a corner of the eight trilinear cells around
-    // it. Their union is an axis-aligned box reaching one probe spacing from
-    // the probe. Outside the y extent the first/last layer is extended.
-    float yMin = probeCell.y == 0
-        ? -1e30 : probePos.y - GI_SPACING;
-    float yMax = probeCell.y == giDims().y - 1
-        ? 1e30 : probePos.y + GI_SPACING;
+    // A corner probe belongs to the eight surrounding coarse cubes; a middle
+    // probe belongs only to its one cube. Outside the y extent the corner
+    // lattice's first/last layer is extended.
+    bool corner = (probeCell.z & 1) == 0;
+    float reach = corner ? GI_SPACING : 1.0;
+    float yMin = corner && probeCell.y == 0
+        ? -1e30 : probePos.y - reach;
+    float yMax = corner && probeCell.y == giCoarseDims().y - 1
+        ? 1e30 : probePos.y + reach;
     if (center.y + halfSize <= yMin || center.y - halfSize >= yMax) {
         return false;
     }
-    float reach = GI_SPACING + halfSize;
+    reach += halfSize;
     return abs(center.x - probePos.x) < reach
         && abs(center.z - probePos.z) < reach;
 }
@@ -42,8 +44,8 @@ void main() {
 
     ivec3 probeCell = ivec3(
         int(key.y & 63u),
-        int((key.y >> 12u) & 31u),
-        int((key.y >> 6u) & 63u)
+        int((key.y >> 13u) & 31u),
+        int((key.y >> 6u) & 127u)
     );
     vec3 probePos = giProbePosition(probeCell);
     if (distance(probePos, u.camera_pos.xyz) > LINK_DEBUG_RADIUS) {

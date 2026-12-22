@@ -130,15 +130,15 @@ vec3 sampleGiS0(vec3 p) {
         return texture(u_path_gi, pathUV).rgb;
     }
     ivec3 dims = giDims();
-    ivec3 probeCells[8];
-    float kernels[8];
+    ivec3 probeCells[5];
+    float kernels[5];
     giInterpolationCells(p, probeCells, kernels);
 
     vec3 a0 = vec3(0.0);
     float wsum = 0.0;
     float fallbackW = -1.0;
     vec3 fallbackA0 = vec3(0.0);
-    for (int ci = 0; ci < int(u.cube_dims.w); ci++) {
+    for (int ci = 0; ci < giInterpolationCount(); ci++) {
         float w = kernels[ci];
         if (w <= 0.0) {
             continue;

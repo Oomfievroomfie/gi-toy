@@ -9,9 +9,9 @@
 //!    BC1 normals).
 //! 3. GI compute shaders trace rays through those impostors (DDA inside the
 //!    origin cube) and accumulate L1 spherical-harmonic incident radiance in
-//!    a 128x48x128 probe field using ping-pong history blending.
+//!    a body-centered probe lattice using ping-pong history blending.
 //! 4. The final graphics pass ray-traces sun shadows through the same data
-//!    and shades terrain with direct sun + trilinearly interpolated GI.
+//!    and shades terrain with direct sun + pyramid-interpolated GI.
 
 use ash::khr;
 use ash::vk;
@@ -42,14 +42,15 @@ pub const DEFAULT_EYE: [f32; 3] = [20.0, 42.0, 106.0];
 pub const DEFAULT_YAW: f32 = -0.88;
 pub const DEFAULT_PITCH: f32 = -0.33;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
-/// GI probe grid: half resolution in each axis, two world units per probe.
+/// GI coarse-cell lattice: two world units per corner spacing, doubled along
+/// z in storage to interleave each cell's corner and middle probes.
 const GI_WX: i32 = WX / 2;
 const GI_WY: i32 = WY / 2;
 const GI_WZ: i32 = WZ / 2;
-/// Directional visibility moments per probe. 16x8 exists EXCLUSIVELY for the
-/// low-density half-grid experiment (GI_WX/GI_WY/GI_WZ below). Do not reuse it
-/// for the full-density grid, which stays at 8x4. This is four times the
-/// half-grid's previous texel count; each hemisphere is an 8x8 square.
+const GI_STORAGE_WZ: i32 = GI_WZ * 2;
+/// Directional visibility moments per probe. The doubled probe lattice keeps
+/// each probe's equirectangular visibility map at 16x8: each hemisphere is an
+/// 8x8 square.
 const GI_VIS_W: i32 = 16;
 const GI_VIS_H: i32 = 8;
 /// Fixed-size sparse probe-to-surfel visibility hash table. Each slot stores
@@ -3535,7 +3536,7 @@ unsafe fn create_gi_resources(
     let extent = vk::Extent3D {
         width: GI_WX as u32,
         height: GI_WY as u32,
-        depth: GI_WZ as u32,
+        depth: GI_STORAGE_WZ as u32,
     };
     for set in 0..2 {
         for i in 0..8 {
@@ -3566,7 +3567,7 @@ unsafe fn create_gi_resources(
     let moment_extent = vk::Extent3D {
         width: (GI_WX * GI_VIS_W) as u32,
         height: (GI_WY * GI_VIS_H) as u32,
-        depth: GI_WZ as u32,
+        depth: GI_STORAGE_WZ as u32,
     };
     let mut moments = [GI_EMPTY; 2];
     for set in 0..2 {
@@ -5293,18 +5294,18 @@ unsafe fn create_render_assets(
         path.reflection_fog_view,
         path.fog_view,
     );
-    let gi_mib = (2.0 * 8.0 * GI_WX as f64 * GI_WY as f64 * GI_WZ as f64 * 8.0) / (1024.0 * 1024.0);
+    let gi_mib = (2.0 * 8.0 * GI_WX as f64 * GI_WY as f64 * GI_STORAGE_WZ as f64 * 8.0) / (1024.0 * 1024.0);
     let vis_mib = (2.0
         * GI_VIS_W as f64
         * GI_VIS_H as f64
         * GI_WX as f64
         * GI_WY as f64
-        * GI_WZ as f64
+        * GI_STORAGE_WZ as f64
         * 4.0)
         / (1024.0 * 1024.0);
     println!(
         "GI: {} probes per L2 SH image, 2 ping-pong history sets (8 packed images each, {:.1} MiB), {}x{} equirectangular visibility moments ({:.1} MiB), {} slices per staged frame, view-direction rays per probe per update",
-        GI_WX * GI_WY * GI_WZ,
+        GI_WX * GI_WY * GI_STORAGE_WZ,
         gi_mib,
         GI_VIS_W,
         GI_VIS_H,
@@ -5824,7 +5825,7 @@ pub struct Renderer {
     /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
     /// Probe interpolation mode: pure Chebyshev, surfel gating, normals, or
-    /// unweighted trilinear probe interpolation.
+    /// unweighted five-node square-pyramid probe interpolation.
     gi_mode: GiInterpolationMode,
     /// Off, probe spheres, or probe spheres plus surfel-link lines.
     probe_debug_mode: ProbeDebugMode,
@@ -6668,7 +6669,7 @@ impl Renderer {
                     cb,
                     (GI_WX as u32).div_ceil(4),
                     (GI_WY as u32).div_ceil(4),
-                    (GI_WZ as u32).div_ceil(4),
+                    (GI_STORAGE_WZ as u32).div_ceil(4),
                 );
                 barrier_memory(
                     dev,
@@ -6699,7 +6700,7 @@ impl Renderer {
                 cb,
                 (GI_WX as u32).div_ceil(4),
                 (GI_WY as u32).div_ceil(4),
-                (GI_WZ as u32).div_ceil(4),
+                (GI_STORAGE_WZ as u32).div_ceil(4),
             );
             barrier_memory(
                 dev,
@@ -6745,7 +6746,7 @@ impl Renderer {
             cb,
             (GI_WX as u32).div_ceil(4),
             (GI_WY as u32).div_ceil(4),
-            (GI_SLICES_PER_FRAME as u32).div_ceil(4),
+            ((GI_SLICES_PER_FRAME * 2) as u32).div_ceil(4),
         );
         barrier_memory(
             dev,
@@ -7312,7 +7313,7 @@ impl Renderer {
                 dev.cmd_draw(
                     cb,
                     PROBE_SPHERE_VERTEX_COUNT,
-                    (GI_WX * GI_WY * GI_WZ) as u32,
+                    (GI_WX * GI_WY * GI_STORAGE_WZ) as u32,
                     0,
                     0,
                 );

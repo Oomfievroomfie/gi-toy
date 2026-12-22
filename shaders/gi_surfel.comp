@@ -47,6 +47,11 @@ void main() {
     if (any(greaterThanEqual(c, giDims()))) {
         return;
     }
+    // No middle probe is stored outside the complete 2x2x2 corner cubes.
+    if ((c.z & 1) != 0
+        && any(greaterThanEqual(giProbeCoarse(c), giCoarseDims() - 1))) {
+        return;
+    }
     int traceType = TRACE_TYPE;
     if ((traceType != 1 && traceType != 3) || u.surfel_params.x <= 0.5) {
         return;

@@ -142,7 +142,7 @@ void fillInvalidProbe(ivec3 c, vec3 probePos, Hit classifyHit) {
         return;
     }
     ivec3 source;
-    if (!giNearestValidProbe(probePos, source)) {
+    if (!giNearestValidProbe(probePos, c, source)) {
         return;
     }
     // Also keep a valid neighbor on the opposite side of the exit surface.
@@ -155,31 +155,41 @@ void fillInvalidProbe(ivec3 c, vec3 probePos, Hit classifyHit) {
     ivec3 alternate = ivec3(0);
     bool hasAlternate = false;
     if (primarySide > 1e-4) {
+        ivec3 coarseDims = giCoarseDims();
+        ivec3 center = giProbeCoarse(c);
         int search = int(u.cube_dims.w) - 6;
         float alternateDist2 = 1e30;
         for (int dy = 1 - search; dy < search; dy++) {
             for (int dz = 1 - search; dz < search; dz++) {
                 for (int dx = 1 - search; dx < search; dx++) {
-                    if (dx == 0 && dy == 0 && dz == 0) {
+                    ivec3 coarse = center + ivec3(dx, dy, dz);
+                    if (any(lessThan(coarse, ivec3(0)))
+                        || any(greaterThanEqual(coarse, coarseDims))) {
                         continue;
                     }
-                    ivec3 cell = c + ivec3(dx, dy, dz);
-                    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, giDims()))) {
-                        continue;
-                    }
-                    if (imageLoad(gi0, cell).a <= 0.0) {
-                        continue;
-                    }
-                    vec3 cellPos = giProbePosition(cell);
-                    if (dot(cellPos - classifyHit.pos, classifyHit.normal) > 0.0) {
-                        continue;
-                    }
-                    vec3 delta = cellPos - probePos;
-                    float dist2 = dot(delta, delta);
-                    if (dist2 < alternateDist2) {
-                        alternateDist2 = dist2;
-                        alternate = cell;
-                        hasAlternate = true;
+                    for (int kind = 0; kind < 2; kind++) {
+                        if (kind == 1
+                            && any(greaterThanEqual(coarse, coarseDims - 1))) {
+                            continue;
+                        }
+                        ivec3 cell = giProbeStorage(coarse, kind);
+                        if (all(equal(cell, c))) {
+                            continue;
+                        }
+                        if (imageLoad(gi0, cell).a <= 0.0) {
+                            continue;
+                        }
+                        vec3 cellPos = giProbePosition(cell);
+                        if (dot(cellPos - classifyHit.pos, classifyHit.normal) > 0.0) {
+                            continue;
+                        }
+                        vec3 delta = cellPos - probePos;
+                        float dist2 = dot(delta, delta);
+                        if (dist2 < alternateDist2) {
+                            alternateDist2 = dist2;
+                            alternate = cell;
+                            hasAlternate = true;
+                        }
                     }
                 }
             }
@@ -194,26 +204,22 @@ void fillInvalidProbe(ivec3 c, vec3 probePos, Hit classifyHit) {
     imageStore(dst2, c, imageLoad(gi2, source));
     imageStore(dst3, c, imageLoad(gi3, source));
     imageStore(dst4, c, imageLoad(gi4, source));
-    // Pack the source probe's pointer into the otherwise unused alpha channel
-    // of gi5 (the L2 yz band). A filled vertex keeps its neighbour's radiance,
-    // but its visibility lookup must use the probe position where the borrowed
-    // depth moments were actually measured.
-    ivec3 sourceOffset = source - c;
-    int primaryCode = 1 + (
-        (sourceOffset.x + 1)
-        + 3 * (sourceOffset.y + 1)
-        + 9 * (sourceOffset.z + 1)
-    );
+    // Pack the primary source pointer and the low part of the alternate
+    // source pointer into the otherwise unused alpha channel of gi5 (the L2
+    // yz band); gi7.a bit 10 carries the alternate pointer's high bit. A
+    // filled probe keeps its neighbour's radiance, but its visibility lookup
+    // must use the probe position where the borrowed depth moments were
+    // actually measured.
+    int primaryCode = giSourceCode(c, source);
     int altCode = 0;
     if (hasAlternate) {
-        ivec3 alternateOffset = alternate - c;
-        altCode = 1 + (
-            (alternateOffset.x + 1)
-            + 3 * (alternateOffset.y + 1)
-            + 9 * (alternateOffset.z + 1)
-        );
+        altCode = giSourceCode(c, alternate);
     }
-    float packedCode = float(primaryCode + 27 * altCode);
+    int altLow = altCode % GI_ALT_LOW_COUNT;
+    int altHigh = altCode / GI_ALT_LOW_COUNT;
+    float packedCode = float(
+        1 + (primaryCode - 1) + GI_SOURCE_CODE_COUNT * altLow
+    );
     imageStore(dst5, c, vec4(imageLoad(gi5, source).rgb, packedCode));
     vec3 planeNormal = normalize(classifyHit.normal);
     vec2 quantized = clamp(
@@ -226,7 +232,7 @@ void fillInvalidProbe(ivec3 c, vec3 probePos, Hit classifyHit) {
     g6.a = classifyHit.t;
     imageStore(dst6, c, g6);
     vec4 g7 = imageLoad(gi7, source);
-    g7.a = planeCode;
+    g7.a = planeCode + 1024.0 * float(altHigh);
     imageStore(dst7, c, g7);
     for (int vy = 0; vy < GI_VIS_H; vy++) {
         for (int vx = 0; vx < GI_VIS_W; vx++) {
@@ -240,9 +246,18 @@ void fillInvalidProbe(ivec3 c, vec3 probePos, Hit classifyHit) {
 
 void main() {
     ivec3 c = ivec3(gl_GlobalInvocationID);
-    c.z += pc.range.x;
+    // pc.range is in coarse z slices. Each coarse slice contains both the
+    // corner and middle probe layers, so the storage z span is doubled.
+    int firstLayer = pc.range.x * 2;
+    c.z += firstLayer;
     ivec3 dims = giDims();
-    if (c.z >= pc.range.x + pc.range.y || any(greaterThanEqual(c, dims))) {
+    if (c.z < firstLayer || c.z >= firstLayer + pc.range.y * 2
+        || any(greaterThanEqual(c, dims))) {
+        return;
+    }
+    // A middle probe only exists where a complete 2x2x2 corner cube exists.
+    if ((c.z & 1) != 0
+        && any(greaterThanEqual(giProbeCoarse(c), giCoarseDims() - 1))) {
         return;
     }
     int traceType = TRACE_TYPE;
@@ -282,7 +297,7 @@ void main() {
     vec3 c6 = vec3(0.0);
     vec3 c7 = vec3(0.0);
     vec3 c8 = vec3(0.0);
-    // Sized from the half-grid-only 16x8 visibility layout in common.glsl.
+    // Sized from the 16x8 visibility layout in common.glsl.
     float visDepthSum[GI_VIS_W * GI_VIS_H];
     float visDepth2Sum[GI_VIS_W * GI_VIS_H];
     float visWeight[GI_VIS_W * GI_VIS_H];

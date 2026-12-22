@@ -101,11 +101,30 @@ layout(std140, set = 0, binding = UBO_BINDING) uniform SceneBlock {
 };
 
 const float GI_SPACING = 2.0;
-ivec3 giDims() { return ivec3(u.dims.xyz) >> 1; }
+// Two interpenetrating sublattices share the same coarse cell coordinates:
+// z&1 == 0 is a cubic corner at 2*c + 0.5, while z&1 == 1 is the center of
+// that 2x2x2 corner cube at 2*c + 1.5. The doubled storage depth interleaves
+// both probes so one coarse z-slice still covers a contiguous storage range.
+ivec3 giDims() {
+    return ivec3(u.dims.x >> 1, u.dims.y >> 1, u.dims.z);
+}
+ivec3 giCoarseDims() { return ivec3(u.dims.xyz) >> 1; }
+ivec3 giProbeCoarse(ivec3 cell) {
+    return ivec3(cell.x, cell.y, cell.z >> 1);
+}
+ivec3 giProbeStorage(ivec3 coarse, int kind) {
+    return ivec3(coarse.x, coarse.y, coarse.z * 2 + kind);
+}
 // A probe position is always derived from its storage cell so updating,
 // visibility, and interpolation cannot disagree about the lattice geometry.
 vec3 giProbePosition(ivec3 cell) {
-    return vec3(cell) * GI_SPACING + vec3(0.5);
+    float kind = float(cell.z & 1);
+    float baseZ = float(cell.z >> 1);
+    return vec3(
+        float(cell.x) * GI_SPACING + kind + 0.5,
+        float(cell.y) * GI_SPACING + kind + 0.5,
+        baseZ * GI_SPACING + kind + 0.5
+    );
 }
 
 int activeViewCount() {
@@ -187,8 +206,7 @@ layout(set = 0, binding = SH7_BINDING, rgba16f) uniform image3D gi7;
 
 // Per-probe directional visibility moments on a 16x8 equirectangular map:
 // longitude wraps at the left/right edge, latitude is clamped at the poles.
-// This 16x8 resolution exists EXCLUSIVELY for the low-density half grid;
-// never use it with the full-density grid, which stays at 8x4.
+// Every corner and middle probe in the doubled lattice has one of these maps.
 const int GI_VIS_W = 16;
 const int GI_VIS_H = 8;
 layout(set = 0, binding = GI_VIS_BINDING, rg16f) uniform image3D giVis;
@@ -243,22 +261,43 @@ float giChebyshevVisibility(vec2 moments, float dist) {
     return cheb * cheb;
 }
 
-ivec3 giSourceOffset(int code) {
+ivec3 giSourceCoarseOffset(int code) {
     return ivec3(code % 3 - 1, (code / 3) % 3 - 1, code / 9 - 1);
 }
 
+const int GI_SOURCE_CODE_COUNT = 54; // 27 coarse offsets x two probe kinds
+// Primary+alternate source codes are packed into two half-float alpha values.
+// 54 * 37 = 1998 stays exact; bit 10 of gi7.a carries the alternate high bit.
+const int GI_ALT_LOW_COUNT = 37;
+
+// A source pointer is a coarse-cell offset plus a destination probe kind.
+// Primary codes 1..27 name coarse corners 1..27, and codes 28..54 name the
+// corresponding middle probes. This stays within [(-1,-1,-1), (1,1,1)] in
+// coarse coordinates while addressing both probe sublattices.
+ivec3 giSourceCell(ivec3 destination, int sourceCode) {
+    int option = sourceCode - 1;
+    ivec3 coarse = giProbeCoarse(destination)
+        + giSourceCoarseOffset(option % 27);
+    return giProbeStorage(coarse, option / 27);
+}
+
+int giSourceCode(ivec3 destination, ivec3 source) {
+    ivec3 offset = giProbeCoarse(source) - giProbeCoarse(destination);
+    int code = (offset.x + 1) + 3 * (offset.y + 1) + 9 * (offset.z + 1);
+    return 1 + code + 27 * (source.z & 1);
+}
+
 // Filled vertices carry the relative pointer to the valid probe whose
-// radiance and depth moments they borrowed in gi5.a. The primary code is
-// one-based so zero remains the "not filled" marker; an alternate code is
-// packed above it for the valid probe on the other side of the solid.
+// radiance and depth moments they borrowed in gi5.a. The primary code and
+// the low part of the alternate code are packed there; bit 10 of gi7.a holds
+// the alternate code's remaining bit. Values stay exact in RGBA16F.
 ivec3 giVisibilitySourceCell(ivec3 cell) {
-    ivec3 momentCell = cell;
     int packed = int(imageLoad(gi5, cell).a + 0.5);
     if (packed > 0) {
-        int primaryCode = (packed - 1) % 27;
-        momentCell += giSourceOffset(primaryCode);
+        int primaryCode = ((packed - 1) % GI_SOURCE_CODE_COUNT) + 1;
+        return giSourceCell(cell, primaryCode);
     }
-    return momentCell;
+    return cell;
 }
 
 float giProbeVisibility(ivec3 cell, vec3 point) {
@@ -350,7 +389,7 @@ float giProbeNormalAgreement(ivec3 cell, vec3 point, vec3 normal) {
 // (surfel cell, normal face, probe cell) keys only while surfel interpolation
 // is active. Final shading can then recognise a probe that really saw this
 // surfel and undo the Chebyshev false occlusion from coarse angular bins.
-// Unknown surfels fall back to pure trilinear weights. A known surfel is
+// Unknown surfels fall back to pure five-node pyramid weights. A known surfel is
 // gated to the probes whose rays actually reached it. Moving/dynamic objects
 // bypass the static index explicitly with sampleGiBounce(..., false).
 const int GI_SURFEL_TABLE_SIZE = 1 << 23;
@@ -387,8 +426,9 @@ uvec2 giSurfelKey(vec3 point, vec3 normal, ivec3 probeCell) {
         | (uint(normalCode) << 24);
     // The first word doubles as the empty-slot sentinel.
     surfel += 1u;
+    // x: 6 bits, z: 7 bits (both sublattices), y: 5 bits.
     uint probe = uint(probeCell.x) | (uint(probeCell.z) << 6)
-        | (uint(probeCell.y) << 12);
+        | (uint(probeCell.y) << 13);
     return uvec2(surfel, probe);
 }
 
@@ -412,7 +452,7 @@ void giSurfelInsert(vec3 point, vec3 normal, ivec3 probeCell) {
     uvec2 key = giSurfelKey(point, normal, probeCell);
     giSurfelInsertKey(key);
     // A surfel-level marker distinguishes "known surfel, probe not allowed"
-    // from "no information about this surfel", which uses trilinear fallback.
+    // from "no information about this surfel", which uses pyramid fallback.
     giSurfelInsertKey(uvec2(key.x, 0xFFFFFFFFu));
 }
 
@@ -1145,116 +1185,108 @@ bool traceScene(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 }
 
 // ---------------------------------------------------------------------------
-// Interpolation on the cubic probe lattice. A storage cell c is at
-// c * GI_SPACING + 0.5, so p / GI_SPACING - 0.25 is its normalized cell
-// coordinate. Every interior cell is an eight-node cube with ordinary
-// trilinear weights: nonnegative, summing to one, reproducing every probe
-// position exactly, and continuous across cells. Outside the y extent the
-// nearest layer is sampled bilinearly.
-void giInterpolationCells(vec3 p, out ivec3 cells[8], out float weights[8]) {
+// Interpolation on the body-centered probe lattice. The coarse corners of
+// each 2x2x2-probe cube and its middle probe form six square pyramids, one
+// rooted at each cube face. Select the nearest face, then use that pyramid's
+// five-node barycentric weights: linear from apex to face and bilinear over
+// the four face corners. Weights are nonnegative, sum to one, reproduce all
+// five probe positions, and are continuous across pyramid and cube boundaries.
+void giInterpolationCells(vec3 p, out ivec3 cells[5], out float weights[5]) {
     vec3 g = p / GI_SPACING - vec3(0.25);
-    ivec3 dims = giDims();
-    // The first and last probe layers take over beyond the y extent; x and z
-    // keep extending so out-of-range corners are skipped by the caller.
-    float gy = clamp(g.y, 0.0, float(dims.y - 1));
-    int i = int(floor(g.x));
-    int j = int(floor(gy));
-    int k = int(floor(g.z));
-    float fx = g.x - float(i);
-    float fy = gy - float(j);
-    float fz = g.z - float(k);
-    float wx0 = 1.0 - fx;
-    float wy0 = 1.0 - fy;
-    float wz0 = 1.0 - fz;
-    cells[0] = ivec3(i, j, k);
-    cells[1] = ivec3(i + 1, j, k);
-    cells[2] = ivec3(i, j + 1, k);
-    cells[3] = ivec3(i + 1, j + 1, k);
-    cells[4] = ivec3(i, j, k + 1);
-    cells[5] = ivec3(i + 1, j, k + 1);
-    cells[6] = ivec3(i, j + 1, k + 1);
-    cells[7] = ivec3(i + 1, j + 1, k + 1);
-    weights[0] = wx0 * wy0 * wz0;
-    weights[1] = fx * wy0 * wz0;
-    weights[2] = wx0 * fy * wz0;
-    weights[3] = fx * fy * wz0;
-    weights[4] = wx0 * wy0 * fz;
-    weights[5] = fx * wy0 * fz;
-    weights[6] = wx0 * fy * fz;
-    weights[7] = fx * fy * fz;
+    ivec3 coarseDims = giCoarseDims();
+    g = clamp(g, vec3(0.0), vec3(coarseDims - 1));
+    ivec3 base = min(ivec3(floor(g)), coarseDims - 2);
+    vec3 f = g - vec3(base);
+    vec3 d0 = f;
+    vec3 d1 = 1.0 - f;
+
+    // Choose the nearest oriented cube face: +X,-X,+Y,-Y,+Z,-Z.
+    int axis = 0;
+    int face = 0;
+    float d = d0.x;
+    if (d1.x < d) { d = d1.x; face = 1; }
+    if (d0.y < d) { d = d0.y; face = 0; axis = 1; }
+    if (d1.y < d) { d = d1.y; face = 1; axis = 1; }
+    if (d0.z < d) { d = d0.z; face = 0; axis = 2; }
+    if (d1.z < d) { d = d1.z; face = 1; axis = 2; }
+
+    // u=1 at the face and u=0 at the middle probe. Project the sample onto
+    // the face along the apex ray; u*cornerWeight gives the four corner
+    // shares, and 1-u gives the apex share.
+    float u = clamp(1.0 - 2.0 * d, 0.0, 1.0);
+    float invU = u > 1e-6 ? 1.0 / u : 0.0;
+    int a1 = (axis + 1) % 3;
+    int a2 = (axis + 2) % 3;
+    float b1 = clamp(0.5 + (f[a1] - 0.5) * invU, 0.0, 1.0);
+    float b2 = clamp(0.5 + (f[a2] - 0.5) * invU, 0.0, 1.0);
+
+    ivec3 corner = base;
+    corner[axis] += face;
+    ivec3 step1 = ivec3(0);
+    ivec3 step2 = ivec3(0);
+    step1[a1] = 1;
+    step2[a2] = 1;
+    cells[0] = giProbeStorage(corner, 0);
+    cells[1] = giProbeStorage(corner + step1, 0);
+    cells[2] = giProbeStorage(corner + step2, 0);
+    cells[3] = giProbeStorage(corner + step1 + step2, 0);
+    cells[4] = giProbeStorage(base, 1);
+
+    weights[0] = u * (1.0 - b1) * (1.0 - b2);
+    weights[1] = u * b1 * (1.0 - b2);
+    weights[2] = u * (1.0 - b1) * b2;
+    weights[3] = u * b1 * b2;
+    weights[4] = 1.0 - u;
 }
 
-// Last-resort coverage for the cubic half grid. Sparse interpolation cells can
-// have every contributing probe inside solid geometry. That is a coverage hole
-// in the probe lattice, not a zero-irradiance sample: flat display ambient in
-// that hole produced hard wall-sized triangles in final shading. Prefer axial
-// horizontal neighbors, then take the closest remaining valid probe within
-// two coarse lattice cells in every axis, using actual lattice positions.
-bool giNearestValidProbe(vec3 p, out ivec3 bestCell) {
-    vec3 g = p / GI_SPACING + vec3(0.25);
-    ivec3 center = ivec3(floor(g));
-    ivec3 dims = giDims();
-    // Axially adjacent horizontal neighbors come first. They are the least
-    // likely to cross a trunk, wall, floor, or canopy boundary.
-    const ivec3 axial[4] = ivec3[4](
-        ivec3(1, 0, 0), ivec3(-1, 0, 0),
-        ivec3(0, 0, 1), ivec3(0, 0, -1)
-    );
+// Runtime-opaque five-node loop bound. The cube-size uniform is always eight;
+// subtracting three keeps the driver from unrolling the interpolation loop.
+int giInterpolationCount() { return int(u.cube_dims.w) - 3; }
+
+// Last-resort coverage for the body-centered lattice. Sparse interpolation
+// cells can have every contributing probe inside solid geometry. That is a
+// coverage hole in the probe lattice, not a zero-irradiance sample. Pick the
+// closest valid probe among both sublattices of the surrounding 3x3x3 coarse
+// cell neighborhood, using actual lattice positions.
+bool giNearestValidProbe(vec3 p, ivec3 around, out ivec3 bestCell) {
+    ivec3 coarseDims = giCoarseDims();
+    ivec3 center = giProbeCoarse(around);
     float bestDist2 = 1e30;
     bool found = false;
-    for (int n = 0; n < 4; n++) {
-        ivec3 cell = center + axial[n];
-        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
-            continue;
-        }
-        if (imageLoad(gi0, cell).a <= 0.0) {
-            continue;
-        }
-        vec3 delta = giProbePosition(cell) - p;
-        float dist2 = dot(delta, delta);
-        if (dist2 < bestDist2) {
-            bestDist2 = dist2;
-            bestCell = cell;
-            found = true;
-        }
-    }
-    if (found) {
-        return true;
-    }
-    // Then all remaining neighbors, closest first by their actual lattice
-    // positions.
-    bestDist2 = 1e30;
-    found = false;
-    // Runtime-opaque bounds keep the driver from unrolling this 3x3x3 search
-    // into every shader that calls giNearestValidProbe.
+    // Runtime-opaque bounds keep the driver from unrolling this search.
     int search = int(u.cube_dims.w) - 6; // 2: visits -1..1
     for (int dy = 1 - search; dy < search; dy++) {
         for (int dz = 1 - search; dz < search; dz++) {
             for (int dx = 1 - search; dx < search; dx++) {
-                if (dx == 0 && dy == 0 && dz == 0) {
+                ivec3 coarse = center + ivec3(dx, dy, dz);
+                if (any(lessThan(coarse, ivec3(0)))
+                    || any(greaterThanEqual(coarse, coarseDims))) {
                     continue;
                 }
-                ivec3 cell = center + ivec3(dx, dy, dz);
-                if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
-                    continue;
-                }
-                if (imageLoad(gi0, cell).a <= 0.0) {
-                    continue;
-                }
-                vec3 delta = giProbePosition(cell) - p;
-                float dist2 = dot(delta, delta);
-                if (dist2 < bestDist2) {
-                    bestDist2 = dist2;
-                    bestCell = cell;
-                    found = true;
+                for (int kind = 0; kind < 2; kind++) {
+                    if (kind == 1
+                        && any(greaterThanEqual(coarse, coarseDims - 1))) {
+                        continue;
+                    }
+                    ivec3 cell = giProbeStorage(coarse, kind);
+                    if (all(equal(cell, around))) {
+                        continue;
+                    }
+                    if (imageLoad(gi0, cell).a <= 0.0) {
+                        continue;
+                    }
+                    vec3 delta = giProbePosition(cell) - p;
+                    float dist2 = dot(delta, delta);
+                    if (dist2 < bestDist2) {
+                        bestDist2 = dist2;
+                        bestCell = cell;
+                        found = true;
+                    }
                 }
             }
         }
     }
-    if (found) {
-        return true;
-    }
-    return false;
+    return found;
 }
 
 vec3 giProbeRadiance(ivec3 cell, vec3 n) {
@@ -1281,8 +1313,8 @@ vec3 giProbeRadiance(ivec3 cell, vec3 n) {
 vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) {
     ivec3 dims = giDims();
     vec3 surfacePoint = p - n * 0.75;
-    ivec3 probeCells[8];
-    float kernels[8];
+    ivec3 probeCells[5];
+    float kernels[5];
     giInterpolationCells(p, probeCells, kernels);
     bool surfelInterpolation = useSurfel
         && (TRACE_TYPE == 1 || TRACE_TYPE == 3);
@@ -1312,11 +1344,10 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     float baseWeightSum = 0.0;
     bool surfelFallback = false;
 
-    // The trilinear interpolation kernel is combined with the
-    // probe's facing of the surface, inverse-square proximity, and its
-    // depth-moment visibility.
+    // The five-node pyramid kernel is combined with the probe's facing of
+    // the surface and its depth-moment visibility.
     for (int pass = 0; pass < 2; pass++) {
-    for (int ci = 0; ci < int(u.cube_dims.w); ci++) {
+    for (int ci = 0; ci < giInterpolationCount(); ci++) {
         ivec3 cell = probeCells[ci];
         if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
             continue;
@@ -1336,11 +1367,14 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
                 (TRACE_TYPE == 1 || TRACE_TYPE == 3)
                 && imageLoad(gi5, cell).a > 0.5
             ) {
-                int packed = int(imageLoad(gi5, cell).a + 0.5);
-                int altCode = (packed - 1) / 27;
+                int packedValue = int(imageLoad(gi5, cell).a + 0.5) - 1;
+                int primaryCode = (packedValue % GI_SOURCE_CODE_COUNT) + 1;
+                int packedPlane = int(imageLoad(gi7, cell).a + 0.5);
+                int altCode = packedValue / GI_SOURCE_CODE_COUNT
+                    + GI_ALT_LOW_COUNT * (packedPlane >> 10);
                 if (altCode > 0) {
                     float hitT = imageLoad(gi6, cell).a;
-                    int q = int(imageLoad(gi7, cell).a + 0.5);
+                    int q = packedPlane & 1023;
                     vec2 nq = vec2(float(q % 32), float(q / 32));
                     vec2 nxz = nq / 31.0 * 2.0 - 1.0;
                     vec3 planeNormal = vec3(
@@ -1349,7 +1383,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
                         nxz.y
                     );
                     vec3 hitPos = giProbePosition(cell) + vec3(0.0, hitT, 0.0);
-                    ivec3 primaryCell = cell + giSourceOffset((packed - 1) % 27);
+                    ivec3 primaryCell = giSourceCell(cell, primaryCode);
                     float sidePoint = dot(surfacePoint - hitPos, planeNormal);
                     float sideSource = dot(
                         giProbePosition(primaryCell) - hitPos,
@@ -1360,7 +1394,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
                         && sidePoint < 0.0
                         && dot(n, planeNormal) < 0.25
                     ) {
-                        cell += giSourceOffset(altCode - 1);
+                        cell = giSourceCell(cell, altCode);
                         g0 = imageLoad(gi0, cell);
                     }
                 }
@@ -1496,7 +1530,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     if (useVisibility && useSurfel && giSurfelGateActive && wsum <= 1e-20) {
         // A known surfel with every wanted probe denied is more likely a
         // sparse-lookup miss than a pitch-black surface. Fall back directly
-        // to the pure trilinear reconstruction without any moment lookup.
+        // to the pure five-node pyramid reconstruction without any moment lookup.
         c0 = vec3(0.0); c1 = vec3(0.0); c2 = vec3(0.0);
         c3 = vec3(0.0); c4 = vec3(0.0); c5 = vec3(0.0);
         c6 = vec3(0.0); c7 = vec3(0.0); c8 = vec3(0.0);

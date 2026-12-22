@@ -26,7 +26,7 @@ void main() {
     if (any(greaterThanEqual(c, dims))) {
         return;
     }
-    // The half-grid-only packed octahedral map is 16x8 per probe. Copy every texel: a
+    // The per-probe equirectangular visibility map is 16x8. Copy every texel: a
     // square 4x4 loop leaves the right half of each probe un-copied, so the
     // un-updated bins alternate between the two history sets and flicker.
     for (int vy = 0; vy < GI_VIS_H; vy++) {

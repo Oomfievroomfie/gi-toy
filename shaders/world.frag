@@ -131,7 +131,7 @@ void main() {
     }
     vec3 direct = USE_SUN ? u.sun_color.rgb * (ndl * visibility) : vec3(0.0);
 
-    // Indirect light. With GI on this is the trilinearly interpolated probe
+    // Indirect light. With GI on this is the pyramid-interpolated probe
     // field. Non-GI mode uses a typical hemisphere ambient gradient instead:
     // cool sky ambient on upward-facing surfaces, warm ground bounce below.
     vec3 indirect = vec3(0.0);
