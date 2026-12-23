@@ -62,8 +62,14 @@
 #ifndef SURFEL_RADIANCE_BINDING
 #define SURFEL_RADIANCE_BINDING 42
 #endif
+#ifndef SURFEL_RADIANCE_BACK_BINDING
+#define SURFEL_RADIANCE_BACK_BINDING 43
+#endif
 #ifndef SURFEL_GRID_BINDING
-#define SURFEL_GRID_BINDING 43
+#define SURFEL_GRID_BINDING 44
+#endif
+#ifndef SURFEL_GRID_BACK_BINDING
+#define SURFEL_GRID_BACK_BINDING 45
 #endif
 
 #ifdef FIXED_TRACE_TYPE
@@ -522,12 +528,30 @@ struct RadianceSurfel {
     vec4 normal;
     vec4 radiance; // rgb = mean incident indirect radiance, w = sample count
 };
-layout(std430, set = 0, binding = SURFEL_RADIANCE_BINDING) buffer RadianceSurfelBuffer {
+layout(std430, set = 0, binding = SURFEL_RADIANCE_BINDING) buffer RadianceSurfelFront {
     RadianceSurfel radiance_surfels[];
-} u_surfel_records;
+} u_surfel_records_front;
+layout(std430, set = 0, binding = SURFEL_RADIANCE_BACK_BINDING) buffer RadianceSurfelBack {
+    RadianceSurfel radiance_surfels[];
+} u_surfel_records_back;
 layout(std430, set = 0, binding = SURFEL_GRID_BINDING) buffer RadianceSurfelGrid {
     uint radiance_surfel_grid[];
-} u_surfel_grid;
+} u_surfel_grid_front;
+layout(std430, set = 0, binding = SURFEL_GRID_BACK_BINDING) buffer RadianceSurfelGridBack {
+    uint radiance_surfel_grid[];
+} u_surfel_grid_back;
+
+// Discovery and radiance accumulation work on the unpublished side. Graphics
+// always read the front side, so surfels can be displayed after every sweep
+// without racing the next sweep's writes. The front side is copied to the back
+// at each sweep start.
+#ifdef GI_SURFEL_WRITE_SIDE
+#define u_surfel_records u_surfel_records_back
+#define u_surfel_grid u_surfel_grid_back
+#else
+#define u_surfel_records u_surfel_records_front
+#define u_surfel_grid u_surfel_grid_front
+#endif
 
 int giRadianceSurfelBin(vec3 normal) {
     float ax = abs(normal.x);
@@ -643,7 +667,10 @@ vec3 giRadianceSurfelLookup(
     if (weightSum <= 1e-12) {
         return vec3(0.0);
     }
-    coverage = 1.0 - exp(-2.0 * weightSum);
+    // Saturate quickly so a nearby surfel (or a small valid neighbourhood)
+    // governs the result; probe fallback only wins in genuinely sparse regions
+    // or at the outer fade of the compact support.
+    coverage = 1.0 - exp(-8.0 * weightSum);
     return sum / weightSum;
 }
 

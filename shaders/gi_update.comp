@@ -392,12 +392,6 @@ void main() {
             rayHit
             && (traceType == 1 || traceType == 3 || traceType == 4 || traceType == 5)
             && h.backface;
-        if (traceType == 5 && rayHit && !rejectedBackface) {
-            // Candidate surfel at the same first surface the raycast DDGI
-            // probe sees. The sparse grid keeps one exact-position sample for
-            // each occupied cell and dominant normal half-space.
-            giRadianceSurfelInsert(h.pos, normalize(h.normal));
-        }
         if (!coverageRay) {
             if (!rejectedBackface) acceptedRays++;
             vec3 radiance;

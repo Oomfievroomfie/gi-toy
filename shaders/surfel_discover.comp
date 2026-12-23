@@ -1,0 +1,84 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// World-space surfel discovery. Every lattice node shoots its own rotated
+// Fibonacci ray set into the geometry each sweep; hits become candidate
+// surfels at exact world-space positions. This runs independently of the
+// view, the screen, and probe radiance, and writes the unpublished surfel
+// side that is copied from the previously published field at sweep start.
+#define GI_VIS_BINDING 15
+#define GI_VIS_DST_BINDING 16
+#define GI_SURFEL_WRITE_SIDE
+#include "common.glsl"
+
+layout(push_constant) uniform Push {
+    ivec4 range;
+    uint frame;
+    int visBins;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+const float SURFEL_DISCOVERY_MAX_DIST = 5.0;
+
+uint surfelHash(uint x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+mat3 surfelSweepRotation(ivec3 cell, uint frame) {
+    uint h = uint(cell.x) * 73856093u
+        ^ uint(cell.y) * 19349663u
+        ^ uint(cell.z) * 83492791u
+        ^ (frame + 131u) * 2654435761u;
+    h = surfelHash(h);
+    float u1 = float(h & 0xFFFFFFu) / 16777216.0;
+    h = surfelHash(h);
+    float u2 = float(h & 0xFFFFFFu) / 16777216.0;
+    h = surfelHash(h);
+    float u3 = float(h & 0xFFFFFFu) / 16777216.0;
+    float a = 6.28318530718 * u2;
+    float b = 6.28318530718 * u3;
+    float s1 = sqrt(1.0 - u1);
+    float s2 = sqrt(u1);
+    float x = s2 * sin(a);
+    float y = s2 * cos(a);
+    float z = s1 * sin(b);
+    float w = s1 * cos(b);
+    return mat3(
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w),
+        2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w),
+        2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)
+    );
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(c, giDims()))) {
+        return;
+    }
+    if ((c.z & 1) != 0
+        && any(greaterThanEqual(giProbeCoarse(c), giCoarseDims() - 1))) {
+        return;
+    }
+    vec3 origin = giProbePosition(c);
+    // Runtime-opaque loop bound: 32 rays per node per sweep, rotated by
+    // a new random SO(3) basis each sweep.
+    int rayCount = int(u.cube_dims.w) * 4;
+    mat3 rotation = surfelSweepRotation(c, pc.frame);
+    for (int r = 0; r < rayCount; r++) {
+        vec3 dir = rotation * giUniformProbeDirection(r, rayCount);
+        Hit hit;
+        if (raycastWorldFrontface(
+            origin, dir, SURFEL_DISCOVERY_MAX_DIST, hit
+        )) {
+            giRadianceSurfelInsert(hit.pos, normalize(hit.normal));
+        }
+    }
+}

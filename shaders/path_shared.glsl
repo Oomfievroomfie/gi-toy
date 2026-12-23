@@ -114,6 +114,12 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
     float importanceWeight = 1.0;
+#ifdef PATH_UNGUIDED
+    // SURFEL radiance is estimated only from its own world-space path.
+    // Compile the probe-guidance lookup out instead of relying on a runtime
+    // flag to keep DDGI from acting as a radiance oracle.
+    vec3 direction = pathCosineHemisphere(normal, xi);
+#else
     vec3 direction = pathProbeGuidedDirection(
         position,
         normal,
@@ -121,6 +127,7 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
         seed,
         importanceWeight
     );
+#endif
     vec3 origin = position + normal * 0.05;
     uint rng = seed;
     // Four indirect surface hits per path after the primary surface. The

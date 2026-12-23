@@ -77,6 +77,7 @@ fn main() {
         ("probe_sphere.frag", "probe_sphere_frag.spv"),
         ("surfel_link.vert", "surfel_link_vert.spv"),
         ("surfel_link.frag", "surfel_link_frag.spv"),
+        ("surfel_debug.vert", "surfel_debug_vert.spv"),
         ("shadow.vert", "shadow_vert.spv"),
         ("shadow.frag", "shadow_frag.spv"),
     ];
@@ -250,6 +251,7 @@ fn main() {
     for (src, dst) in [
         ("gi_update.comp", "gi_update_comp_ray.spv"),
         ("gi_surfel.comp", "gi_surfel_comp_ray.spv"),
+        ("surfel_discover.comp", "surfel_discover_comp_ray.spv"),
         ("surfel_radiance.comp", "surfel_radiance_comp_ray.spv"),
         ("world.frag", "world_frag_ray.spv"),
         ("world_path.frag", "world_path_ray.spv"),

@@ -236,6 +236,7 @@ impl AppState {
             ProbeDebugMode::Off => "",
             ProbeDebugMode::Spheres => " | PROBES",
             ProbeDebugMode::SpheresAndLinks => " | PROBES+LINKS",
+            ProbeDebugMode::Surfels => " | SURFELS",
         };
         let sunlight = self.renderer.sunlight_mode().label();
         let vsync = if self.renderer.vsync_enabled() {

@@ -35,6 +35,7 @@ HEADLESS OPTIONS:
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
   --raycast                 GI trace type Raycast: hardware ray queries over the opaque world mesh
   --surfel-gi               GI trace type SURFEL: path-traced radiance surfels with a moment-free probe fallback
+  --surfel-debug            Show the radiance-surfel debug overlays (probe debug view 4)
   --path-trace              GI trace type PATH: quarter-resolution brute-force path-traced GI
   --csm                     Sunlight mode: sun+shadow (CSM shadows, default)
   --no-csm                  Sunlight mode: just sun (unshadowed direct sun)
@@ -62,7 +63,7 @@ WINDOW CONTROLS:
   B                   Cycle GI trace type: J-TRACE -> Raycast -> SURFEL -> PATH -> IX, clears GI history
   K                   Toggle IX-style GI lookup for J-TRACE/Raycast (skip moment/exact visibility weighting)
   L                   Cycle GI interpolation: pure Chebyshev -> surfel+Chebyshev -> Chebyshev+normals -> pure probe interpolation
-  P                   Cycle probe debug: off -> spheres -> spheres + surfel links
+  P                   Cycle probe debug: off -> spheres -> spheres + surfel links -> radiance surfels
   U                   Toggle vsync / uncapped present mode (recreates the swapchain)
   M                   Cycle sunlight: sun+shadow -> just sun -> ambient only
   T                   Toggle water reflections: GI probe field <-> brute-force DDA debug
@@ -86,6 +87,7 @@ struct HeadlessOptions {
     gi: bool,
     billboard_mode: vk::BillboardMode,
     trace_mode: vk::TraceMode,
+    probe_debug_mode: vk::ProbeDebugMode,
     sunlight_mode: vk::SunlightMode,
     reflection_dda_debug: bool,
     views26: bool,
@@ -128,6 +130,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
     let mut gi = true;
     let mut billboard_mode = vk::BillboardMode::Normal;
     let mut trace_mode = vk::TraceMode::ImpostorAll;
+    let mut probe_debug_mode = vk::ProbeDebugMode::Off;
     let mut sunlight_mode = vk::SunlightMode::SunAndShadow;
     let mut reflection_dda_debug = false;
     let mut views26 = false;
@@ -244,6 +247,10 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 trace_mode = vk::TraceMode::SurfelRadiance;
                 saw_headless_only_option = true;
             }
+            "--surfel-debug" => {
+                probe_debug_mode = vk::ProbeDebugMode::Surfels;
+                saw_headless_only_option = true;
+            }
             "--path-trace" | "--pathtrace" => {
                 trace_mode = vk::TraceMode::PathTrace;
                 saw_headless_only_option = true;
@@ -269,6 +276,7 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
             gi,
             billboard_mode,
             trace_mode,
+            probe_debug_mode,
             sunlight_mode,
             reflection_dda_debug,
             views26,
@@ -308,6 +316,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     };
     renderer.set_lighting_mode(mode);
     renderer.set_billboard_mode(opts.billboard_mode);
+    renderer.set_probe_debug_mode(opts.probe_debug_mode);
     if opts.trace_mode.uses_ray_query() && !renderer.ray_query_supported() {
         return Err(
             "this GPU/driver does not support VK_KHR_ray_query; the J-TRACE, Raycast, SURFEL, and PATH GI modes are unavailable"
