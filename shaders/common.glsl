@@ -595,6 +595,33 @@ uint giRadianceSurfelCellBoundBase() {
         + (giRadianceSurfelCellCount() * 6u * 2u + 31u) / 32u;
 }
 
+const uint GI_PVS_HASH_SLOTS = 1u << 24;
+const uint GI_PVS_HASH_MASK = GI_PVS_HASH_SLOTS - 1u;
+const uint GI_PVS_MAX_ENTRIES = 100000000u;
+const float GI_PVS_CUBE_SIZE = 0.25;
+const float GI_PVS_INV_CUBE_SIZE = 4.0;
+
+uint giRadianceSurfelPvsHashBase() {
+    return giRadianceSurfelCellBoundBase() + giRadianceSurfelCellCount() * 2u;
+}
+
+uint giRadianceSurfelPvsEntryBase() {
+    return giRadianceSurfelPvsHashBase() + GI_PVS_HASH_SLOTS * 2u;
+}
+
+uint giRadianceSurfelPvsBlockSumBase() {
+    return giRadianceSurfelPvsEntryBase() + GI_PVS_MAX_ENTRIES;
+}
+
+uint giPvsHash(uint key) {
+    key ^= key >> 16;
+    key *= 0x7FEB352Du;
+    key ^= key >> 15;
+    key *= 0x846CA68Bu;
+    key ^= key >> 16;
+    return key & GI_PVS_HASH_MASK;
+}
+
 const uint GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK = 127u;
 const uint GI_RADIANCE_SURFEL_ENTRY_ID_MASK = (1u << 18) - 1u;
 const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 21u;
@@ -746,7 +773,79 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 1u);
 }
 
-vec3 giRadianceSurfelLookup(
+vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) {
+    coverage = 0.0;
+    uint capacity = uint(GI_RADIANCE_SURFEL_CAPACITY);
+    uint activeCount = min(u_surfel_grid.radiance_surfel_grid[0], capacity);
+    if (activeCount == 0u) {
+        return vec3(0.0);
+    }
+    const float RADIUS2 = 1.25 * 1.25;
+    const float PLANE_TOLERANCE = 0.2;
+    const float PLANE_TOLERANCE2 = PLANE_TOLERANCE * PLANE_TOLERANCE;
+    ivec3 pvsDims = u.dims.xyz * 4;
+    ivec3 cube = clamp(ivec3(floor(surfacePoint * 4.0)), ivec3(0), pvsDims - 1);
+    uint cubeKey = uint(cube.x + pvsDims.x * (cube.y + pvsDims.y * cube.z)) + 1u;
+    uint hashBase = giRadianceSurfelPvsHashBase();
+    uint pvsEntryBase = giRadianceSurfelPvsEntryBase();
+    uint slot = giPvsHash(cubeKey);
+    uint count = 0u;
+    uint start = 0u;
+    while (true) {
+        uint at = hashBase + slot * 2u;
+        uint word0 = u_surfel_grid.radiance_surfel_grid[at];
+        uint storedKey = word0 & 0x03FFFFFFu;
+        if (storedKey == 0u) {
+            return vec3(0.0);
+        }
+        if (storedKey == cubeKey) {
+            count = word0 >> 26;
+            uint end = u_surfel_grid.radiance_surfel_grid[at + 1u];
+            start = end - count;
+            break;
+        }
+        slot = (slot + 1u) & GI_PVS_HASH_MASK;
+    }
+    vec3 sum = vec3(0.0);
+    float weightSum = 0.0;
+    for (uint i = 0u; i < count; i++) {
+        uint id = u_surfel_grid.radiance_surfel_grid[pvsEntryBase + start + i];
+        if (id >= activeCount) {
+            continue;
+        }
+        RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
+        if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
+            continue;
+        }
+        vec3 delta = surfel.position.xyz - surfacePoint;
+        float r2 = dot(delta, delta);
+        if (r2 >= RADIUS2) {
+            continue;
+        }
+        float nDotN = dot(normal, surfel.normal.xyz);
+        if (nDotN <= 0.0) {
+            continue;
+        }
+        float planeOffset = dot(delta, normal);
+        if (abs(planeOffset) >= PLANE_TOLERANCE) {
+            continue;
+        }
+        float r = 1.0 - r2 / RADIUS2;
+        float plane = 1.0 - planeOffset * planeOffset / PLANE_TOLERANCE2;
+        float confidence = clamp(surfel.normal.w, 0.0, 1.0);
+        float c2 = confidence * confidence;
+        float w = nDotN * r * r * plane * plane * c2 * c2;
+        sum += surfel.radiance.rgb * w;
+        weightSum += w;
+    }
+    if (weightSum <= 1e-12) {
+        return vec3(0.0);
+    }
+    coverage = clamp(weightSum * 16.0, 0.0, 1.0);
+    return sum / weightSum;
+}
+
+vec3 giRadianceSurfelLookupOld(
     vec3 surfacePoint,
     vec3 normal,
     out float coverage

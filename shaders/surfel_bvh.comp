@@ -338,5 +338,139 @@ void main() {
             minX | (minY << 8) | (minZ << 16);
         u_surfel_grid.radiance_surfel_grid[boundsBase + 1u] =
             maxX | (maxY << 8) | (maxZ << 16);
+        return;
+    }
+
+    uint pvsHashBase = giRadianceSurfelPvsHashBase();
+    uint pvsEntryBase = giRadianceSurfelPvsEntryBase();
+    uint pvsBlockSumBase = giRadianceSurfelPvsBlockSumBase();
+    ivec3 pvsDims = u.dims.xyz * 4;
+    float pvsRadius2 = 1.25 * 1.25;
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (phase == 11u) {
+        uint slot = gid;
+        if (slot < GI_PVS_HASH_SLOTS) {
+            u_surfel_grid.radiance_surfel_grid[pvsHashBase + slot * 2u] = 0u;
+            u_surfel_grid.radiance_surfel_grid[pvsHashBase + slot * 2u + 1u] = 0u;
+        }
+        return;
+    }
+
+    if (phase == 12u || phase == 16u) {
+        uint id = gid;
+        if (id >= activeCount) {
+            return;
+        }
+        RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
+        if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
+            return;
+        }
+        vec3 p = surfel.position.xyz;
+        ivec3 lo = max(ivec3(floor((p - vec3(1.25)) * 4.0)), ivec3(0));
+        ivec3 hi = min(ivec3(floor((p + vec3(1.25)) * 4.0)), pvsDims - 1);
+        for (int z = lo.z; z <= hi.z; z++) {
+            for (int y = lo.y; y <= hi.y; y++) {
+                for (int x = lo.x; x <= hi.x; x++) {
+                    vec3 cmin = vec3(float(x), float(y), float(z)) * 0.25;
+                    vec3 cmax = cmin + vec3(0.25);
+                    vec3 gap = max(max(cmin - p, p - cmax), vec3(0.0));
+                    if (dot(gap, gap) >= pvsRadius2) {
+                        continue;
+                    }
+                    uint key = uint(x + pvsDims.x * (y + pvsDims.y * z)) + 1u;
+                    uint slot = giPvsHash(key);
+                    while (true) {
+                        uint at = pvsHashBase + slot * 2u;
+                        uint stored = u_surfel_grid.radiance_surfel_grid[at];
+                        if (phase == 16u) {
+                            stored &= 0x03FFFFFFu;
+                        }
+                        if (stored == 0u) {
+                            uint old = atomicCompSwap(
+                                u_surfel_grid.radiance_surfel_grid[at], 0u, key
+                            );
+                            if (old == 0u || old == key) {
+                                break;
+                            }
+                        } else if (stored == key) {
+                            break;
+                        }
+                        slot = (slot + 1u) & GI_PVS_HASH_MASK;
+                    }
+                    uint at = pvsHashBase + slot * 2u;
+                    if (phase == 12u) {
+                        atomicAdd(
+                            u_surfel_grid.radiance_surfel_grid[at + 1u], 1u
+                        );
+                    } else {
+                        uint pos = atomicAdd(
+                            u_surfel_grid.radiance_surfel_grid[at + 1u], 1u
+                        );
+                        if (pos < GI_PVS_MAX_ENTRIES) {
+                            u_surfel_grid.radiance_surfel_grid[pvsEntryBase + pos] = id;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (phase == 13u) {
+        uint slot = workgroupId * 256u + lid;
+        uint count = slot < GI_PVS_HASH_SLOTS
+            ? u_surfel_grid.radiance_surfel_grid[pvsHashBase + slot * 2u + 1u]
+            : 0u;
+        scanValues[lid] = count;
+        barrier();
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            uint add = lid >= offset ? scanValues[lid - offset] : 0u;
+            barrier();
+            scanValues[lid] += add;
+            barrier();
+        }
+        if (slot < GI_PVS_HASH_SLOTS) {
+            uint at = pvsHashBase + slot * 2u;
+            uint keyWord = u_surfel_grid.radiance_surfel_grid[at];
+            uint storedCount = min(count, 63u);
+            u_surfel_grid.radiance_surfel_grid[at] =
+                keyWord | (storedCount << 26);
+            u_surfel_grid.radiance_surfel_grid[at + 1u] =
+                scanValues[lid] - count;
+        }
+        if (lid == 255u) {
+            u_surfel_grid.radiance_surfel_grid[
+                pvsBlockSumBase + workgroupId
+            ] = scanValues[255];
+        }
+        return;
+    }
+
+    if (phase == 14u) {
+        if (gid == 0u) {
+            uint blocks = GI_PVS_HASH_SLOTS / 256u;
+            uint total = 0u;
+            for (uint b = 0u; b < blocks; b++) {
+                uint value = u_surfel_grid.radiance_surfel_grid[
+                    pvsBlockSumBase + b
+                ];
+                u_surfel_grid.radiance_surfel_grid[pvsBlockSumBase + b] = total;
+                total += value;
+            }
+            u_surfel_grid.radiance_surfel_grid[2] = total;
+        }
+        return;
+    }
+
+    if (phase == 15u) {
+        uint slot = gid;
+        if (slot < GI_PVS_HASH_SLOTS) {
+            u_surfel_grid.radiance_surfel_grid[
+                pvsHashBase + slot * 2u + 1u
+            ] += u_surfel_grid.radiance_surfel_grid[
+                pvsBlockSumBase + (slot >> 8u)
+            ];
+        }
     }
 }

@@ -73,12 +73,19 @@ const SURFEL_CSR_WORDS: u64 = SURFEL_CELL_COUNT * 2
     + (SURFEL_CELL_COUNT + 255) / 256;
 const SURFEL_OCCUPANCY_WORDS: u64 = (SURFEL_CELL_COUNT * 6 * 2 + 31) / 32;
 const SURFEL_CELL_BOUND_WORDS: u64 = SURFEL_CELL_COUNT * 2;
+const SURFEL_PVS_HASH_SLOTS: u64 = 1 << 24;
+const SURFEL_PVS_MAX_ENTRIES: u64 = 100_000_000;
+const SURFEL_PVS_HASH_WORDS: u64 = SURFEL_PVS_HASH_SLOTS * 2;
+const SURFEL_PVS_BLOCK_WORDS: u64 = SURFEL_PVS_HASH_SLOTS / 256;
 const SURFEL_GRID_BUCKETS: u64 = 4
     + SURFEL_BVH_NODE_WORDS
     + SURFEL_BVH_SORT_WORDS
     + SURFEL_CSR_WORDS
     + SURFEL_OCCUPANCY_WORDS
-    + SURFEL_CELL_BOUND_WORDS;
+    + SURFEL_CELL_BOUND_WORDS
+    + SURFEL_PVS_HASH_WORDS
+    + SURFEL_PVS_MAX_ENTRIES
+    + SURFEL_PVS_BLOCK_WORDS;
 const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
@@ -7603,6 +7610,55 @@ impl Renderer {
                     [10, 0, 0, 0],
                     gi_frame,
                     cell_groups,
+                );
+                let pvs_slot_groups = (SURFEL_PVS_HASH_SLOTS as u32).div_ceil(256);
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [11, 0, 0, 0],
+                    gi_frame,
+                    pvs_slot_groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [12, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [13, 0, 0, 0],
+                    gi_frame,
+                    pvs_slot_groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [14, 0, 0, 0],
+                    gi_frame,
+                    1,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [15, 0, 0, 0],
+                    gi_frame,
+                    pvs_slot_groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [16, 0, 0, 0],
+                    gi_frame,
+                    groups,
                 );
                 barrier_memory(
                     dev,
