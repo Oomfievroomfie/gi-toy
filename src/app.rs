@@ -235,7 +235,6 @@ impl AppState {
         let probes = match self.renderer.probe_debug_mode() {
             ProbeDebugMode::Off => "",
             ProbeDebugMode::Spheres => " | PROBES",
-            ProbeDebugMode::SpheresAndLinks => " | PROBES+LINKS",
             ProbeDebugMode::Surfels => " | SURFELS",
         };
         let sunlight = self.renderer.sunlight_mode().label();

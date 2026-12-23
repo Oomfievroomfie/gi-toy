@@ -58,9 +58,6 @@
 #define GI_LUM1_BINDING 35
 #define GI_LUM2_BINDING 36
 #endif
-#ifndef SURFEL_BINDING
-#define SURFEL_BINDING 31
-#endif
 #ifndef SURFEL_RADIANCE_BINDING
 #define SURFEL_RADIANCE_BINDING 42
 #endif
@@ -112,7 +109,7 @@ struct Scene {
     vec4 shadow_params;  // x = sunlight mode (1 sun+shadow, 0.5 just sun, 0 ambient only), y = CSM depth-range base, z = lit billboard debug, w = active view count
     uvec4 view_lut[384]; // 6 faces * 32x32 cells, four view-index bytes per u32
     vec4 water_params;   // x = camera under water, y = water gbuffer valid, z = IX-style GI lookup, w = render height
-    vec4 surfel_params;  // x = old surfel index, y = normal-plane mode, z = PATH guide enabled, w = radiance-surfel state (1 sweeping, 2 published)
+    vec4 surfel_params;  // x = radiance-surfel SH lookup, y = normal-plane mode, z = PATH guide enabled, w = radiance-surfel state (1 sweeping, 2 published)
     vec4 sky_sh[9];      // L0-L2 sunless sky-dome radiance SH, same convention as probes
 };
 
@@ -408,111 +405,6 @@ float giProbeNormalAgreement(ivec3 cell, vec3 point, vec3 normal) {
     );
     float coverage = clamp(imageLoad(gi1, momentCell).a, 0.0, 1.0);
     return mix(1.0, agreement, coverage);
-}
-
-// Sparse static probe-to-surfel visibility links. GI probe sweeps insert
-// (surfel cell, normal face, probe cell) keys only while surfel interpolation
-// is active. Final shading can then recognise a probe that really saw this
-// surfel and undo the Chebyshev false occlusion from coarse angular bins.
-// Unknown surfels fall back to pure five-node pyramid weights. A known surfel is
-// gated to the probes whose rays actually reached it. Moving/dynamic objects
-// bypass the static index explicitly with sampleGiBounce(..., false).
-const int GI_SURFEL_TABLE_SIZE = 1 << 23;
-const float GI_SURFEL_CELL = 1.0;
-const float GI_SURFEL_MAX_DIST = 5.0;
-layout(std430, set = 0, binding = SURFEL_BINDING) buffer SurfelVisibility {
-    uint surfel_words[];
-} u_surfels;
-
-uint giSurfelHash(uvec2 key) {
-    uint h = key.x * 0x9E3779B1u ^ key.y * 0x85EBCA77u;
-    h ^= h >> 16;
-    h *= 0x7FEB352Du;
-    h ^= h >> 15;
-    h *= 0x846CA68Bu;
-    h ^= h >> 16;
-    return h & (uint(GI_SURFEL_TABLE_SIZE) - 1u);
-}
-
-uvec2 giSurfelKey(vec3 point, vec3 normal, ivec3 probeCell) {
-    ivec3 q = clamp(
-        ivec3(floor(point / GI_SURFEL_CELL)),
-        ivec3(0),
-        ivec3(255)
-    );
-    ivec3 ns = ivec3(
-        normal.x > 0.5 ? 1 : (normal.x < -0.5 ? -1 : 0),
-        normal.y > 0.5 ? 1 : (normal.y < -0.5 ? -1 : 0),
-        normal.z > 0.5 ? 1 : (normal.z < -0.5 ? -1 : 0)
-    );
-    int normalCode = (ns.x + 1) + 3 * (ns.y + 1) + 9 * (ns.z + 1);
-    if (normalCode > 13) normalCode -= 1;
-    uint surfel = uint(q.x) | (uint(q.z) << 8) | (uint(q.y) << 16)
-        | (uint(normalCode) << 24);
-    // The first word doubles as the empty-slot sentinel.
-    surfel += 1u;
-    // x: 6 bits, z: 7 bits (both sublattices), y: 5 bits.
-    uint probe = uint(probeCell.x) | (uint(probeCell.z) << 6)
-        | (uint(probeCell.y) << 13);
-    return uvec2(surfel, probe);
-}
-
-void giSurfelInsertKey(uvec2 key) {
-    uint slot = giSurfelHash(key);
-    for (int i = 0; i < 8; i++) {
-        uint at = slot * 2u;
-        uint previous = atomicCompSwap(u_surfels.surfel_words[at], 0u, key.x);
-        if (previous == 0u) {
-            u_surfels.surfel_words[at + 1u] = key.y;
-            return;
-        }
-        if (previous == key.x && u_surfels.surfel_words[at + 1u] == key.y) {
-            return;
-        }
-        slot = (slot + 1u) & (uint(GI_SURFEL_TABLE_SIZE) - 1u);
-    }
-}
-
-void giSurfelInsert(vec3 point, vec3 normal, ivec3 probeCell) {
-    uvec2 key = giSurfelKey(point, normal, probeCell);
-    giSurfelInsertKey(key);
-    // A surfel-level marker distinguishes "known surfel, probe not allowed"
-    // from "no information about this surfel", which uses pyramid fallback.
-    giSurfelInsertKey(uvec2(key.x, 0xFFFFFFFFu));
-}
-
-bool giSurfelAllows(vec3 point, vec3 normal, ivec3 probeCell) {
-    uvec2 key = giSurfelKey(point, normal, probeCell);
-    uint slot = giSurfelHash(key);
-    for (int i = 0; i < 8; i++) {
-        uint at = slot * 2u;
-        uint first = u_surfels.surfel_words[at];
-        if (first == 0u) {
-            return false;
-        }
-        if (first == key.x && u_surfels.surfel_words[at + 1u] == key.y) {
-            return true;
-        }
-        slot = (slot + 1u) & (uint(GI_SURFEL_TABLE_SIZE) - 1u);
-    }
-    return false;
-}
-
-bool giSurfelKnown(vec3 point, vec3 normal) {
-    uvec2 key = uvec2(giSurfelKey(point, normal, ivec3(0)).x, 0xFFFFFFFFu);
-    uint slot = giSurfelHash(key);
-    for (int i = 0; i < 8; i++) {
-        uint at = slot * 2u;
-        uint first = u_surfels.surfel_words[at];
-        if (first == 0u) {
-            return false;
-        }
-        if (first == key.x && u_surfels.surfel_words[at + 1u] == key.y) {
-            return true;
-        }
-        slot = (slot + 1u) & (uint(GI_SURFEL_TABLE_SIZE) - 1u);
-    }
-    return false;
 }
 
 // Moment-free radiance surfels. The radiance accumulation and exact hit
@@ -2126,8 +2018,8 @@ vec3 giProbeRadiance(ivec3 cell, vec3 n) {
     return result + l2 * 0.25;
 }
 
-// Five-node probe interpolation with no visibility moments, no surfel gating,
-// no normal planes and no facing weight. It is both the pre-publication
+// Five-node probe interpolation with no visibility moments, no normal planes
+// and no facing weight. It is both the pre-publication
 // fallback of SURFEL mode and the low-coverage fallback after publication.
 vec3 giMomentFreeProbeLookup(vec3 p, vec3 n) {
     ivec3 dims = giDims();
@@ -2159,7 +2051,7 @@ vec3 giMomentFreeProbeLookup(vec3 p, vec3 n) {
 
 // Weighted lookup of the incident-radiance SH probe field. Invalid/solid
 // probe cells are skipped; the remaining air probes are renormalized.
-vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) {
+vec3 sampleGiBounceInternal(vec3 p, vec3 n) {
     ivec3 dims = giDims();
     vec3 surfacePoint = p - n * 0.75;
 #ifdef GI_VIS_DST_BINDING
@@ -2189,20 +2081,7 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     ivec3 probeCells[5];
     float kernels[5];
     giInterpolationCells(p, probeCells, kernels);
-    bool surfelInterpolation = useSurfel
-        && (TRACE_TYPE == 1 || TRACE_TYPE == 3);
-    bool giSurfelGateActive = false;
-    if (surfelInterpolation) {
-        giSurfelGateActive = u.surfel_params.x > 0.5
-            && giSurfelKnown(surfacePoint, n);
-#ifdef GI_VIS_DST_BINDING
-        // GI sweep bounce shading must not fabricate light for a contact
-        // whose destination surfel has no probe links yet.
-        if (u.surfel_params.x > 0.5 && !giSurfelGateActive) {
-            return vec3(0.0);
-        }
-#endif
-    }
+    bool raycastLookup = TRACE_TYPE == 1 || TRACE_TYPE == 3;
 
     vec3 c0 = vec3(0.0);
     vec3 c1 = vec3(0.0);
@@ -2215,8 +2094,6 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     vec3 c8 = vec3(0.0);
     float wsum = 0.0;
     float baseWeightSum = 0.0;
-    bool surfelFallback = false;
-
     // The five-node pyramid kernel is combined with the probe's facing of
     // the surface and its depth-moment visibility.
     for (int pass = 0; pass < 2; pass++) {
@@ -2277,14 +2154,14 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
 #endif
         }
         float w = kernel;
-        if (useVisibility && (pass == 0 || surfelFallback)) {
+        if (pass == 0) {
             vec3 toProbe = giProbePosition(cell) - surfacePoint;
             float probeDist = length(toProbe);
             vec3 probeDir = toProbe / max(probeDist, 1e-4);
             // Smooth facing preference: a probe in the surface tangent plane
             // keeps half weight rather than collapsing to the +0.05 floor.
             float normalWeight = 1.0;
-            if (!surfelInterpolation) {
+            if (!raycastLookup) {
                 normalWeight = max(
                     0.5 + 0.5 * dot(n, probeDir),
                     0.05
@@ -2295,27 +2172,15 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
             // probe darkens its share instead of handing that share to a
             // surviving bright neighbour. Probe updates still renormalize.
             baseWeightSum += w;
-            if (!surfelFallback) {
             // GI updates retain exact visibility masking. The IX-style toggle
             // only affects the Chebyshev lookup used by final shading.
             bool exactBake = false;
 #ifdef GI_VIS_DST_BINDING
 #ifdef RAY_QUERY
-            exactBake =
-                TRACE_TYPE == 4
-                || ((TRACE_TYPE == 1 || TRACE_TYPE == 3) && !useSurfel);
+            exactBake = TRACE_TYPE == 4;
 #endif
 #endif
             if (exactBake) {
-                if (useSurfel && u.surfel_params.x > 0.5
-                    && (TRACE_TYPE == 1 || TRACE_TYPE == 3)) {
-                    vec3 surfelPoint = p - n * 0.75;
-                    if (!giSurfelAllows(
-                        surfelPoint, n, probeCells[ci]
-                    )) {
-                        continue;
-                    }
-                }
                 // Hardware-traced GI tests the bounce against the actual
                 // geometry instead of using its visibility moments.
                 vec3 rayOrigin = surfacePoint + n * 0.05;
@@ -2330,16 +2195,6 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
                     false,
                     blocker
                 )) {
-#ifdef GI_VIS_DST_BINDING
-                    if (u.surfel_params.x > 0.5
-                        && TRACE_TYPE == 3 && blocker.backface
-                        && blocker.t <= 3.0) {
-                        // The exact, non-jittered bounce visibility ray already
-                        // found this first surface. The tested probe can see
-                        // its front face, so record the free probe-surfel link.
-                        giSurfelInsert(blocker.pos, blocker.normal, cell);
-                    }
-#endif
                     continue;
                 }
             } else if ((TRACE_TYPE == 1 || TRACE_TYPE == 3 || TRACE_TYPE == 4)
@@ -2347,36 +2202,10 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
                 // Chebyshev moments are meaningful only for the raycast
                 // geometry. IX impostor depths vary inside each metacube cell,
                 // so IX skips the moment factor entirely.
-                float visibility;
-                if (TRACE_TYPE == 4 || u.surfel_params.x <= 0.5) {
-                    visibility = giProbeVisibility(cell, p);
-                } else if (useSurfel && giSurfelGateActive) {
-                    ivec3 surfelProbe = probeCells[ci];
-                    // Final shading offsets the sample along the normal; the
-                    // recorded surfels are at the actual probe-ray hit point.
-                    vec3 surfelPoint = p - n * 0.75;
-                    float surfelVisibility = giSurfelAllows(
-                        surfelPoint, n, surfelProbe
-                    ) ? 1.0 : 0.0;
-                    visibility = surfelVisibility
-                        * giProbeVisibility(cell, p);
-                } else if (surfelInterpolation) {
-                    // Unknown surfel: keep moment weighting rather than
-                    // silently treating every probe as fully visible.
-                    visibility = giProbeVisibility(cell, p);
-                } else {
-                    // Dynamic geometry explicitly opts out of surfels.
-                    visibility = 1.0;
-                }
-                w *= visibility;
-            }
-            } else if ((TRACE_TYPE == 1 || TRACE_TYPE == 3 || TRACE_TYPE == 4)
-                && u.water_params.z < 0.5) {
-                // The all-denied fallback also keeps Chebyshev weighting.
                 w *= giProbeVisibility(cell, p);
             }
 #ifndef GI_VIS_DST_BINDING
-            if (!surfelFallback && surfelInterpolation && u.surfel_params.y > 0.5) {
+            if (raycastLookup && u.surfel_params.y > 0.5) {
                 w *= giProbeNormalAgreement(cell, p, n);
             }
 #endif
@@ -2399,47 +2228,15 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
         c8 += vec3(g2.a, g3.a, g4.a) * w;
         wsum += w;
     }
-#ifndef GI_VIS_DST_BINDING
-    if (useVisibility && useSurfel && giSurfelGateActive && wsum <= 1e-20) {
-        // A known surfel with every wanted probe denied is more likely a
-        // sparse-lookup miss than a pitch-black surface. Fall back directly
-        // to the pure five-node pyramid reconstruction without any moment lookup.
-        c0 = vec3(0.0); c1 = vec3(0.0); c2 = vec3(0.0);
-        c3 = vec3(0.0); c4 = vec3(0.0); c5 = vec3(0.0);
-        c6 = vec3(0.0); c7 = vec3(0.0); c8 = vec3(0.0);
-        wsum = 0.0;
-        baseWeightSum = 0.0;
-        surfelFallback = true;
-        continue;
-    }
-#endif
     break;
     }
-#ifdef GI_SURFEL_DEBUG
-    if (!giSurfelGateActive) {
-        return vec3(0.5, 0.5, 0.5); // unknown surfel
-    }
-    if (surfelFallback) {
-        return vec3(1.0, 0.0, 0.0); // known, all wanted probes denied
-    }
-    if (wsum >= baseWeightSum * 0.999) {
-        return vec3(0.0, 0.0, 1.0); // all wanted probes allowed
-    }
-    if (wsum >= baseWeightSum * 0.9) {
-        return vec3(0.0, 1.0, 1.0); // almost all allowed
-    }
-    if (wsum >= baseWeightSum * 0.5) {
-        return vec3(1.0, 1.0, 0.0); // at least half allowed
-    }
-    return vec3(1.0, 0.0, 1.0); // less than half allowed
-#endif
     // With the positive facing floor, any valid contributing probe gives a
     // positive weight. Only treat an actual zero/underflow as no coverage;
     // the old 1e-6 cutoff threw away valid tiny weights and re-enabled the
     // flat ambient fallback on a handful of pixels.
     float denominator = wsum;
 #ifndef GI_VIS_DST_BINDING
-    if (!surfelInterpolation) {
+    if (!raycastLookup) {
         float covered = smoothstep(
             0.0,
             0.12,
@@ -2478,11 +2275,5 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
 }
 
 vec3 sampleGiBounce(vec3 p, vec3 n) {
-    return sampleGiBounceInternal(p, n, true, true);
-}
-
-// Moving/dynamic geometry uses this explicit entry point to stay on the
-// Chebyshev path; the static surfel index is never required for correctness.
-vec3 sampleGiBounce(vec3 p, vec3 n, bool useSurfel) {
-    return sampleGiBounceInternal(p, n, true, useSurfel);
+    return sampleGiBounceInternal(p, n);
 }

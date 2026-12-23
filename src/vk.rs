@@ -53,10 +53,6 @@ const GI_STORAGE_WZ: i32 = GI_WZ * 2;
 /// 8x8 square.
 const GI_VIS_W: i32 = 16;
 const GI_VIS_H: i32 = 8;
-/// Fixed-size sparse probe-to-surfel visibility hash table. Each slot stores
-/// an exact two-word key; the buffer is cleared with the GI history.
-const GI_SURFEL_TABLE_SIZE: u32 = 1 << 23;
-const GI_SURFEL_TABLE_BYTES: u64 = GI_SURFEL_TABLE_SIZE as u64 * 8;
 /// Fixed-capacity path-traced radiance surfel field. Records are three vec4s:
 /// exact position, exact normal, and mean incident indirect radiance with the
 /// path sample count in alpha. Two header words hold the allocated and live
@@ -276,7 +272,6 @@ impl BillboardMode {
 pub enum ProbeDebugMode {
     Off,
     Spheres,
-    SpheresAndLinks,
     Surfels,
 }
 
@@ -285,7 +280,6 @@ impl ProbeDebugMode {
         match self {
             ProbeDebugMode::Off => "off",
             ProbeDebugMode::Spheres => "probe spheres",
-            ProbeDebugMode::SpheresAndLinks => "probe spheres + surfel links",
             ProbeDebugMode::Surfels => "radiance surfels",
         }
     }
@@ -294,7 +288,7 @@ impl ProbeDebugMode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GiInterpolationMode {
     Chebyshev,
-    Surfel,
+    SurfelSh,
     ChebyshevNormals,
     ProbeOnly,
 }
@@ -303,7 +297,7 @@ impl GiInterpolationMode {
     pub fn label(self) -> &'static str {
         match self {
             GiInterpolationMode::Chebyshev => "pure Chebyshev",
-            GiInterpolationMode::Surfel => "surfel + Chebyshev",
+            GiInterpolationMode::SurfelSh => "radiance-surfel SH",
             GiInterpolationMode::ChebyshevNormals => "Chebyshev + normals",
             GiInterpolationMode::ProbeOnly => "pure probe interpolation",
         }
@@ -3722,12 +3716,6 @@ struct GiImage {
     view: vk::ImageView,
 }
 
-#[derive(Clone, Copy)]
-struct SurfelTable {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-}
-
 struct SurfelField {
     records_buffers: [vk::Buffer; 2],
     records_memories: [vk::DeviceMemory; 2],
@@ -3743,13 +3731,11 @@ struct GiResources {
     lum: [[GiImage; 3]; 2],
     moments: [GiImage; 2],
     normals: [GiImage; 2],
-    surfel_table: Option<SurfelTable>,
     surfel_field: Option<SurfelField>,
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
     update_pipeline: vk::Pipeline,
     update_pipeline_ray: Option<vk::Pipeline>,
-    surfel_pipeline: Option<vk::Pipeline>,
     surfel_discovery_pipeline: Option<vk::Pipeline>,
     surfel_radiance_pipeline: Option<vk::Pipeline>,
     surfel_bvh_pipeline: Option<vk::Pipeline>,
@@ -4118,15 +4104,6 @@ unsafe fn create_gi_resources(
     } else {
         None
     };
-    let surfel_pipeline = if core.ray_query_supported {
-        Some(create_compute_pipeline(
-            &core.device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/gi_surfel_comp_ray.spv")),
-            pipeline_layout,
-        )?)
-    } else {
-        None
-    };
     let surfel_discovery_pipeline = if core.ray_query_supported {
         Some(create_compute_pipeline(
             &core.device,
@@ -4343,18 +4320,6 @@ unsafe fn create_gi_resources(
                 0,
                 vk::WHOLE_SIZE,
             );
-            // A valid placeholder keeps the optional surfel binding present
-            // without allocating the table outside surfel mode. The shader's
-            // runtime mode check prevents every access in those modes.
-            write_buffer_descriptor(
-                &core.device,
-                set,
-                31,
-                vk::DescriptorType::STORAGE_BUFFER,
-                scene.chunk_buffer,
-                0,
-                vk::WHOLE_SIZE,
-            );
             write_buffer_descriptor(
                 &core.device,
                 set,
@@ -4393,13 +4358,11 @@ unsafe fn create_gi_resources(
         lum,
         moments,
         normals,
-        surfel_table: None,
         surfel_field,
         pipeline_layout,
         copy_pipeline,
         update_pipeline,
         update_pipeline_ray,
-            surfel_pipeline,
             surfel_discovery_pipeline,
             surfel_radiance_pipeline,
             surfel_bvh_pipeline,
@@ -4508,8 +4471,6 @@ struct GraphicsResources {
     hud_pipeline: vk::Pipeline,
     /// Unlit, depth-tested wireframe spheres at DDGI probe centers.
     probe_pipeline: vk::Pipeline,
-    /// Lines from probe centers to the surfels whose links they recorded.
-    surfel_link_pipeline: vk::Pipeline,
     /// Small normal/tangent crosses at published path-traced radiance surfels.
     surfel_debug_pipeline: vk::Pipeline,
     /// Depth-only world pass for the cascaded shadow map.
@@ -5023,23 +4984,6 @@ unsafe fn create_graphics_resources(
         false,
         vk::PrimitiveTopology::LINE_LIST,
     )?;
-    let surfel_link_pipeline = create_graphics_pipeline_depth_write(
-        &core.device,
-        &GraphicsPipelineDesc {
-            vert: include_bytes!(concat!(env!("OUT_DIR"), "/surfel_link_vert.spv")),
-            frag: include_bytes!(concat!(env!("OUT_DIR"), "/surfel_link_frag.spv")),
-            vertex_bindings: &[],
-            vertex_attributes: &[],
-            color_formats: &probe_color_formats,
-            depth_format: DEPTH_FORMAT,
-            depth_test: true,
-            blend: false,
-            cull_mode: vk::CullModeFlags::NONE,
-            layout: pipeline_layout,
-        },
-        false,
-        vk::PrimitiveTopology::LINE_LIST,
-    )?;
     let surfel_debug_pipeline = create_graphics_pipeline_depth_write(
         &core.device,
         &GraphicsPipelineDesc {
@@ -5285,7 +5229,6 @@ unsafe fn create_graphics_resources(
         impostor_trace_pipeline_ray,
         hud_pipeline,
         probe_pipeline,
-        surfel_link_pipeline,
         surfel_debug_pipeline,
         shadow_pipeline,
         tonemap_pipeline_ix,
@@ -5383,7 +5326,6 @@ unsafe fn create_gfx_set_layout(
         ));
         bindings.push(binding(14, vk::DescriptorType::STORAGE_BUFFER, frag));
     }
-    bindings.push(binding(31, vk::DescriptorType::STORAGE_BUFFER, frag));
     bindings.push(binding(42, vk::DescriptorType::STORAGE_BUFFER, frag));
     bindings.push(binding(43, vk::DescriptorType::STORAGE_BUFFER, frag));
     bindings.push(binding(44, vk::DescriptorType::STORAGE_BUFFER, frag));
@@ -5436,7 +5378,6 @@ unsafe fn create_compute_set_layout(
         ));
         bindings.push(binding(14, vk::DescriptorType::STORAGE_BUFFER, compute));
     }
-    bindings.push(binding(31, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(42, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(43, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(44, vk::DescriptorType::STORAGE_BUFFER, compute));
@@ -6382,8 +6323,8 @@ pub struct Renderer {
     trace_mode: TraceMode,
     /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
-    /// Probe interpolation mode: pure Chebyshev, surfel gating, normals, or
-    /// unweighted five-node square-pyramid probe interpolation.
+    /// Probe interpolation mode: pure Chebyshev, radiance-surfel SH, normals,
+    /// or unweighted five-node square-pyramid probe interpolation.
     gi_mode: GiInterpolationMode,
     /// Off, probe spheres, or probe spheres plus surfel-link lines.
     probe_debug_mode: ProbeDebugMode,
@@ -6900,17 +6841,26 @@ impl Renderer {
         self.ix_style_gi_weighting
     }
 
-    /// Cycle pure Chebyshev -> surfel gating -> Chebyshev + normal agreement
-    /// -> pure probe interpolation.
+    /// Cycle pure Chebyshev -> Chebyshev + normal agreement -> pure probe
+    /// interpolation. In SURFEL trace mode the cycle also includes the
+    /// radiance-surfel SH selector.
     /// GI updates and final shading use the same mode; clear its history.
     pub fn cycle_gi_interpolation_mode(&mut self) -> GiInterpolationMode {
-        self.gi_mode = match self.gi_mode {
-            GiInterpolationMode::Chebyshev => GiInterpolationMode::Surfel,
-            GiInterpolationMode::Surfel => GiInterpolationMode::ChebyshevNormals,
-            GiInterpolationMode::ChebyshevNormals => GiInterpolationMode::ProbeOnly,
-            GiInterpolationMode::ProbeOnly => GiInterpolationMode::Chebyshev,
-        };
-        if self.trace_mode != TraceMode::SurfelRadiance {
+        if self.trace_mode == TraceMode::SurfelRadiance {
+            self.gi_mode = match self.gi_mode {
+                GiInterpolationMode::Chebyshev => GiInterpolationMode::SurfelSh,
+                GiInterpolationMode::SurfelSh => GiInterpolationMode::ChebyshevNormals,
+                GiInterpolationMode::ChebyshevNormals => GiInterpolationMode::ProbeOnly,
+                GiInterpolationMode::ProbeOnly => GiInterpolationMode::Chebyshev,
+            };
+        } else {
+            self.gi_mode = match self.gi_mode {
+                GiInterpolationMode::Chebyshev | GiInterpolationMode::SurfelSh => {
+                    GiInterpolationMode::ChebyshevNormals
+                }
+                GiInterpolationMode::ChebyshevNormals => GiInterpolationMode::ProbeOnly,
+                GiInterpolationMode::ProbeOnly => GiInterpolationMode::Chebyshev,
+            };
             self.reset_gi();
         }
         self.gi_mode
@@ -6933,8 +6883,7 @@ impl Renderer {
     pub fn cycle_probe_debug_mode(&mut self) -> ProbeDebugMode {
         self.probe_debug_mode = match self.probe_debug_mode {
             ProbeDebugMode::Off => ProbeDebugMode::Spheres,
-            ProbeDebugMode::Spheres => ProbeDebugMode::SpheresAndLinks,
-            ProbeDebugMode::SpheresAndLinks => ProbeDebugMode::Surfels,
+            ProbeDebugMode::Spheres => ProbeDebugMode::Surfels,
             ProbeDebugMode::Surfels => ProbeDebugMode::Off,
         };
         self.probe_debug_mode
@@ -7503,9 +7452,6 @@ impl Renderer {
             cmd_clear_gi_set(dev, cb, &self.gi.lum[1]);
             cmd_clear_gi_set(dev, cb, &self.gi.moments);
             cmd_clear_gi_set(dev, cb, &self.gi.normals);
-            if let Some(table) = self.gi.surfel_table {
-                dev.cmd_fill_buffer(cb, table.buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
-            }
             if let Some(field) = &self.gi.surfel_field {
                 for buffer in field.records_buffers {
                     dev.cmd_fill_buffer(cb, buffer, 0, SURFEL_RADIANCE_BYTES, 0);
@@ -7559,58 +7505,6 @@ impl Renderer {
                     cb,
                     vk::PipelineStageFlags2::TRANSFER,
                     vk::AccessFlags2::TRANSFER_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                );
-            }
-        }
-
-        // Discover every surfel link before any slice of this sweep consumes
-        // probe data. This is a full-grid dispatch over all lattice nodes,
-        // independent of the per-slice GI update below.
-        if gi_slice == 0
-            && self.gi_mode == GiInterpolationMode::Surfel
-            && matches!(self.trace_mode, TraceMode::JTrace | TraceMode::Raycast)
-            && self.gi.surfel_table.is_some()
-        {
-            if let Some(surfel_pipeline) = self.gi.surfel_pipeline {
-                dev.cmd_bind_pipeline(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    surfel_pipeline,
-                );
-                dev.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.gi.pipeline_layout,
-                    0,
-                    &[compute_set],
-                    &[],
-                );
-                let surfel_push = GiPush {
-                    range: [0, GI_WZ, 0, 0],
-                    frame: gi_frame,
-                    vis_bins: GI_VIS_W * GI_VIS_H,
-                    pad: [0; 2],
-                };
-                dev.cmd_push_constants(
-                    cb,
-                    self.gi.pipeline_layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&surfel_push),
-                );
-                dev.cmd_dispatch(
-                    cb,
-                    (GI_WX as u32).div_ceil(4),
-                    (GI_WY as u32).div_ceil(4),
-                    (GI_STORAGE_WZ as u32).div_ceil(4),
-                );
-                barrier_memory(
-                    dev,
-                    cb,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_WRITE,
                     vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
                 );
@@ -8340,10 +8234,7 @@ impl Renderer {
             dev.cmd_bind_vertex_buffers(cb, 0, &[self.scene.world_vb], &[0]);
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline);
             dev.cmd_draw(cb, self.scene.shadow_vertex_count, 1, 0, 0);
-            if matches!(
-                self.probe_debug_mode,
-                ProbeDebugMode::Spheres | ProbeDebugMode::SpheresAndLinks
-            ) {
+            if self.probe_debug_mode == ProbeDebugMode::Spheres {
                 dev.cmd_bind_pipeline(
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -8356,16 +8247,6 @@ impl Renderer {
                     0,
                     0,
                 );
-            }
-            if self.probe_debug_mode == ProbeDebugMode::SpheresAndLinks
-                && self.gi.surfel_table.is_some()
-            {
-                dev.cmd_bind_pipeline(
-                    cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.gfx.surfel_link_pipeline,
-                );
-                dev.cmd_draw(cb, 4, GI_SURFEL_TABLE_SIZE, 0, 0);
             }
             if self.probe_debug_mode == ProbeDebugMode::Surfels
                 && self.gi_enabled
@@ -8705,87 +8586,12 @@ impl Renderer {
 
     /// Renders one frame. `eye`, `yaw` and `pitch` are the first-person camera.
     pub fn render(&mut self, eye: Vec3, yaw: f32, pitch: f32) -> Result<(), String> {
-        unsafe {
-            self.refresh_surfel_table()?;
-        }
         self.camera_underwater = self.camera_water.contains(eye);
         if self.headless.is_some() {
             unsafe { self.render_headless(eye, yaw, pitch) }
         } else {
             unsafe { self.render_window(eye, yaw, pitch) }
         }
-    }
-
-    fn surfel_links_active(&self) -> bool {
-        self.gi_enabled
-            && self.gi_mode == GiInterpolationMode::Surfel
-            && matches!(self.trace_mode, TraceMode::JTrace | TraceMode::Raycast)
-    }
-
-    unsafe fn write_surfel_binding(&self, buffer: vk::Buffer) {
-        let device = &self.core.device;
-        for frame in 0..MAX_FRAMES_IN_FLIGHT {
-            for front in 0..2 {
-                for set in [self.gi.compute_sets[frame][front], self.gfx.sets[frame][front]] {
-                    write_buffer_descriptor(
-                        device,
-                        set,
-                        31,
-                        vk::DescriptorType::STORAGE_BUFFER,
-                        buffer,
-                        0,
-                        vk::WHOLE_SIZE,
-                    );
-                }
-            }
-        }
-    }
-
-    /// Allocates the fixed surfel table only while surfel interpolation really
-    /// uses it, and releases it again when the selected mode stops using it.
-    unsafe fn refresh_surfel_table(&mut self) -> Result<(), String> {
-        let active = self.surfel_links_active();
-        if active == self.gi.surfel_table.is_some() {
-            return Ok(());
-        }
-        vk_try!(
-            self.core.device.device_wait_idle(),
-            "wait for surfel mode change"
-        );
-        if active {
-            let (buffer, memory) = self.core.create_buffer(
-                GI_SURFEL_TABLE_BYTES,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )?;
-            let clear = self.core.one_time(|device, cb| {
-                device.cmd_fill_buffer(cb, buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
-                barrier_memory(
-                    device,
-                    cb,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                );
-            });
-            if let Err(e) = clear {
-                destroy_buffer(&self.core.device, buffer, memory);
-                return Err(e);
-            }
-            self.write_surfel_binding(buffer);
-            self.gi.surfel_table = Some(SurfelTable { buffer, memory });
-            println!(
-                "surfel index: allocated {} MiB",
-                GI_SURFEL_TABLE_BYTES / (1024 * 1024)
-            );
-        } else if let Some(table) = self.gi.surfel_table.take() {
-            self.write_surfel_binding(self.scene.chunk_buffer);
-            destroy_buffer(&self.core.device, table.buffer, table.memory);
-            println!("surfel index: released");
-        }
-        Ok(())
     }
 
     unsafe fn update_hud(
@@ -8921,7 +8727,7 @@ impl Renderer {
             self.uses_unweighted_probe_lookup() as u8 as f32,
             swapchain_extent.height as f32,
         ];
-        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
+        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::SurfelSh) as u8 as f32;
         ubo.surfel_params[1] = (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
         // PATH may read the probe field only after the background solve has
         // published a complete, graphics-idle generation. During the batched
@@ -9248,7 +9054,7 @@ impl Renderer {
             self.uses_unweighted_probe_lookup() as u8 as f32,
             height as f32,
         ];
-        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
+        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::SurfelSh) as u8 as f32;
         ubo.surfel_params[1] = (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
         // PATH may read the probe field only after the background solve has
         // published a complete, graphics-idle generation. During the batched
@@ -9495,7 +9301,6 @@ impl Drop for Renderer {
             }
             dev.destroy_pipeline(self.gfx.hud_pipeline, None);
             dev.destroy_pipeline(self.gfx.probe_pipeline, None);
-            dev.destroy_pipeline(self.gfx.surfel_link_pipeline, None);
             dev.destroy_pipeline(self.gfx.surfel_debug_pipeline, None);
             dev.destroy_pipeline(self.gfx.shadow_pipeline, None);
             dev.destroy_pipeline(self.gfx.tonemap_pipeline_ix, None);
@@ -9522,9 +9327,6 @@ impl Drop for Renderer {
             if let Some(pipeline) = self.gi.update_pipeline_ray {
                 dev.destroy_pipeline(pipeline, None);
             }
-            if let Some(pipeline) = self.gi.surfel_pipeline {
-                dev.destroy_pipeline(pipeline, None);
-            }
             if let Some(pipeline) = self.gi.surfel_discovery_pipeline {
                 dev.destroy_pipeline(pipeline, None);
             }
@@ -9548,9 +9350,6 @@ impl Drop for Renderer {
             }
             for img in &self.gi.normals {
                 destroy_image(dev, img.image, img.memory, img.view);
-            }
-            if let Some(table) = self.gi.surfel_table {
-                destroy_buffer(dev, table.buffer, table.memory);
             }
             if let Some(field) = &self.gi.surfel_field {
                 for side in 0..2 { // side is the ping-pong buffer index (0 or 1)

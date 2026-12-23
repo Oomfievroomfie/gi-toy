@@ -448,15 +448,6 @@ void main() {
                 momentDir = probeToHit / rayDepth;
             }
         }
-        if (traceType == 3 && u.surfel_params.x > 0.5
-            && rayHit && !rejectedBackface) {
-            float hitDist = length(h.pos - probePos);
-            if (hitDist <= 3.0) {
-                // The normal non-jittered GI ray already found this first
-                // front-facing surface: record the free probe-surfel link.
-                giSurfelInsert(h.pos, h.normal, c);
-            }
-        }
         if (traceType != 5 && rayHit && !rejectedBackface) {
             // Bilinear/triangle-weighted splat over the four neighboring
             // texels. Route seam-crossing taps to the matching texel of the
