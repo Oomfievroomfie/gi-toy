@@ -3891,7 +3891,7 @@ unsafe fn create_gi_resources(
         let mut grid_memories = [vk::DeviceMemory::null(); 2];
         let surfel_usage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
-        for side in 0..2 {
+        for side in 0..2 { // side is the ping-pong buffer index (0 or 1)
             let (buffer, memory) = core.create_buffer(
                 SURFEL_RADIANCE_BYTES,
                 surfel_usage,
@@ -7272,10 +7272,10 @@ impl Renderer {
         let compute_set = self.gi.compute_sets[frame_slot][gi_front];
 
         if gi_slice == 0 && self.trace_mode == TraceMode::SurfelRadiance {
-            // Seed this sweep's unpublished surfel side from the front that
-            // graphics is currently reading. Discoveries and radiance updates
-            // below only touch the back side, so the visible field can advance
-            // at the next sweep boundary without a read/write race.
+            // Seed this sweep's unpublished back surfel buffer from the front
+            // buffer that graphics is currently reading. Discoveries and radiance
+            // updates below only touch the back buffer, so the visible field can
+            // advance at the next sweep boundary without a read/write race.
             if let Some(field) = &self.gi.surfel_field {
                 let records_copy = vk::BufferCopy::default().size(SURFEL_RADIANCE_BYTES);
                 let grid_copy = vk::BufferCopy::default().size(SURFEL_GRID_BYTES);
@@ -9591,7 +9591,7 @@ impl Drop for Renderer {
                 destroy_buffer(dev, table.buffer, table.memory);
             }
             if let Some(field) = &self.gi.surfel_field {
-                for side in 0..2 {
+                for side in 0..2 { // side is the ping-pong buffer index (0 or 1)
                     destroy_buffer(
                         dev,
                         field.records_buffers[side],

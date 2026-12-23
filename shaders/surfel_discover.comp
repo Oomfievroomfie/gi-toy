@@ -4,11 +4,11 @@
 // World-space surfel discovery. Every lattice node shoots its own rotated
 // Fibonacci ray set into the geometry each sweep; hits become candidate
 // surfels at exact world-space positions. This runs independently of the
-// view, the screen, and probe radiance, and writes the unpublished surfel
-// side that is copied from the previously published field at sweep start.
+// view, the screen, and probe radiance, and writes the unpublished back buffer
+// that is copied from the previously published front buffer at sweep start.
 #define GI_VIS_BINDING 15
 #define GI_VIS_DST_BINDING 16
-#define GI_SURFEL_WRITE_SIDE
+#define GI_SURFEL_WRITE_SIDE // select the back buffer of the front/back ping-pong
 #include "common.glsl"
 
 layout(push_constant) uniform Push {

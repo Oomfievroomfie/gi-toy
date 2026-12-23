@@ -541,11 +541,11 @@ layout(std430, set = 0, binding = SURFEL_GRID_BACK_BINDING) buffer RadianceSurfe
     uint radiance_surfel_grid[];
 } u_surfel_grid_back;
 
-// Discovery and radiance accumulation work on the unpublished side. Graphics
-// always read the front side, so surfels can be displayed after every sweep
-// without racing the next sweep's writes. The front side is copied to the back
-// at each sweep start.
-#ifdef GI_SURFEL_WRITE_SIDE
+// Discovery and radiance accumulation write the unpublished back buffer.
+// Graphics always reads the front buffer, so surfels can be displayed after
+// every sweep without racing the next sweep's writes. The front buffer is
+// copied to the back buffer at each sweep start.
+#ifdef GI_SURFEL_WRITE_SIDE // select the back buffer of the front/back ping-pong
 #define u_surfel_records u_surfel_records_back
 #define u_surfel_grid u_surfel_grid_back
 #else

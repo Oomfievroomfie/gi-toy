@@ -6,7 +6,7 @@
 // and radiance; shading delegates to a separate compact lookup structure.
 #define GI_VIS_BINDING 15
 #define GI_VIS_DST_BINDING 16
-#define GI_SURFEL_WRITE_SIDE
+#define GI_SURFEL_WRITE_SIDE // select the back buffer of the front/back ping-pong
 #include "common.glsl"
 
 layout(push_constant) uniform Push {
