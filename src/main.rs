@@ -433,8 +433,11 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         }
     }
     if opts.trace_mode == vk::TraceMode::SurfelRadiance {
-        if let Some(count) = unsafe { renderer.surfel_count()? } {
-            println!("headless: {} path-traced radiance surfels active", count);
+        if let Some((allocated, live)) = unsafe { renderer.surfel_counts()? } {
+            println!(
+                "headless: {} path-traced radiance surfels live ({} allocated)",
+                live, allocated
+            );
         }
     }
     if steady_frames > 0 {

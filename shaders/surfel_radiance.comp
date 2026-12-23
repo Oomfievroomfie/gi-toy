@@ -34,12 +34,26 @@ void main() {
         return;
     }
     RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
-    if (surfel.radiance.w >= SURFEL_MAX_HISTORY) {
+    if (surfel.position.w < 0.0) {
         return;
     }
 
     vec3 p = surfel.position.xyz;
     vec3 n = normalize(surfel.normal.xyz);
+    // Resolve close, similarly oriented pairs by keeping the lower ID. Every
+    // pair is checked by exact position/normal, including pairs straddling
+    // acceleration-structure cell boundaries; bucket identity alone never
+    // decides uniqueness.
+    if (giRadianceSurfelDominated(id, p, n)) {
+        surfel.position.w = -1.0;
+        u_surfel_records.radiance_surfels[id] = surfel;
+        atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 0xFFFFFFFFu);
+        return;
+    }
+    if (surfel.radiance.w >= SURFEL_MAX_HISTORY) {
+        return;
+    }
+
     // A runtime-opaque bound keeps this loop rolled. Four paths per sweep
     // accumulate 64 samples over the fixed sixteen-sweep GI budget.
     int samples = int(u.cube_dims.w) - 4;

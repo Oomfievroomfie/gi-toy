@@ -27,7 +27,7 @@ void main() {
         return;
     }
     RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
-    if (surfel.radiance.w <= 0.0) {
+    if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         v_color = vec4(0.0);
         return;

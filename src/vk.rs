@@ -65,7 +65,7 @@ const GI_SURFEL_TABLE_BYTES: u64 = GI_SURFEL_TABLE_SIZE as u64 * 8;
 const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 18;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[f32; 12]>() as u64;
 const SURFEL_RADIANCE_BYTES: u64 = SURFEL_RADIANCE_CAPACITY as u64 * SURFEL_RECORD_BYTES;
-const SURFEL_GRID_BUCKETS: u64 = (WX as u64) * (WY as u64) * (WZ as u64) * 6 + 1;
+const SURFEL_GRID_BUCKETS: u64 = (WX as u64) * (WY as u64) * (WZ as u64) * 6 + 2;
 const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
@@ -6582,9 +6582,10 @@ impl Renderer {
         self.gi.progress_in_flight
     }
 
-    /// Diagnostic count of allocated radiance surfels. This blocks until the
-    /// four-byte readback completes and is intended for end-of-run reporting.
-    pub unsafe fn surfel_count(&self) -> Result<Option<u32>, String> {
+    /// Diagnostic `(allocated, live)` radiance surfel counts. This blocks
+    /// until the eight-byte readback completes and is intended for end-of-run
+    /// reporting.
+    pub unsafe fn surfel_counts(&self) -> Result<Option<(u32, u32)>, String> {
         let Some(field) = &self.gi.surfel_field else {
             return Ok(None);
         };
@@ -6593,11 +6594,11 @@ impl Renderer {
             "wait for surfel count readback"
         );
         let (staging, staging_memory) = self.core.create_buffer(
-            4,
+            8,
             vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
-        let copy = vk::BufferCopy::default().size(4);
+        let copy = vk::BufferCopy::default().size(8);
         let copy_result = self.core.one_time(|device, cb| {
             device.cmd_copy_buffer(
                 cb,
@@ -6618,12 +6619,13 @@ impl Renderer {
             let ptr = vk_try!(
                 self.core
                     .device
-                    .map_memory(staging_memory, 0, 4, vk::MemoryMapFlags::empty(),),
-                "map surfel count"
+                    .map_memory(staging_memory, 0, 8, vk::MemoryMapFlags::empty(),),
+                "map surfel counts"
             ) as *const u32;
-            let count = std::ptr::read_volatile(ptr);
+            let allocated = std::ptr::read_volatile(ptr);
+            let live = std::ptr::read_volatile(ptr.add(1));
             self.core.device.unmap_memory(staging_memory);
-            Ok(Some(count))
+            Ok(Some((allocated, live)))
         } else {
             copy_result.map(|_| None)
         };
