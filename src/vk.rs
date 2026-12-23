@@ -5132,15 +5132,6 @@ unsafe fn create_graphics_resources(
                 0,
                 vk::WHOLE_SIZE,
             );
-            write_buffer_descriptor(
-                &core.device,
-                set,
-                31,
-                vk::DescriptorType::STORAGE_BUFFER,
-                scene.chunk_buffer,
-                0,
-                vk::WHOLE_SIZE,
-            );
             let (records_front, records_back, grid_front, grid_back) =
                 match &gi.surfel_field {
                     Some(field) => (
