@@ -574,8 +574,9 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
         return;
     }
     vec3 n = normalize(normal);
-    uint bucket = 2u + giRadianceSurfelCell(point) * 6u
-        + uint(giRadianceSurfelBin(n));
+    int bin = giRadianceSurfelBin(n);
+    uint cellBase = 2u + giRadianceSurfelCell(point) * 7u;
+    uint bucket = cellBase + uint(bin);
     // 0 = empty, 0xFFFFFFFF = claimed while its record is being written,
     // otherwise bucket = surfel index + 1.
     if (atomicCompSwap(
@@ -603,6 +604,7 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     // the record before making its index visible to concurrent discoveries.
     memoryBarrierBuffer();
     u_surfel_grid.radiance_surfel_grid[bucket] = id + 1u;
+    atomicOr(u_surfel_grid.radiance_surfel_grid[cellBase + 6u], 1u << uint(bin));
     atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 1u);
 }
 
@@ -627,6 +629,8 @@ vec3 giRadianceSurfelLookup(
     // distance fade replacing the original radial support.
     const float PLANE_TOLERANCE = 0.2;
     const float PLANE_TOLERANCE2 = PLANE_TOLERANCE * PLANE_TOLERANCE;
+    float planeHalfExtent = 0.5
+        * (abs(normal.x) + abs(normal.y) + abs(normal.z));
     ivec3 dims = u.dims.xyz;
     // Runtime cell range for the larger planar support radius.
     ivec3 lo = max(ivec3(floor(surfacePoint - vec3(RADIUS))), ivec3(0));
@@ -637,9 +641,30 @@ vec3 giRadianceSurfelLookup(
         for (int cy = lo.y; cy <= hi.y; cy++) {
             for (int cx = lo.x; cx <= hi.x; cx++) {
                 ivec3 cell = ivec3(cx, cy, cz);
+                vec3 cellMin = vec3(cell);
+                vec3 cellMax = cellMin + vec3(1.0);
+                float cellPlaneOffset = dot(
+                    normal, cellMin + vec3(0.5) - surfacePoint
+                );
+                if (abs(cellPlaneOffset) > PLANE_TOLERANCE + planeHalfExtent) {
+                    continue;
+                }
+                vec3 nearestCellPoint = clamp(surfacePoint, cellMin, cellMax);
+                vec3 toCell = nearestCellPoint - surfacePoint;
+                if (dot(toCell, toCell) >= RADIUS2) {
+                    continue;
+                }
                 uint cellIndex = uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
+                uint cellBase = 2u + cellIndex * 7u;
+                uint mask = u_surfel_grid.radiance_surfel_grid[cellBase + 6u];
+                if (mask == 0u) {
+                    continue;
+                }
                 for (int bin = 0; bin < 6; bin++) {
-                    uint bucket = 2u + cellIndex * 6u + uint(bin);
+                    if ((mask & (1u << uint(bin))) == 0u) {
+                        continue;
+                    }
+                    uint bucket = cellBase + uint(bin);
                     uint stored = u_surfel_grid.radiance_surfel_grid[bucket];
                     if (stored == 0u || stored >= 0x80000000u) {
                         continue;
@@ -708,9 +733,17 @@ bool giRadianceSurfelDominated(uint id, vec3 position, vec3 normal) {
                     continue;
                 }
                 uint cellIndex = uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
+                uint cellBase = 2u + cellIndex * 7u;
+                uint mask = u_surfel_grid.radiance_surfel_grid[cellBase + 6u];
+                if (mask == 0u) {
+                    continue;
+                }
                 for (int bin = 0; bin < 6; bin++) {
+                    if ((mask & (1u << uint(bin))) == 0u) {
+                        continue;
+                    }
                     uint stored = u_surfel_grid.radiance_surfel_grid[
-                        2u + cellIndex * 6u + uint(bin)
+                        cellBase + uint(bin)
                     ];
                     if (stored == 0u || stored >= 0x80000000u) {
                         continue;
