@@ -295,5 +295,48 @@ void main() {
             id | (positionExtra << 18);
         u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u + 1u] =
             metadata;
+        return;
+    }
+
+    if (phase == 10u) {
+        // Tight per-cell bounds of the exact quantized surfel positions, used
+        // to reject whole cell lists before scanning their entries.
+        uint cell = gl_GlobalInvocationID.x;
+        if (cell >= cellCount) {
+            return;
+        }
+        uint count = u_surfel_grid.radiance_surfel_grid[countBase + cell];
+        if (count == 0u) {
+            return;
+        }
+        uint end = u_surfel_grid.radiance_surfel_grid[offsetBase + cell];
+        uint start = end - count;
+        uint minX = 255u;
+        uint minY = 255u;
+        uint minZ = 127u;
+        uint maxX = 0u;
+        uint maxY = 0u;
+        uint maxZ = 0u;
+        for (uint i = 0u; i < count; i++) {
+            uint entryWord = entryBase + (start + i) * 2u;
+            uint idWord = u_surfel_grid.radiance_surfel_grid[entryWord];
+            uint metadata = u_surfel_grid.radiance_surfel_grid[entryWord + 1u];
+            uint extra = idWord >> 18;
+            uint positionCode = metadata >> GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT;
+            uint qx = ((positionCode & 7u) << 5) | (extra & 31u);
+            uint qy = (((positionCode >> 3) & 7u) << 5) | ((extra >> 5) & 31u);
+            uint qz = (((positionCode >> 6) & 7u) << 4) | ((extra >> 10) & 15u);
+            minX = min(minX, qx);
+            minY = min(minY, qy);
+            minZ = min(minZ, qz);
+            maxX = max(maxX, qx);
+            maxY = max(maxY, qy);
+            maxZ = max(maxZ, qz);
+        }
+        uint boundsBase = giRadianceSurfelCellBoundBase() + cell * 2u;
+        u_surfel_grid.radiance_surfel_grid[boundsBase] =
+            minX | (minY << 8) | (minZ << 16);
+        u_surfel_grid.radiance_surfel_grid[boundsBase + 1u] =
+            maxX | (maxY << 8) | (maxZ << 16);
     }
 }

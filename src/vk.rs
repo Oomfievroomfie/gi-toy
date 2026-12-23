@@ -72,11 +72,13 @@ const SURFEL_CSR_WORDS: u64 = SURFEL_CELL_COUNT * 2
     + 2 * SURFEL_RADIANCE_CAPACITY as u64
     + (SURFEL_CELL_COUNT + 255) / 256;
 const SURFEL_OCCUPANCY_WORDS: u64 = (SURFEL_CELL_COUNT * 6 * 2 + 31) / 32;
+const SURFEL_CELL_BOUND_WORDS: u64 = SURFEL_CELL_COUNT * 2;
 const SURFEL_GRID_BUCKETS: u64 = 4
     + SURFEL_BVH_NODE_WORDS
     + SURFEL_BVH_SORT_WORDS
     + SURFEL_CSR_WORDS
-    + SURFEL_OCCUPANCY_WORDS;
+    + SURFEL_OCCUPANCY_WORDS
+    + SURFEL_CELL_BOUND_WORDS;
 const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
@@ -7593,6 +7595,14 @@ impl Renderer {
                     [9, 0, 0, 0],
                     gi_frame,
                     groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [10, 0, 0, 0],
+                    gi_frame,
+                    cell_groups,
                 );
                 barrier_memory(
                     dev,

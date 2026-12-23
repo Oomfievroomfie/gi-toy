@@ -590,6 +590,11 @@ uint giRadianceSurfelOccupancyBase() {
         + (giRadianceSurfelCellCount() + 255u) / 256u;
 }
 
+uint giRadianceSurfelCellBoundBase() {
+    return giRadianceSurfelOccupancyBase()
+        + (giRadianceSurfelCellCount() * 6u * 2u + 31u) / 32u;
+}
+
 const uint GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK = 127u;
 const uint GI_RADIANCE_SURFEL_ENTRY_ID_MASK = (1u << 18) - 1u;
 const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 21u;
@@ -772,6 +777,7 @@ vec3 giRadianceSurfelLookup(
     uint countBase = giRadianceSurfelCsrCountBase();
     uint offsetBase = giRadianceSurfelCsrOffsetBase();
     uint entryBase = giRadianceSurfelCsrEntryBase();
+    uint boundBase = giRadianceSurfelCellBoundBase();
     vec3 sum = vec3(0.0);
     float weightSum = 0.0;
     for (int cz = lo.z; cz <= hi.z; cz++) {
@@ -796,6 +802,30 @@ vec3 giRadianceSurfelLookup(
                     countBase + cellIndex
                 ];
                 if (count == 0u) {
+                    continue;
+                }
+                uint boundWord = boundBase + cellIndex * 2u;
+                uint packedMin = u_surfel_grid.radiance_surfel_grid[boundWord];
+                uint packedMax = u_surfel_grid.radiance_surfel_grid[boundWord + 1u];
+                vec3 tightMin = cellMin + vec3(
+                    float(packedMin & 255u) / 256.0,
+                    float((packedMin >> 8) & 255u) / 256.0,
+                    float((packedMin >> 16) & 255u) / 128.0
+                );
+                vec3 tightMax = cellMin + vec3(
+                    float((packedMax & 255u) + 1u) / 256.0,
+                    float(((packedMax >> 8) & 255u) + 1u) / 256.0,
+                    float(((packedMax >> 16) & 255u) + 1u) / 128.0
+                );
+                vec3 tightCenter = 0.5 * (tightMin + tightMax);
+                vec3 tightHalf = 0.5 * (tightMax - tightMin);
+                if (abs(dot(normal, tightCenter - surfacePoint))
+                    > PLANE_TOLERANCE + dot(abs(normal), tightHalf)) {
+                    continue;
+                }
+                vec3 nearestTight = clamp(surfacePoint, tightMin, tightMax);
+                vec3 toTight = nearestTight - surfacePoint;
+                if (dot(toTight, toTight) >= RADIUS2) {
                     continue;
                 }
                 uint end = u_surfel_grid.radiance_surfel_grid[
