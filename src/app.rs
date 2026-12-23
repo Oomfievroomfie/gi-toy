@@ -376,7 +376,7 @@ impl ApplicationHandler for App {
             }
         };
         renderer.set_sunlight_mode(SunlightMode::SunAndShadow);
-        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, X slow movement, mouse look, G cycle lighting (GI / no GI), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug / impostor trace), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / PATH / IX), K toggle final GI visibility weighting, L cycle GI interpolation (Chebyshev / surfel / normals), P cycle probe debug, T toggle reflection DDA debug, U toggle vsync, M cycle sunlight (sun+shadow / just sun / ambient only), F12 screenshot, Esc release mouse.");
+        println!("controls: click to capture the mouse; WASD fly, Space up, Shift down, Ctrl boost, X slow movement, mouse look, G cycle lighting (GI / no GI), R reset GI, V cycle view (mesh / impostor debug / lit impostor debug / impostor trace), N cycle 34/32/26/16 impostor views, B cycle trace type (J-TRACE / Raycast / SURFEL / PATH / IX), K toggle final GI visibility weighting, L cycle GI interpolation (Chebyshev / surfel / normals), P cycle probe debug, T toggle reflection DDA debug, U toggle vsync, M cycle sunlight (sun+shadow / just sun / ambient only), F12 screenshot, Esc release mouse.");
         let (nonempty, draws) = renderer.impostor_stats();
         println!("starting: {nonempty} non-empty metacubes, {draws} impostor view draws queued for incremental rasterization");
         let now = Instant::now();

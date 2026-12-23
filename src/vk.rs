@@ -57,6 +57,16 @@ const GI_VIS_H: i32 = 8;
 /// an exact two-word key; the buffer is cleared with the GI history.
 const GI_SURFEL_TABLE_SIZE: u32 = 1 << 23;
 const GI_SURFEL_TABLE_BYTES: u64 = GI_SURFEL_TABLE_SIZE as u64 * 8;
+/// Fixed-capacity path-traced radiance surfel field. Records are three vec4s:
+/// exact position, exact normal, and mean incident indirect radiance with the
+/// path sample count in alpha. The sparse grid stores one record per occupied
+/// one-unit world cell and dominant normal half-space, plus its active count
+/// in word zero.
+const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 18;
+const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[f32; 12]>() as u64;
+const SURFEL_RADIANCE_BYTES: u64 = SURFEL_RADIANCE_CAPACITY as u64 * SURFEL_RECORD_BYTES;
+const SURFEL_GRID_BUCKETS: u64 = (WX as u64) * (WY as u64) * (WZ as u64) * 6 + 1;
+const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
 /// Number of z slices written per frame while building the next generation.
@@ -150,6 +160,8 @@ pub enum TraceMode {
     ImpostorAll,
     /// 3 = hardware ray query over the opaque triangle mesh.
     Raycast,
+    /// 5 = moment-free probe fallback plus path-traced radiance surfels.
+    SurfelRadiance,
     /// 4 = low-resolution path tracing with probe-guided importance sampling.
     PathTrace,
 }
@@ -160,6 +172,7 @@ impl TraceMode {
             TraceMode::JTrace => "J-TRACE",
             TraceMode::ImpostorAll => "IX",
             TraceMode::Raycast => "RAYCAST",
+            TraceMode::SurfelRadiance => "SURFEL",
             TraceMode::PathTrace => "PATH",
         }
     }
@@ -169,12 +182,19 @@ impl TraceMode {
             TraceMode::JTrace => 1.0,
             TraceMode::ImpostorAll => 2.0,
             TraceMode::Raycast => 3.0,
+            TraceMode::SurfelRadiance => 5.0,
             TraceMode::PathTrace => 4.0,
         }
     }
 
     pub fn uses_ray_query(self) -> bool {
-        matches!(self, TraceMode::JTrace | TraceMode::Raycast | TraceMode::PathTrace)
+        matches!(
+            self,
+            TraceMode::JTrace
+                | TraceMode::Raycast
+                | TraceMode::SurfelRadiance
+                | TraceMode::PathTrace
+        )
     }
 
     pub fn uses_probe_gi(self) -> bool {
@@ -3630,6 +3650,13 @@ struct SurfelTable {
     memory: vk::DeviceMemory,
 }
 
+struct SurfelField {
+    records_buffer: vk::Buffer,
+    records_memory: vk::DeviceMemory,
+    grid_buffer: vk::Buffer,
+    grid_memory: vk::DeviceMemory,
+}
+
 struct GiResources {
     images: [[GiImage; 8]; 2],
     /// Per-probe luminance SH, cached with the RGB SH update so PATH does not
@@ -3639,11 +3666,13 @@ struct GiResources {
     moments: [GiImage; 2],
     normals: [GiImage; 2],
     surfel_table: Option<SurfelTable>,
+    surfel_field: Option<SurfelField>,
     pipeline_layout: vk::PipelineLayout,
     copy_pipeline: vk::Pipeline,
     update_pipeline: vk::Pipeline,
     update_pipeline_ray: Option<vk::Pipeline>,
     surfel_pipeline: Option<vk::Pipeline>,
+    surfel_radiance_pipeline: Option<vk::Pipeline>,
     progress_command_buffer: vk::CommandBuffer,
     progress_command_pool: vk::CommandPool,
     progress_fence: vk::Fence,
@@ -3788,6 +3817,38 @@ unsafe fn create_gi_resources(
             view,
         };
     }
+    let surfel_field = if core.ray_query_supported {
+        let (records_buffer, records_memory) = core.create_buffer(
+            SURFEL_RADIANCE_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let (grid_buffer, grid_memory) = core.create_buffer(
+            SURFEL_GRID_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        core.one_time(|device, cb| {
+            device.cmd_fill_buffer(cb, records_buffer, 0, SURFEL_RADIANCE_BYTES, 0);
+            device.cmd_fill_buffer(cb, grid_buffer, 0, SURFEL_GRID_BYTES, 0);
+            barrier_memory(
+                device,
+                cb,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+        })?;
+        Some(SurfelField {
+            records_buffer,
+            records_memory,
+            grid_buffer,
+            grid_memory,
+        })
+    } else {
+        None
+    };
     // Clear all probes (including the history counts in alpha) to zero.
     core.one_time(|device, cb| {
         let clear = vk::ClearColorValue {
@@ -3970,6 +4031,15 @@ unsafe fn create_gi_resources(
     } else {
         None
     };
+    let surfel_radiance_pipeline = if core.ray_query_supported {
+        Some(create_compute_pipeline(
+            &core.device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/surfel_radiance_comp_ray.spv")),
+            pipeline_layout,
+        )?)
+    } else {
+        None
+    };
     let gi_ubo_size = size_of::<SceneUbo>() as u64;
     let (gi_ubo_buffer, gi_ubo_memory) = core.create_buffer(
         gi_ubo_size,
@@ -4119,6 +4189,28 @@ unsafe fn create_gi_resources(
                 0,
                 vk::WHOLE_SIZE,
             );
+            let (surfel_records, surfel_grid) = match &surfel_field {
+                Some(field) => (field.records_buffer, field.grid_buffer),
+                None => (scene.chunk_buffer, scene.chunk_buffer),
+            };
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                42,
+                vk::DescriptorType::STORAGE_BUFFER,
+                surfel_records,
+                0,
+                vk::WHOLE_SIZE,
+            );
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                43,
+                vk::DescriptorType::STORAGE_BUFFER,
+                surfel_grid,
+                0,
+                vk::WHOLE_SIZE,
+            );
             write_buffer_descriptor(
                 &core.device,
                 set,
@@ -4179,11 +4271,13 @@ unsafe fn create_gi_resources(
         moments,
         normals,
         surfel_table: None,
+        surfel_field,
         pipeline_layout,
         copy_pipeline,
         update_pipeline,
         update_pipeline_ray,
         surfel_pipeline,
+        surfel_radiance_pipeline,
         progress_command_buffer,
         progress_command_pool,
         progress_fence,
@@ -4959,6 +5053,28 @@ unsafe fn create_graphics_resources(
                 0,
                 vk::WHOLE_SIZE,
             );
+            let (surfel_records, surfel_grid) = match &gi.surfel_field {
+                Some(field) => (field.records_buffer, field.grid_buffer),
+                None => (scene.chunk_buffer, scene.chunk_buffer),
+            };
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                42,
+                vk::DescriptorType::STORAGE_BUFFER,
+                surfel_records,
+                0,
+                vk::WHOLE_SIZE,
+            );
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                43,
+                vk::DescriptorType::STORAGE_BUFFER,
+                surfel_grid,
+                0,
+                vk::WHOLE_SIZE,
+            );
             write_sampler_descriptor(
                 &core.device,
                 set,
@@ -5114,6 +5230,8 @@ unsafe fn create_gfx_set_layout(
         bindings.push(binding(14, vk::DescriptorType::STORAGE_BUFFER, frag));
     }
     bindings.push(binding(31, vk::DescriptorType::STORAGE_BUFFER, frag));
+    bindings.push(binding(42, vk::DescriptorType::STORAGE_BUFFER, frag));
+    bindings.push(binding(43, vk::DescriptorType::STORAGE_BUFFER, frag));
     create_set_layout(device, &bindings)
 }
 
@@ -5163,6 +5281,8 @@ unsafe fn create_compute_set_layout(
         bindings.push(binding(14, vk::DescriptorType::STORAGE_BUFFER, compute));
     }
     bindings.push(binding(31, vk::DescriptorType::STORAGE_BUFFER, compute));
+    bindings.push(binding(42, vk::DescriptorType::STORAGE_BUFFER, compute));
+    bindings.push(binding(43, vk::DescriptorType::STORAGE_BUFFER, compute));
     create_set_layout(device, &bindings)
 }
 
@@ -6096,7 +6216,7 @@ pub struct Renderer {
     gi_converged: bool,
     pending_screenshot: Option<PathBuf>,
     billboard_mode: BillboardMode,
-    /// GI/sun-shadow tracing strategy: IX, J-TRACE, Raycast, or low-res PATH.
+    /// GI/sun-shadow tracing strategy: IX, J-TRACE, Raycast, SURFEL, or low-res PATH.
     trace_mode: TraceMode,
     /// Final ray-query GI shading skips Chebyshev moment weights.
     ix_style_gi_weighting: bool,
@@ -6391,6 +6511,50 @@ impl Renderer {
         self.gi.progress_in_flight
     }
 
+    /// Diagnostic count of allocated radiance surfels. This blocks until the
+    /// four-byte readback completes and is intended for end-of-run reporting.
+    pub unsafe fn surfel_count(&self) -> Result<Option<u32>, String> {
+        let Some(field) = &self.gi.surfel_field else {
+            return Ok(None);
+        };
+        vk_try!(
+            self.core.device.device_wait_idle(),
+            "wait for surfel count readback"
+        );
+        let (staging, staging_memory) = self.core.create_buffer(
+            4,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let copy = vk::BufferCopy::default().size(4);
+        let copy_result = self.core.one_time(|device, cb| {
+            device.cmd_copy_buffer(cb, field.grid_buffer, staging, &[copy]);
+            barrier_memory(
+                device,
+                cb,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            );
+        });
+        let result = if copy_result.is_ok() {
+            let ptr = vk_try!(
+                self.core
+                    .device
+                    .map_memory(staging_memory, 0, 4, vk::MemoryMapFlags::empty(),),
+                "map surfel count"
+            ) as *const u32;
+            let count = std::ptr::read_volatile(ptr);
+            self.core.device.unmap_memory(staging_memory);
+            Ok(Some(count))
+        } else {
+            copy_result.map(|_| None)
+        };
+        destroy_buffer(&self.core.device, staging, staging_memory);
+        result
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if self.headless.is_some() {
             return;
@@ -6517,7 +6681,7 @@ impl Renderer {
         self.ray_query_supported
     }
 
-    /// Switch GI/sun-shadow tracing between IX, J-TRACE, Raycast, and PATH.
+    /// Switch GI/sun-shadow tracing between IX, J-TRACE, Raycast, SURFEL, and PATH.
     /// Switching clears the accumulated probe field.
     pub fn set_trace_mode(&mut self, mode: TraceMode) {
         if mode.uses_ray_query() && !self.ray_query_supported {
@@ -6535,7 +6699,8 @@ impl Renderer {
     pub fn cycle_trace_mode(&mut self) -> TraceMode {
         let mut next = match self.trace_mode {
             TraceMode::JTrace => TraceMode::Raycast,
-            TraceMode::Raycast => TraceMode::PathTrace,
+            TraceMode::Raycast => TraceMode::SurfelRadiance,
+            TraceMode::SurfelRadiance => TraceMode::PathTrace,
             TraceMode::PathTrace => TraceMode::ImpostorAll,
             TraceMode::ImpostorAll => TraceMode::JTrace,
         };
@@ -6573,7 +6738,9 @@ impl Renderer {
     }
 
     fn uses_unweighted_probe_lookup(&self) -> bool {
-        self.ix_style_gi_weighting || self.gi_mode == GiInterpolationMode::ProbeOnly
+        self.ix_style_gi_weighting
+            || self.gi_mode == GiInterpolationMode::ProbeOnly
+            || self.trace_mode == TraceMode::SurfelRadiance
     }
 
     pub fn probe_spheres_visible(&self) -> bool {
@@ -6908,13 +7075,16 @@ impl Renderer {
             if let Some(table) = self.gi.surfel_table {
                 dev.cmd_fill_buffer(cb, table.buffer, 0, GI_SURFEL_TABLE_BYTES, 0);
             }
+            if let Some(field) = &self.gi.surfel_field {
+                dev.cmd_fill_buffer(cb, field.records_buffer, 0, SURFEL_RADIANCE_BYTES, 0);
+                dev.cmd_fill_buffer(cb, field.grid_buffer, 0, SURFEL_GRID_BYTES, 0);
+            }
             barrier_memory(
                 dev,
                 cb,
                 vk::PipelineStageFlags2::TRANSFER,
                 vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER
-                    | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
                 vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
             );
         }
@@ -7051,6 +7221,42 @@ impl Renderer {
             vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
         );
+        if sweep_end && self.trace_mode == TraceMode::SurfelRadiance {
+            if let Some(pipeline) = self.gi.surfel_radiance_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                let push = GiPush {
+                    range: [0, 0, 0, 0],
+                    frame: gi_frame,
+                    vis_bins: GI_VIS_W * GI_VIS_H,
+                    pad: [0; 2],
+                };
+                dev.cmd_push_constants(
+                    cb,
+                    self.gi.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push),
+                );
+                dev.cmd_dispatch(cb, (SURFEL_RADIANCE_CAPACITY as u32).div_ceil(64), 1, 1);
+                barrier_memory(
+                    dev,
+                    cb,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                );
+            }
+        }
         (
             if sweep_end { next_front } else { gi_front },
             true,
@@ -8267,15 +8473,25 @@ impl Renderer {
             self.uses_unweighted_probe_lookup() as u8 as f32,
             swapchain_extent.height as f32,
         ];
-        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
-        ubo.surfel_params[1] =
-            (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
+        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel
+            && self.trace_mode != TraceMode::SurfelRadiance) as u8
+            as f32;
+        ubo.surfel_params[1] = (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
         // PATH may read the probe field only after the background solve has
         // published a complete, graphics-idle generation. During the batched
         // initial solve the compute queue rewrites both history sets.
         ubo.surfel_params[2] = (self.trace_mode == TraceMode::PathTrace
             && self.gi_enabled
             && self.gi_converged) as u8 as f32;
+        ubo.surfel_params[3] = if self.gi_enabled && self.trace_mode == TraceMode::SurfelRadiance {
+            if self.gi_converged {
+                2.0
+            } else {
+                1.0
+            }
+        } else {
+            0.0
+        };
         std::ptr::write(self.scene.scene_ptrs[frame], ubo);
         self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
@@ -8586,15 +8802,25 @@ impl Renderer {
             self.uses_unweighted_probe_lookup() as u8 as f32,
             height as f32,
         ];
-        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel) as u8 as f32;
-        ubo.surfel_params[1] =
-            (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
+        ubo.surfel_params[0] = (self.gi_mode == GiInterpolationMode::Surfel
+            && self.trace_mode != TraceMode::SurfelRadiance) as u8
+            as f32;
+        ubo.surfel_params[1] = (self.gi_mode == GiInterpolationMode::ChebyshevNormals) as u8 as f32;
         // PATH may read the probe field only after the background solve has
         // published a complete, graphics-idle generation. During the batched
         // initial solve the compute queue rewrites both history sets.
         ubo.surfel_params[2] = (self.trace_mode == TraceMode::PathTrace
             && self.gi_enabled
             && self.gi_converged) as u8 as f32;
+        ubo.surfel_params[3] = if self.gi_enabled && self.trace_mode == TraceMode::SurfelRadiance {
+            if self.gi_converged {
+                2.0
+            } else {
+                1.0
+            }
+        } else {
+            0.0
+        };
         std::ptr::write(self.scene.scene_ptrs[frame_slot], ubo);
         self.gi.pending_ubo = ubo;
         self.cascade_vps = cascades.vps;
@@ -8854,6 +9080,9 @@ impl Drop for Renderer {
             if let Some(pipeline) = self.gi.surfel_pipeline {
                 dev.destroy_pipeline(pipeline, None);
             }
+            if let Some(pipeline) = self.gi.surfel_radiance_pipeline {
+                dev.destroy_pipeline(pipeline, None);
+            }
             dev.destroy_fence(self.gi.progress_fence, None);
             dev.destroy_command_pool(self.gi.progress_command_pool, None);
             dev.destroy_semaphore(self.gi.render_done_semaphore, None);
@@ -8874,6 +9103,10 @@ impl Drop for Renderer {
             }
             if let Some(table) = self.gi.surfel_table {
                 destroy_buffer(dev, table.buffer, table.memory);
+            }
+            if let Some(field) = &self.gi.surfel_field {
+                destroy_buffer(dev, field.records_buffer, field.records_memory);
+                destroy_buffer(dev, field.grid_buffer, field.grid_memory);
             }
             dev.destroy_pipeline(self.impostor.impostor_pipeline, None);
             dev.destroy_pipeline(self.impostor.compress_pipeline, None);

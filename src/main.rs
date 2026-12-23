@@ -34,6 +34,7 @@ HEADLESS OPTIONS:
   --j-trace                 GI trace type J-TRACE: jittered hardware raytracing over the opaque world mesh
   --ix                      GI trace type IX: impostors for every cube, including the origin cube
   --raycast                 GI trace type Raycast: hardware ray queries over the opaque world mesh
+  --surfel-gi               GI trace type SURFEL: path-traced radiance surfels with a moment-free probe fallback
   --path-trace              GI trace type PATH: quarter-resolution brute-force path-traced GI
   --csm                     Sunlight mode: sun+shadow (CSM shadows, default)
   --no-csm                  Sunlight mode: just sun (unshadowed direct sun)
@@ -58,7 +59,7 @@ WINDOW CONTROLS:
   R                   Reset GI history
   V                   Cycle view: mesh -> impostor debug -> lit impostor debug -> impostor trace debug
   N                   Cycle 34 tilted -> 32 Tammes -> 26 classic -> 16 Tammes impostor view sets (resets GI)
-  B                   Cycle GI trace type: J-TRACE -> Raycast -> PATH -> IX, clears GI history
+  B                   Cycle GI trace type: J-TRACE -> Raycast -> SURFEL -> PATH -> IX, clears GI history
   K                   Toggle IX-style GI lookup for J-TRACE/Raycast (skip moment/exact visibility weighting)
   L                   Cycle GI interpolation: pure Chebyshev -> surfel+Chebyshev -> Chebyshev+normals -> pure probe interpolation
   P                   Cycle probe debug: off -> spheres -> spheres + surfel links
@@ -239,6 +240,10 @@ fn parse_args(args: &[String]) -> Result<RunMode, String> {
                 trace_mode = vk::TraceMode::Raycast;
                 saw_headless_only_option = true;
             }
+            "--surfel-gi" => {
+                trace_mode = vk::TraceMode::SurfelRadiance;
+                saw_headless_only_option = true;
+            }
             "--path-trace" | "--pathtrace" => {
                 trace_mode = vk::TraceMode::PathTrace;
                 saw_headless_only_option = true;
@@ -305,7 +310,7 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
     renderer.set_billboard_mode(opts.billboard_mode);
     if opts.trace_mode.uses_ray_query() && !renderer.ray_query_supported() {
         return Err(
-            "this GPU/driver does not support VK_KHR_ray_query; the J-TRACE, Raycast, and PATH GI modes are unavailable"
+            "this GPU/driver does not support VK_KHR_ray_query; the J-TRACE, Raycast, SURFEL, and PATH GI modes are unavailable"
                 .to_string(),
         );
     }
@@ -371,6 +376,9 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         vk::TraceMode::JTrace => "trace J-TRACE (jittered hardware ray query)",
         vk::TraceMode::ImpostorAll => "trace IX (all impostor)",
         vk::TraceMode::Raycast => "trace Raycast (hardware ray query)",
+        vk::TraceMode::SurfelRadiance => {
+            "trace SURFEL (path-traced radiance surfels + moment-free probe fallback)"
+        }
         vk::TraceMode::PathTrace => "trace PATH (quarter-resolution brute-force path-traced GI)",
     });
     println!(
@@ -413,6 +421,11 @@ fn run_headless(opts: &HeadlessOptions) -> Result<(), String> {
         } else if renderer.gi_converged() && frame + 1 < opts.frames {
             steady_total += tick_time;
             steady_frames += 1;
+        }
+    }
+    if opts.trace_mode == vk::TraceMode::SurfelRadiance {
+        if let Some(count) = unsafe { renderer.surfel_count()? } {
+            println!("headless: {} path-traced radiance surfels active", count);
         }
     }
     if steady_frames > 0 {

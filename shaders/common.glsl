@@ -59,6 +59,12 @@
 #ifndef SURFEL_BINDING
 #define SURFEL_BINDING 31
 #endif
+#ifndef SURFEL_RADIANCE_BINDING
+#define SURFEL_RADIANCE_BINDING 42
+#endif
+#ifndef SURFEL_GRID_BINDING
+#define SURFEL_GRID_BINDING 43
+#endif
 
 #ifdef FIXED_TRACE_TYPE
 #define TRACE_TYPE int(FIXED_TRACE_TYPE)
@@ -98,7 +104,7 @@ struct Scene {
     vec4 shadow_params;  // x = sunlight mode (1 sun+shadow, 0.5 just sun, 0 ambient only), y = CSM depth-range base, z = lit billboard debug, w = active view count
     uvec4 view_lut[384]; // 6 faces * 32x32 cells, four view-index bytes per u32
     vec4 water_params;   // x = camera under water, y = water gbuffer valid, z = IX-style GI lookup, w = render height
-    vec4 surfel_params;  // x = surfel index, y = normal-plane mode, z = PATH guide enabled
+    vec4 surfel_params;  // x = old surfel index, y = normal-plane mode, z = PATH guide enabled, w = radiance-surfel state (1 sweeping, 2 published)
     vec4 sky_sh[9];      // L0-L2 sunless sky-dome radiance SH, same convention as probes
 };
 
@@ -499,6 +505,146 @@ bool giSurfelKnown(vec3 point, vec3 normal) {
         slot = (slot + 1u) & (uint(GI_SURFEL_TABLE_SIZE) - 1u);
     }
     return false;
+}
+
+// Moment-free radiance surfels. The six buckets per one-unit world cell are
+// only a sparse layout/deduplication grid: a slot stores the exact hit
+// position and normal, and the radiance accumulation is stored once in the
+// record below. A bucket holds at most one sample, so two samples with nearly
+// the same origin and dominant normal direction cannot be created. Coordinates
+// are never snapped to the cell.
+//
+// bucket 0/1 = +/-X, 2/3 = +/-Y, 4/5 = +/-Z. Bucket 0 of the word array is the
+// number of allocated surfels; bucket 1.. are cells.
+const int GI_RADIANCE_SURFEL_CAPACITY = 262144;
+struct RadianceSurfel {
+    vec4 position;
+    vec4 normal;
+    vec4 radiance; // rgb = mean incident indirect radiance, w = sample count
+};
+layout(std430, set = 0, binding = SURFEL_RADIANCE_BINDING) buffer RadianceSurfelBuffer {
+    RadianceSurfel radiance_surfels[];
+} u_surfel_records;
+layout(std430, set = 0, binding = SURFEL_GRID_BINDING) buffer RadianceSurfelGrid {
+    uint radiance_surfel_grid[];
+} u_surfel_grid;
+
+int giRadianceSurfelBin(vec3 normal) {
+    float ax = abs(normal.x);
+    float ay = abs(normal.y);
+    float az = abs(normal.z);
+    int axis = ax >= ay && ax >= az ? 0 : (ay >= az ? 1 : 2);
+    float sign = axis == 0 ? normal.x : (axis == 1 ? normal.y : normal.z);
+    return axis * 2 + (sign >= 0.0 ? 0 : 1);
+}
+
+uint giRadianceSurfelCell(vec3 point) {
+    ivec3 dims = u.dims.xyz;
+    ivec3 cell = clamp(ivec3(floor(point)), ivec3(0), dims - 1);
+    return uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
+}
+
+void giRadianceSurfelInsert(vec3 point, vec3 normal) {
+    if (u_surfel_grid.radiance_surfel_grid[0]
+        >= uint(GI_RADIANCE_SURFEL_CAPACITY)) {
+        return;
+    }
+    vec3 n = normalize(normal);
+    uint bucket = 1u + giRadianceSurfelCell(point) * 6u
+        + uint(giRadianceSurfelBin(n));
+    // 0 = empty, 0xFFFFFFFF = claimed while its record is being written,
+    // otherwise bucket = surfel index + 1.
+    if (atomicCompSwap(
+        u_surfel_grid.radiance_surfel_grid[bucket], 0u, 0xFFFFFFFFu
+    ) != 0u) {
+        return;
+    }
+    uint id = atomicAdd(u_surfel_grid.radiance_surfel_grid[0], 1u);
+    if (id >= uint(GI_RADIANCE_SURFEL_CAPACITY)) {
+        atomicMin(
+            u_surfel_grid.radiance_surfel_grid[0],
+            uint(GI_RADIANCE_SURFEL_CAPACITY)
+        );
+        u_surfel_grid.radiance_surfel_grid[bucket] = 0u;
+        return;
+    }
+    RadianceSurfel surfel;
+    surfel.position = vec4(point, 0.0);
+    surfel.normal = vec4(n, 0.0);
+    surfel.radiance = vec4(0.0);
+    u_surfel_records.radiance_surfels[id] = surfel;
+    // The radiance sweep is a later dispatch in this command buffer. Publish
+    // the record before making its index visible to concurrent discoveries.
+    memoryBarrierBuffer();
+    u_surfel_grid.radiance_surfel_grid[bucket] = id + 1u;
+}
+
+vec3 giRadianceSurfelLookup(
+    vec3 surfacePoint,
+    vec3 normal,
+    out float coverage
+) {
+    coverage = 0.0;
+    uint activeCount = min(
+        u_surfel_grid.radiance_surfel_grid[0],
+        uint(GI_RADIANCE_SURFEL_CAPACITY)
+    );
+    if (activeCount == 0u) {
+        return vec3(0.0);
+    }
+    const float RADIUS = 1.0;
+    const float RADIUS2 = RADIUS * RADIUS;
+    ivec3 dims = u.dims.xyz;
+    ivec3 base = ivec3(floor(surfacePoint));
+    // Runtime-opaque bound: one cell in each direction, covering RADIUS.
+    int reach = int(u.cube_dims.w) - 7;
+    vec3 sum = vec3(0.0);
+    float weightSum = 0.0;
+    for (int dz = -reach; dz <= reach; dz++) {
+        for (int dy = -reach; dy <= reach; dy++) {
+            for (int dx = -reach; dx <= reach; dx++) {
+                ivec3 cell = base + ivec3(dx, dy, dz);
+                if (any(lessThan(cell, ivec3(0)))
+                    || any(greaterThanEqual(cell, dims))) {
+                    continue;
+                }
+                uint cellIndex = uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
+                for (int bin = 0; bin < 6; bin++) {
+                    uint bucket = 1u + cellIndex * 6u + uint(bin);
+                    uint stored = u_surfel_grid.radiance_surfel_grid[bucket];
+                    if (stored == 0u || stored >= 0x80000000u) {
+                        continue;
+                    }
+                    uint id = stored - 1u;
+                    if (id >= activeCount) {
+                        continue;
+                    }
+                    RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
+                    if (surfel.radiance.w <= 0.0) {
+                        continue;
+                    }
+                    vec3 delta = surfel.position.xyz - surfacePoint;
+                    float r2 = dot(delta, delta);
+                    if (r2 >= RADIUS2) {
+                        continue;
+                    }
+                    float nDotN = dot(normal, surfel.normal.xyz);
+                    if (nDotN <= 0.0) {
+                        continue;
+                    }
+                    float r = 1.0 - r2 / RADIUS2;
+                    float w = nDotN * r * r;
+                    sum += surfel.radiance.rgb * w;
+                    weightSum += w;
+                }
+            }
+        }
+    }
+    if (weightSum <= 1e-12) {
+        return vec3(0.0);
+    }
+    coverage = 1.0 - exp(-2.0 * weightSum);
+    return sum / weightSum;
 }
 
 struct Hit {
@@ -1115,6 +1261,7 @@ bool raycastWorldFrontface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 //   2 = IX (impostor views for every cube, including the origin cube)
 //   3 = Raycast (hardware ray query over the opaque triangle mesh)
 //   4 = PATH (low-resolution path tracing with probe-guided sampling)
+//   5 = SURFEL (moment-free probe fallback plus path-traced radiance surfels)
 // ---------------------------------------------------------------------------
 bool traceSceneHintJitter(vec3 origin, vec3 dir, float maxDist, int viewHint, bool alignedHint, vec2 texelJitter, out Hit hit) {
     hit.pos = origin;
@@ -1125,7 +1272,7 @@ bool traceSceneHintJitter(vec3 origin, vec3 dir, float maxDist, int viewHint, bo
 
     int traceType = TRACE_TYPE;
 #ifdef RAY_QUERY
-    if (traceType == 1 || traceType == 3 || traceType == 4) {
+    if (traceType == 1 || traceType == 3 || traceType == 4 || traceType == 5) {
         return raycastWorld(origin, dir, maxDist, hit);
     }
 #else
@@ -1402,11 +1549,55 @@ vec3 giProbeRadiance(ivec3 cell, vec3 n) {
     return result + l2 * 0.25;
 }
 
+// Five-node probe interpolation with no visibility moments, no surfel gating,
+// no normal planes and no facing weight. It is both the pre-publication
+// fallback of SURFEL mode and the low-coverage fallback after publication.
+vec3 giMomentFreeProbeLookup(vec3 p, vec3 n) {
+    ivec3 dims = giDims();
+    ivec3 probeCells[5];
+    float kernels[5];
+    giInterpolationCells(p, probeCells, kernels);
+    vec3 sum = vec3(0.0);
+    float weightSum = 0.0;
+    for (int ci = 0; ci < giInterpolationCount(); ci++) {
+        ivec3 cell = probeCells[ci];
+        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims))) {
+            continue;
+        }
+        float w = kernels[ci];
+        if (w <= 0.0) {
+            continue;
+        }
+        vec4 g0 = imageLoad(gi0, cell);
+        // Negative history counts are valid probes filled from a valid
+        // neighbour. Only zero is a never-filled lattice vertex.
+        if (g0.a == 0.0) {
+            continue;
+        }
+        sum += giProbeRadiance(cell, n) * w;
+        weightSum += w;
+    }
+    return weightSum > 1e-20 ? sum / weightSum : vec3(0.0);
+}
+
 // Weighted lookup of the incident-radiance SH probe field. Invalid/solid
 // probe cells are skipped; the remaining air probes are renormalized.
 vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) {
     ivec3 dims = giDims();
     vec3 surfacePoint = p - n * 0.75;
+#ifndef GI_VIS_DST_BINDING
+    // SURFEL radiance is only readable by graphics after the full solve has
+    // published it. During the solve, and wherever no surfel has support, use
+    // bare probe interpolation with no Chebyshev or normal-plane weighting.
+    if (u.surfel_params.w > 1.5) {
+        float coverage;
+        vec3 surfel = giRadianceSurfelLookup(surfacePoint, n, coverage);
+        vec3 fallback = giMomentFreeProbeLookup(p, n);
+        return mix(fallback, surfel, coverage);
+    } else if (u.surfel_params.w > 0.5) {
+        return giMomentFreeProbeLookup(p, n);
+    }
+#endif
     ivec3 probeCells[5];
     float kernels[5];
     giInterpolationCells(p, probeCells, kernels);

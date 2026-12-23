@@ -250,6 +250,7 @@ fn main() {
     for (src, dst) in [
         ("gi_update.comp", "gi_update_comp_ray.spv"),
         ("gi_surfel.comp", "gi_surfel_comp_ray.spv"),
+        ("surfel_radiance.comp", "surfel_radiance_comp_ray.spv"),
         ("world.frag", "world_frag_ray.spv"),
         ("world_path.frag", "world_path_ray.spv"),
         ("billboard.frag", "billboard_frag_ray.spv"),

@@ -325,12 +325,16 @@ void main() {
     // their spherical Voronoi solid angles. Raycast and J-TRACE use 32
     // equal-weight Fibonacci-sphere directions, then splat hits into the
     // visibility moment bins.
-    bool uniformReference = traceType == 1 || traceType == 3 || traceType == 4;
+    bool uniformReference = traceType == 1 || traceType == 3 || traceType == 4 || traceType == 5;
     int visRayCount = UNIFORM_PROBE_RAY_COUNT;
     int lightingRayCount = uniformReference ? visRayCount : activeViewCount();
     // Nine extra visibility-only directions per probe per sweep. Over the
     // 16-sweep budget their 144 directions cover all 128 moment-map bins.
-    int coverageRayCount = uniformReference ? int(u.cube_dims.w) * 16 : 0;
+    // SURFEL mode does not use visibility moments, so it also omits the
+    // visibility-only ray set entirely.
+    int coverageRayCount = (uniformReference && traceType != 5)
+        ? int(u.cube_dims.w) * 16
+        : 0;
     int totalRayCount = lightingRayCount + coverageRayCount;
     int coverageDirectionCount = coverageRayCount * GI_VIS_W;
     int coverageBase =
@@ -385,7 +389,15 @@ void main() {
         // visibility-depth sample there. Its indirect bounce radiance is still
         // valid transport and fills occluded canopy gaps without wall leakage.
         bool rejectedBackface =
-            rayHit && (traceType == 1 || traceType == 3 || traceType == 4) && h.backface;
+            rayHit
+            && (traceType == 1 || traceType == 3 || traceType == 4 || traceType == 5)
+            && h.backface;
+        if (traceType == 5 && rayHit && !rejectedBackface) {
+            // Candidate surfel at the same first surface the raycast DDGI
+            // probe sees. The sparse grid keeps one exact-position sample for
+            // each occupied cell and dominant normal half-space.
+            giRadianceSurfelInsert(h.pos, normalize(h.normal));
+        }
         if (!coverageRay) {
             if (!rejectedBackface) acceptedRays++;
             vec3 radiance;
@@ -451,7 +463,7 @@ void main() {
                 giSurfelInsert(h.pos, h.normal, c);
             }
         }
-        if (rayHit && !rejectedBackface) {
+        if (traceType != 5 && rayHit && !rejectedBackface) {
             // Bilinear/triangle-weighted splat over the four neighboring
             // texels. Route seam-crossing taps to the matching texel of the
             // other hemisphere instead of clamping them onto a different
@@ -511,30 +523,32 @@ void main() {
     vec3 r6 = mix(o6.rgb, c6, alpha);
     vec3 r7 = mix(o7.rgb, c7, alpha);
     vec3 r8 = mix(oldC8, c8, alpha);
-    vec2 frameMoments[GI_VIS_W * GI_VIS_H];
-    for (int b = 0; b < visBins; b++) {
-        frameMoments[b] = visWeight[b] > 1e-5
-            ? vec2(visDepthSum[b], visDepth2Sum[b]) / visWeight[b]
-            : vec2(0.0);
-    }
-    for (int b = 0; b < visBins; b++) {
-        ivec2 tile = ivec2(b % GI_VIS_W, b / GI_VIS_W);
-        vec2 newMoments = frameMoments[b];
-        if (visWeight[b] <= 1e-5) {
-            continue;
+    if (traceType != 5) {
+        vec2 frameMoments[GI_VIS_W * GI_VIS_H];
+        for (int b = 0; b < visBins; b++) {
+            frameMoments[b] = visWeight[b] > 1e-5
+                ? vec2(visDepthSum[b], visDepth2Sum[b]) / visWeight[b]
+                : vec2(0.0);
         }
-        ivec3 coord = ivec3(
-            c.x * GI_VIS_W + tile.x,
-            c.y * GI_VIS_H + tile.y,
-            c.z
-        );
-        vec2 oldMoments = imageLoad(giVis, coord).rg;
-        vec2 moments = mix(oldMoments, newMoments, alpha);
-        moments.y = max(moments.y, moments.x * moments.x);
-        imageStore(giVisDst, coord, vec4(moments, 0.0, 0.0));
-        vec4 newNormal = visNormalSum[b] / visWeight[b];
-        vec4 oldNormal = imageLoad(giNormal, coord);
-        imageStore(giNormalDst, coord, mix(oldNormal, newNormal, alpha));
+        for (int b = 0; b < visBins; b++) {
+            ivec2 tile = ivec2(b % GI_VIS_W, b / GI_VIS_W);
+            vec2 newMoments = frameMoments[b];
+            if (visWeight[b] <= 1e-5) {
+                continue;
+            }
+            ivec3 coord = ivec3(
+                c.x * GI_VIS_W + tile.x,
+                c.y * GI_VIS_H + tile.y,
+                c.z
+            );
+            vec2 oldMoments = imageLoad(giVis, coord).rg;
+            vec2 moments = mix(oldMoments, newMoments, alpha);
+            moments.y = max(moments.y, moments.x * moments.x);
+            imageStore(giVisDst, coord, vec4(moments, 0.0, 0.0));
+            vec4 newNormal = visNormalSum[b] / visWeight[b];
+            vec4 oldNormal = imageLoad(giNormal, coord);
+            imageStore(giNormalDst, coord, mix(oldNormal, newNormal, alpha));
+        }
     }
     imageStore(dst0, c, vec4(r0, countNew));
     imageStore(dst1, c, vec4(r1, coverageConfidence));

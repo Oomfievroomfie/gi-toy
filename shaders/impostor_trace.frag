@@ -49,7 +49,7 @@ float sampleCsm(vec3 pos, vec3 n, float ndl) {
 vec3 shadeReflectedHit(Hit rh, bool forceDda, vec3 rayDir) {
     vec3 rn = normalize(rh.normal);
     int traceType = int(u.gi_params.z + 0.5);
-    bool exactTrace = forceDda || traceType == 1 || traceType == 3 || traceType == 4;
+    bool exactTrace = forceDda || traceType == 1 || traceType == 3 || traceType == 4 || traceType == 5;
     vec3 biasDir = exactTrace ? rn : -normalize(rayDir);
     vec3 sunDir = normalize(u.sun_dir.xyz);
     float lighting_mode = LIGHTING_MODE;
