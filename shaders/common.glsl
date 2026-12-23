@@ -522,7 +522,7 @@ bool giSurfelKnown(vec3 point, vec3 normal) {
 //
 // Normal bins 0/1 = +/-X, 2/3 = +/-Y, 4/5 = +/-Z. The auxiliary word array
 // starts with the allocated and live record counts.
-const int GI_RADIANCE_SURFEL_CAPACITY = 131072;
+const int GI_RADIANCE_SURFEL_CAPACITY = 262144;
 struct RadianceSurfel {
     vec4 position;
     vec4 normal;
@@ -590,11 +590,8 @@ uint giRadianceSurfelOccupancyBase() {
         + (giRadianceSurfelCellCount() + 255u) / 256u;
 }
 
-const uint GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT = 0u;
-const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 3u;
-const uint GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT = 9u;
-const uint GI_RADIANCE_SURFEL_ENTRY_QUALITY_MAX = 31u;
-const uint GI_RADIANCE_SURFEL_ENTRY_MIN_QUALITY = 16u;
+const uint GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK = 127u;
+const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 21u;
 
 void giRadianceSurfelBvhStoreNode(
     uint node,
@@ -710,11 +707,16 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     // Per-sweep construction bitset: one successful candidate per cell and
     // dominant normal bin. This is only a tiny transient uniqueness filter, not
     // the lookup acceleration structure.
-    uint bit = cell * 6u + uint(bin);
+    uint bit = (cell * 6u + uint(bin)) * 2u;
     uint word = giRadianceSurfelOccupancyBase() + (bit >> 5u);
-    uint mask = 1u << (bit & 31u);
-    if ((atomicOr(u_surfel_grid.radiance_surfel_grid[word], mask) & mask) != 0u) {
-        return;
+    uint shift = bit & 31u;
+    uint mask0 = 1u << shift;
+    if ((atomicOr(u_surfel_grid.radiance_surfel_grid[word], mask0) & mask0) != 0u) {
+        uint mask1 = 1u << (shift + 1u);
+        if ((atomicOr(u_surfel_grid.radiance_surfel_grid[word], mask1) & mask1)
+            != 0u) {
+            return;
+        }
     }
     // Exact position/normal duplicate check against the previous published CSR.
     if (giRadianceSurfelCsrHasNeighbor(point, n)) {
@@ -752,7 +754,7 @@ vec3 giRadianceSurfelLookup(
     if (activeCount == 0u) {
         return vec3(0.0);
     }
-    const float RADIUS = 1.1;
+    const float RADIUS = 1.25;
     const float RADIUS2 = RADIUS * RADIUS;
     // Keep the original normal-sensitive weight and original radial fade.
     // Tighten only the planar distance: the offset from the queried tangent
@@ -766,14 +768,6 @@ vec3 giRadianceSurfelLookup(
     // Runtime cell range for the larger planar support radius.
     ivec3 lo = max(ivec3(floor(surfacePoint - vec3(RADIUS))), ivec3(0));
     ivec3 hi = min(ivec3(floor(surfacePoint + vec3(RADIUS))), dims - 1);
-    const float BIN_OPPOSITE_LIMIT = 0.81649658;
-    uint allowedBins = 0u;
-    if (normal.x >= -BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 0u;
-    if (normal.x <= BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 1u;
-    if (normal.y >= -BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 2u;
-    if (normal.y <= BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 3u;
-    if (normal.z >= -BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 4u;
-    if (normal.z <= BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 5u;
     uint countBase = giRadianceSurfelCsrCountBase();
     uint offsetBase = giRadianceSurfelCsrOffsetBase();
     uint entryBase = giRadianceSurfelCsrEntryBase();
@@ -813,28 +807,26 @@ vec3 giRadianceSurfelLookup(
                     uint entry = u_surfel_grid.radiance_surfel_grid[
                         entryWord + 1u
                     ];
-                    uint quality = (entry >> GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT)
-                        & GI_RADIANCE_SURFEL_ENTRY_QUALITY_MAX;
-                    if (quality < GI_RADIANCE_SURFEL_ENTRY_MIN_QUALITY) {
+                    vec3 entryNormal = vec3(
+                        float(entry & GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK),
+                        float((entry >> 7) & GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK),
+                        float((entry >> 14) & GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK)
+                    ) / 127.0 * 2.0 - 1.0;
+                    if (dot(normal, entryNormal) <= 0.0) {
                         continue;
                     }
-                    uint bin = (entry >> GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT) & 7u;
-                    if ((allowedBins & (1u << bin)) == 0u) {
-                        continue;
-                    }
-                    uint positionCode = (entry
-                        >> GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT) & 63u;
-                    vec3 subcellMin = cellMin + 0.25 * vec3(
-                        float(positionCode & 3u),
-                        float((positionCode >> 2) & 3u),
-                        float((positionCode >> 4) & 3u)
+                    uint positionCode = entry >> GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT;
+                    vec3 subcellMin = cellMin + 0.125 * vec3(
+                        float(positionCode & 7u),
+                        float((positionCode >> 3) & 7u),
+                        float((positionCode >> 6) & 7u)
                     );
-                    vec3 subcellMax = subcellMin + vec3(0.25);
+                    vec3 subcellMax = subcellMin + vec3(0.125);
                     float subcellPlaneOffset = dot(
-                        normal, subcellMin + vec3(0.125) - surfacePoint
+                        normal, subcellMin + vec3(0.0625) - surfacePoint
                     );
                     if (abs(subcellPlaneOffset)
-                        > PLANE_TOLERANCE + 0.25 * planeHalfExtent) {
+                        > PLANE_TOLERANCE + 0.0625 * planeHalfExtent) {
                         continue;
                     }
                     vec3 nearestSubcellPoint = clamp(
@@ -860,7 +852,7 @@ vec3 giRadianceSurfelLookup(
                     if (nDotN <= 0.0) {
                         continue;
                     }
-                    float normalWeight = 0.1 + 0.9 * nDotN;
+                    float normalWeight = nDotN;
                     float planeOffset = dot(delta, normal);
                     if (abs(planeOffset) >= PLANE_TOLERANCE) {
                         continue;
@@ -881,7 +873,7 @@ vec3 giRadianceSurfelLookup(
     }
     // Fudge factor and clamp: DDGI should only participate in almost-uncovered
     // cases, not dilute every surfel lookup with an exponential tail.
-    coverage = clamp(weightSum * 32.0, 0.0, 1.0);
+    coverage = clamp(weightSum * 16.0, 0.0, 1.0);
     return sum / weightSum;
 }
 

@@ -62,16 +62,18 @@ vec3 jitteredSurfelOrigin(ivec3 cell, vec3 center, uint frame, int ray) {
     uint h = uint(cell.x) * 73856093u
         ^ uint(cell.y) * 19349663u
         ^ uint(cell.z) * 83492791u
-        ^ (frame + 71u) * 2654435761u
-        ^ (uint(ray) + 97u) * 1597334677u;
+        ^ (frame + 71u) * 2654435761u;
     h = surfelHash(h);
     float ux = float(h & 0xFFFFFFu) / 16777216.0;
     h = surfelHash(h);
     float uy = float(h & 0xFFFFFFu) / 16777216.0;
     h = surfelHash(h);
     float uz = float(h & 0xFFFFFFu) / 16777216.0;
-    vec3 jitter = vec3(ux, uy, uz) * 2.0 - 1.0;
-    return center + jitter * (GI_SPACING * 0.25);
+    // A per-node/sweep random phase over a rank-1 lattice: 64 rays in a sweep
+    // collectively cover the cube much more evenly than independent hashes.
+    vec3 jitter = fract(vec3(ux, uy, uz) + float(ray)
+        * vec3(0.8191725134, 0.6710436067, 0.5497004779));
+    return center + (jitter * 2.0 - 1.0) * (GI_SPACING * 0.25);
 }
 
 void main() {

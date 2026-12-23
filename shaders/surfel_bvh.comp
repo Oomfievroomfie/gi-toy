@@ -274,18 +274,16 @@ void main() {
             1u
         );
         vec3 n = normalize(surfel.normal.xyz);
-        uint bin = uint(giRadianceSurfelBin(n));
         vec3 local = surfel.position.xyz - floor(surfel.position.xyz);
-        ivec3 subcell = clamp(ivec3(floor(local * 4.0)), ivec3(0), ivec3(3));
+        ivec3 subcell = clamp(ivec3(floor(local * 8.0)), ivec3(0), ivec3(7));
         uint positionCode = uint(subcell.x)
-            | (uint(subcell.y) << 2)
-            | (uint(subcell.z) << 4);
-        uint quality = uint(
-            clamp(surfel.normal.w, 0.0, 1.0) * 31.0 + 0.5
-        );
-        uint metadata = (bin << GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT)
-            | (positionCode << GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT)
-            | (quality << GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT);
+            | (uint(subcell.y) << 3)
+            | (uint(subcell.z) << 6);
+        uint nx = uint(clamp(n.x * 0.5 + 0.5, 0.0, 1.0) * 127.0 + 0.5);
+        uint ny = uint(clamp(n.y * 0.5 + 0.5, 0.0, 1.0) * 127.0 + 0.5);
+        uint nz = uint(clamp(n.z * 0.5 + 0.5, 0.0, 1.0) * 127.0 + 0.5);
+        uint metadata = nx | (ny << 7) | (nz << 14)
+            | (positionCode << GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT);
         u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u] = id;
         u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u + 1u] =
             metadata;
