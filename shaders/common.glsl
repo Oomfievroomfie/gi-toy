@@ -597,7 +597,7 @@ uint giRadianceSurfelCellBoundBase() {
 
 const uint GI_PVS_HASH_SLOTS = 1u << 24;
 const uint GI_PVS_HASH_MASK = GI_PVS_HASH_SLOTS - 1u;
-const uint GI_PVS_MAX_ENTRIES = 100000000u;
+const uint GI_PVS_MAX_ENTRIES = 128000000u;
 const float GI_PVS_CUBE_SIZE = 0.25;
 const float GI_PVS_INV_CUBE_SIZE = 4.0;
 
@@ -611,6 +611,10 @@ uint giRadianceSurfelPvsEntryBase() {
 
 uint giRadianceSurfelPvsBlockSumBase() {
     return giRadianceSurfelPvsEntryBase() + GI_PVS_MAX_ENTRIES;
+}
+
+uint giRadianceSurfelPvsCountBase() {
+    return giRadianceSurfelPvsBlockSumBase() + GI_PVS_HASH_SLOTS / 256u;
 }
 
 uint giPvsHash(uint key) {
@@ -788,6 +792,7 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
     uint cubeKey = uint(cube.x + pvsDims.x * (cube.y + pvsDims.y * cube.z)) + 1u;
     uint hashBase = giRadianceSurfelPvsHashBase();
     uint pvsEntryBase = giRadianceSurfelPvsEntryBase();
+    uint pvsCountBase = giRadianceSurfelPvsCountBase();
     uint slot = giPvsHash(cubeKey);
     uint count = 0u;
     uint start = 0u;
@@ -799,7 +804,7 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
             return vec3(0.0);
         }
         if (storedKey == cubeKey) {
-            count = word0 >> 26;
+            count = u_surfel_grid.radiance_surfel_grid[pvsCountBase + slot];
             uint end = u_surfel_grid.radiance_surfel_grid[at + 1u];
             start = end - count;
             break;

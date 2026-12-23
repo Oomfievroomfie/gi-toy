@@ -432,10 +432,9 @@ void main() {
         }
         if (slot < GI_PVS_HASH_SLOTS) {
             uint at = pvsHashBase + slot * 2u;
-            uint keyWord = u_surfel_grid.radiance_surfel_grid[at];
-            uint storedCount = min(count, 63u);
-            u_surfel_grid.radiance_surfel_grid[at] =
-                keyWord | (storedCount << 26);
+            u_surfel_grid.radiance_surfel_grid[
+                giRadianceSurfelPvsCountBase() + slot
+            ] = count;
             u_surfel_grid.radiance_surfel_grid[at + 1u] =
                 scanValues[lid] - count;
         }
