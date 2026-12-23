@@ -595,10 +595,10 @@ uint giRadianceSurfelCellBoundBase() {
         + (giRadianceSurfelCellCount() * 6u * 2u + 31u) / 32u;
 }
 
-const uint GI_PVS_HASH_SLOTS = 1u << 24;
+const uint GI_PVS_HASH_SLOTS = 1u << 21;
 const uint GI_PVS_HASH_MASK = GI_PVS_HASH_SLOTS - 1u;
-const uint GI_PVS_MAX_ENTRIES = 128000000u;
-const float GI_PVS_CUBE_SIZE = 0.25;
+const uint GI_PVS_MAX_ENTRIES = 24000000u;
+const float GI_PVS_CUBE_SIZE = 0.5;
 const float GI_PVS_INV_CUBE_SIZE = 4.0;
 
 uint giRadianceSurfelPvsHashBase() {
@@ -617,8 +617,9 @@ uint giRadianceSurfelPvsCountBase() {
     return giRadianceSurfelPvsBlockSumBase() + GI_PVS_HASH_SLOTS / 256u;
 }
 
-const uint GI_PVS_SH_CAPACITY = 8000000u;
-const uint GI_PVS_SH_FLOATS = 36u;
+const uint GI_PVS_SH_CAPACITY = 1000000u;
+const uint GI_PVS_SH_FLOATS = 18u;
+const uint GI_PVS_NORMAL_CLASSES = 6u;
 
 uint giRadianceSurfelPvsShIndexBase() {
     return giRadianceSurfelPvsCountBase() + GI_PVS_HASH_SLOTS;
@@ -629,11 +630,9 @@ uint giRadianceSurfelPvsShBase() {
 }
 
 uint giRadianceSurfelPvsShSlotBase() {
-    return giRadianceSurfelPvsShBase() + GI_PVS_SH_CAPACITY * GI_PVS_SH_FLOATS;
+    return giRadianceSurfelPvsShBase()
+        + GI_PVS_SH_CAPACITY * GI_PVS_NORMAL_CLASSES * GI_PVS_SH_FLOATS;
 }
-
-const uint GI_PVS_NORMAL_CLASSES = 16u;
-const uint GI_PVS_CLASS_VALUE_FLOATS = 64u;
 
 uint giRadianceSurfelPvsClassBase() {
     return giRadianceSurfelPvsShSlotBase() + GI_PVS_SH_CAPACITY;
@@ -641,23 +640,22 @@ uint giRadianceSurfelPvsClassBase() {
 
 uint giRadianceSurfelNormalClass(vec3 n) {
     vec3 a = abs(n);
-    vec2 o = n.xy / max(a.x + a.y + a.z, 1e-20);
-    if (n.z < 0.0) {
-        o = (1.0 - abs(o.yx)) * sign(o);
+    if (a.x >= a.y && a.x >= a.z) {
+        return n.x >= 0.0 ? 0u : 1u;
     }
-    vec2 q = clamp(floor((o + 1.0) * 2.0), vec2(0.0), vec2(3.0));
-    return uint(q.x) + uint(q.y) * 4u;
+    if (a.y >= a.z) {
+        return n.y >= 0.0 ? 2u : 3u;
+    }
+    return n.z >= 0.0 ? 4u : 5u;
 }
 
 vec3 giRadianceSurfelNormalClassDir(uint c) {
-    uint qx = c & 3u;
-    uint qy = (c >> 2u) & 3u;
-    vec2 o = (vec2(float(qx), float(qy)) + 0.5) * 0.5 - 1.0;
-    vec3 n = vec3(o.x, o.y, 1.0 - abs(o.x) - abs(o.y));
-    if (n.z < 0.0) {
-        n.xy = (1.0 - abs(n.yx)) * sign(n.xy);
-    }
-    return normalize(n);
+    if (c == 0u) return vec3(1.0, 0.0, 0.0);
+    if (c == 1u) return vec3(-1.0, 0.0, 0.0);
+    if (c == 2u) return vec3(0.0, 1.0, 0.0);
+    if (c == 3u) return vec3(0.0, -1.0, 0.0);
+    if (c == 4u) return vec3(0.0, 0.0, 1.0);
+    return vec3(0.0, 0.0, -1.0);
 }
 
 uint giPvsHash(uint key) {
@@ -839,16 +837,15 @@ bool giRadianceSurfelPvsShSlot(uint cubeKey, out uint shSlot) {
     }
 }
 
-vec4 giRadianceSurfelShEvaluate(uint shSlot, vec3 n) {
-    uint shBase = giRadianceSurfelPvsShBase() + shSlot * GI_PVS_SH_FLOATS;
+vec4 giRadianceSurfelShEvaluate(uint shSlot, uint normalClass, vec3 n) {
+    uint shBase = giRadianceSurfelPvsShBase()
+        + (shSlot * GI_PVS_NORMAL_CLASSES + normalClass) * GI_PVS_SH_FLOATS;
     vec4 sh[9];
     for (uint i = 0u; i < 9u; i++) {
-        uint o = shBase + i * 4u;
+        uint o = shBase + i * 2u;
         sh[i] = vec4(
-            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o]),
-            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 1u]),
-            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 2u]),
-            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 3u])
+            unpackHalf2x16(u_surfel_grid.radiance_surfel_grid[o]),
+            unpackHalf2x16(u_surfel_grid.radiance_surfel_grid[o + 1u])
         );
     }
     float x = n.x;
@@ -874,14 +871,15 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
     const float RADIUS2 = 1.25 * 1.25;
     const float PLANE_TOLERANCE = 0.2;
     const float PLANE_TOLERANCE2 = PLANE_TOLERANCE * PLANE_TOLERANCE;
-    ivec3 pvsDims = u.dims.xyz * 4;
-    ivec3 cube = clamp(ivec3(floor(surfacePoint * 4.0)), ivec3(0), pvsDims - 1);
+    ivec3 pvsDims = u.dims.xyz * 2;
+    ivec3 cube = clamp(ivec3(floor(surfacePoint * 2.0)), ivec3(0), pvsDims - 1);
     uint cubeKey = uint(cube.x + pvsDims.x * (cube.y + pvsDims.y * cube.z)) + 1u;
     uint hashBase = giRadianceSurfelPvsHashBase();
     uint pvsEntryBase = giRadianceSurfelPvsEntryBase();
     uint pvsCountBase = giRadianceSurfelPvsCountBase();
     if (u.surfel_params.x > 0.5) {
-        vec3 gridPoint = surfacePoint * 4.0 - vec3(0.5);
+        uint receiverClass = giRadianceSurfelNormalClass(normal);
+        vec3 gridPoint = surfacePoint * 2.0 - vec3(0.5);
         ivec3 baseCube = ivec3(floor(gridPoint));
         vec3 frac = gridPoint - vec3(baseCube);
         vec4 sum = vec4(0.0);
@@ -902,50 +900,9 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
                     uint key = uint(c.x + pvsDims.x * (c.y + pvsDims.y * c.z)) + 1u;
                     uint shSlot;
                     if (giRadianceSurfelPvsShSlot(key, shSlot)) {
-                        sum += giRadianceSurfelShEvaluate(shSlot, normal) * w;
-                    }
-                }
-            }
-        }
-        float weightSum = sum.a;
-        if (weightSum <= 1e-12) {
-            return vec3(0.0);
-        }
-        coverage = clamp(weightSum * 16.0, 0.0, 1.0);
-        return max(sum.rgb / weightSum, vec3(0.0));
-    }
-    if (u.surfel_params.y > 0.5) {
-        uint receiverClass = giRadianceSurfelNormalClass(normal);
-        vec3 gridPoint = surfacePoint * 4.0 - vec3(0.5);
-        ivec3 baseCube = ivec3(floor(gridPoint));
-        vec3 frac = gridPoint - vec3(baseCube);
-        vec4 sum = vec4(0.0);
-        for (int dz = 0; dz < 2; dz++) {
-            for (int dy = 0; dy < 2; dy++) {
-                for (int dx = 0; dx < 2; dx++) {
-                    ivec3 c = baseCube + ivec3(dx, dy, dz);
-                    if (any(lessThan(c, ivec3(0)))
-                        || any(greaterThanEqual(c, pvsDims))) {
-                        continue;
-                    }
-                    float w = mix(1.0 - frac.x, frac.x, float(dx))
-                        * mix(1.0 - frac.y, frac.y, float(dy))
-                        * mix(1.0 - frac.z, frac.z, float(dz));
-                    if (w <= 0.0) {
-                        continue;
-                    }
-                    uint key = uint(c.x + pvsDims.x * (c.y + pvsDims.y * c.z)) + 1u;
-                    uint shIndex;
-                    if (giRadianceSurfelPvsShSlot(key, shIndex)) {
-                        uint o = giRadianceSurfelPvsClassBase()
-                            + shIndex * GI_PVS_CLASS_VALUE_FLOATS + receiverClass * 4u;
-                        vec4 value = vec4(
-                            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o]),
-                            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 1u]),
-                            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 2u]),
-                            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 3u])
-                        );
-                        sum += value * w;
+                        sum += giRadianceSurfelShEvaluate(
+                            shSlot, receiverClass, normal
+                        ) * w;
                     }
                 }
             }
