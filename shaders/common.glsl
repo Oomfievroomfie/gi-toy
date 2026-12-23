@@ -522,7 +522,7 @@ bool giSurfelKnown(vec3 point, vec3 normal) {
 //
 // Normal bins 0/1 = +/-X, 2/3 = +/-Y, 4/5 = +/-Z. The auxiliary word array
 // starts with the allocated and live record counts.
-const int GI_RADIANCE_SURFEL_CAPACITY = 262144;
+const int GI_RADIANCE_SURFEL_CAPACITY = 131072;
 struct RadianceSurfel {
     vec4 position;
     vec4 normal;
@@ -554,7 +554,7 @@ layout(std430, set = 0, binding = SURFEL_GRID_BACK_BINDING) buffer RadianceSurfe
 #endif
 
 uint giRadianceSurfelBvhNodeBase() {
-    return 2u;
+    return 4u;
 }
 
 uint giRadianceSurfelBvhSortBase() {
@@ -581,7 +581,8 @@ uint giRadianceSurfelCsrEntryBase() {
 }
 
 uint giRadianceSurfelCsrBlockSumBase() {
-    return giRadianceSurfelCsrEntryBase() + uint(GI_RADIANCE_SURFEL_CAPACITY);
+    return giRadianceSurfelCsrEntryBase()
+        + 2u * uint(GI_RADIANCE_SURFEL_CAPACITY);
 }
 
 uint giRadianceSurfelOccupancyBase() {
@@ -589,10 +590,9 @@ uint giRadianceSurfelOccupancyBase() {
         + (giRadianceSurfelCellCount() + 255u) / 256u;
 }
 
-const uint GI_RADIANCE_SURFEL_ENTRY_ID_MASK = (1u << 18) - 1u;
-const uint GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT = 18u;
-const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 21u;
-const uint GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT = 27u;
+const uint GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT = 0u;
+const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 3u;
+const uint GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT = 9u;
 const uint GI_RADIANCE_SURFEL_ENTRY_QUALITY_MAX = 31u;
 const uint GI_RADIANCE_SURFEL_ENTRY_MIN_QUALITY = 16u;
 
@@ -677,10 +677,9 @@ bool giRadianceSurfelCsrHasNeighbor(vec3 point, vec3 normal) {
                 ];
                 uint start = end - count;
                 for (uint i = 0u; i < count; i++) {
-                    uint entry = u_surfel_grid.radiance_surfel_grid[
-                        entryBase + start + i
+                    uint otherId = u_surfel_grid.radiance_surfel_grid[
+                        entryBase + (start + i) * 2u
                     ];
-                    uint otherId = entry & GI_RADIANCE_SURFEL_ENTRY_ID_MASK;
                     RadianceSurfel other = u_surfel_records.radiance_surfels[otherId];
                     if (other.position.w < 0.0) {
                         continue;
@@ -809,8 +808,10 @@ vec3 giRadianceSurfelLookup(
                 ];
                 uint start = end - count;
                 for (uint i = 0u; i < count; i++) {
+                    uint entryWord = entryBase + (start + i) * 2u;
+                    uint id = u_surfel_grid.radiance_surfel_grid[entryWord];
                     uint entry = u_surfel_grid.radiance_surfel_grid[
-                        entryBase + start + i
+                        entryWord + 1u
                     ];
                     uint quality = (entry >> GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT)
                         & GI_RADIANCE_SURFEL_ENTRY_QUALITY_MAX;
@@ -843,7 +844,6 @@ vec3 giRadianceSurfelLookup(
                     if (dot(toSubcell, toSubcell) >= RADIUS2) {
                         continue;
                     }
-                    uint id = entry & GI_RADIANCE_SURFEL_ENTRY_ID_MASK;
                     if (id >= activeCount) {
                         continue;
                     }

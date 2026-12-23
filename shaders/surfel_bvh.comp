@@ -283,9 +283,11 @@ void main() {
         uint quality = uint(
             clamp(surfel.normal.w, 0.0, 1.0) * 31.0 + 0.5
         );
-        u_surfel_grid.radiance_surfel_grid[entryBase + slot] = id
-            | (bin << GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT)
+        uint metadata = (bin << GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT)
             | (positionCode << GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT)
             | (quality << GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT);
+        u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u] = id;
+        u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u + 1u] =
+            metadata;
     }
 }

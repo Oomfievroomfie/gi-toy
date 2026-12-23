@@ -62,17 +62,17 @@ const GI_SURFEL_TABLE_BYTES: u64 = GI_SURFEL_TABLE_SIZE as u64 * 8;
 /// path sample count in alpha. Two header words hold the allocated and live
 /// counts. The same buffer holds the construction BVH, its Morton sort keys,
 /// the compact CSR shading lookup, and a tiny one-bit construction occupancy.
-const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 18;
+const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 17;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[f32; 12]>() as u64;
 const SURFEL_RADIANCE_BYTES: u64 = SURFEL_RADIANCE_CAPACITY as u64 * SURFEL_RECORD_BYTES;
 const SURFEL_BVH_NODE_WORDS: u64 = 2 * SURFEL_RADIANCE_CAPACITY as u64 * 8;
 const SURFEL_BVH_SORT_WORDS: u64 = SURFEL_RADIANCE_CAPACITY as u64 * 2;
 const SURFEL_CELL_COUNT: u64 = WX as u64 * WY as u64 * WZ as u64;
 const SURFEL_CSR_WORDS: u64 = SURFEL_CELL_COUNT * 2
-    + SURFEL_RADIANCE_CAPACITY as u64
+    + 2 * SURFEL_RADIANCE_CAPACITY as u64
     + (SURFEL_CELL_COUNT + 255) / 256;
 const SURFEL_OCCUPANCY_WORDS: u64 = (SURFEL_CELL_COUNT * 6 + 31) / 32;
-const SURFEL_GRID_BUCKETS: u64 = 2
+const SURFEL_GRID_BUCKETS: u64 = 4
     + SURFEL_BVH_NODE_WORDS
     + SURFEL_BVH_SORT_WORDS
     + SURFEL_CSR_WORDS
