@@ -632,6 +632,32 @@ uint giRadianceSurfelPvsShSlotBase() {
     return giRadianceSurfelPvsShBase() + GI_PVS_SH_CAPACITY * GI_PVS_SH_FLOATS;
 }
 
+const uint GI_PVS_NORMAL_CLASSES = 6u;
+
+uint giRadianceSurfelPvsClassBase() {
+    return giRadianceSurfelPvsShSlotBase() + GI_PVS_SH_CAPACITY;
+}
+
+uint giRadianceSurfelNormalClass(vec3 n) {
+    vec3 a = abs(n);
+    if (a.x >= a.y && a.x >= a.z) {
+        return n.x >= 0.0 ? 0u : 1u;
+    }
+    if (a.y >= a.z) {
+        return n.y >= 0.0 ? 2u : 3u;
+    }
+    return n.z >= 0.0 ? 4u : 5u;
+}
+
+vec3 giRadianceSurfelNormalClassDir(uint c) {
+    if (c == 0u) return vec3(1.0, 0.0, 0.0);
+    if (c == 1u) return vec3(-1.0, 0.0, 0.0);
+    if (c == 2u) return vec3(0.0, 1.0, 0.0);
+    if (c == 3u) return vec3(0.0, -1.0, 0.0);
+    if (c == 4u) return vec3(0.0, 0.0, 1.0);
+    return vec3(0.0, 0.0, -1.0);
+}
+
 uint giPvsHash(uint key) {
     key ^= key >> 16;
     key *= 0x7FEB352Du;
@@ -904,10 +930,38 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
         }
         slot = (slot + 1u) & GI_PVS_HASH_MASK;
     }
+    uint segmentCount = 1u;
+    uint segmentStart[6];
+    uint segmentEnd[6];
+    segmentStart[0] = start;
+    segmentEnd[0] = start + count;
+    if (u.surfel_params.y > 0.5) {
+        segmentCount = 0u;
+        uint shIndex = u_surfel_grid.radiance_surfel_grid[
+            giRadianceSurfelPvsShIndexBase() + slot
+        ];
+        if (shIndex < GI_PVS_SH_CAPACITY) {
+            uint classBase = giRadianceSurfelPvsClassBase()
+                + shIndex * GI_PVS_NORMAL_CLASSES;
+            for (uint c = 0u; c < GI_PVS_NORMAL_CLASSES; c++) {
+                uint classEnd = u_surfel_grid.radiance_surfel_grid[classBase + c];
+                uint classStart = c == 0u
+                    ? start
+                    : u_surfel_grid.radiance_surfel_grid[classBase + c - 1u];
+                if (classEnd > classStart
+                    && dot(normal, giRadianceSurfelNormalClassDir(c)) > -0.81649658) {
+                    segmentStart[segmentCount] = classStart;
+                    segmentEnd[segmentCount] = classEnd;
+                    segmentCount += 1u;
+                }
+            }
+        }
+    }
     vec3 sum = vec3(0.0);
     float weightSum = 0.0;
-    for (uint i = 0u; i < count; i++) {
-        uint id = u_surfel_grid.radiance_surfel_grid[pvsEntryBase + start + i];
+    for (uint s = 0u; s < segmentCount; s++) {
+    for (uint i = segmentStart[s]; i < segmentEnd[s]; i++) {
+        uint id = u_surfel_grid.radiance_surfel_grid[pvsEntryBase + i];
         if (id >= activeCount) {
             continue;
         }
@@ -935,6 +989,7 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
         float w = nDotN * r * r * plane * plane * c2 * c2;
         sum += surfel.radiance.rgb * w;
         weightSum += w;
+    }
     }
     if (weightSum <= 1e-12) {
         return vec3(0.0);

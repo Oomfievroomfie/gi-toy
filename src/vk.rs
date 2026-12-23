@@ -82,6 +82,7 @@ const SURFEL_PVS_SH_CAPACITY: u64 = 8_000_000;
 const SURFEL_PVS_SH_INDEX_WORDS: u64 = SURFEL_PVS_HASH_SLOTS;
 const SURFEL_PVS_SH_WORDS: u64 = SURFEL_PVS_SH_CAPACITY * 36;
 const SURFEL_PVS_SH_SLOT_WORDS: u64 = SURFEL_PVS_SH_CAPACITY;
+const SURFEL_PVS_NORMAL_CLASS_WORDS: u64 = SURFEL_PVS_SH_CAPACITY * 6;
 const SURFEL_GRID_BUCKETS: u64 = 4
     + SURFEL_BVH_NODE_WORDS
     + SURFEL_BVH_SORT_WORDS
@@ -94,7 +95,8 @@ const SURFEL_GRID_BUCKETS: u64 = 4
     + SURFEL_PVS_COUNT_WORDS
     + SURFEL_PVS_SH_INDEX_WORDS
     + SURFEL_PVS_SH_WORDS
-    + SURFEL_PVS_SH_SLOT_WORDS;
+    + SURFEL_PVS_SH_SLOT_WORDS
+    + SURFEL_PVS_NORMAL_CLASS_WORDS;
 const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
@@ -7691,6 +7693,22 @@ impl Renderer {
                     [17, 0, 0, 0],
                     gi_frame,
                     (SURFEL_PVS_SH_CAPACITY as u32).div_ceil(256),
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [18, 0, 0, 0],
+                    gi_frame,
+                    (SURFEL_PVS_SH_CAPACITY as u32).div_ceil(256),
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [19, 0, 0, 0],
+                    gi_frame,
+                    groups,
                 );
                 barrier_memory(
                     dev,

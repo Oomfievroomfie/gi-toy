@@ -360,7 +360,7 @@ void main() {
         return;
     }
 
-    if (phase == 12u || phase == 16u) {
+    if (phase == 12u || phase == 16u || phase == 19u) {
         uint id = gid;
         if (id >= activeCount) {
             return;
@@ -369,6 +369,7 @@ void main() {
         if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
             return;
         }
+        uint normalClass = giRadianceSurfelNormalClass(surfel.normal.xyz);
         vec3 p = surfel.position.xyz;
         ivec3 lo = max(ivec3(floor((p - vec3(1.25)) * 4.0)), ivec3(0));
         ivec3 hi = min(ivec3(floor((p + vec3(1.25)) * 4.0)), pvsDims - 1);
@@ -406,9 +407,23 @@ void main() {
                         atomicAdd(
                             u_surfel_grid.radiance_surfel_grid[at + 1u], 1u
                         );
-                    } else {
+                    } else if (phase == 16u) {
                         uint pos = atomicAdd(
                             u_surfel_grid.radiance_surfel_grid[at + 1u], 1u
+                        );
+                        if (pos < GI_PVS_MAX_ENTRIES) {
+                            u_surfel_grid.radiance_surfel_grid[pvsEntryBase + pos] = id;
+                        }
+                    } else {
+                        uint shIndex = u_surfel_grid.radiance_surfel_grid[
+                            giRadianceSurfelPvsShIndexBase() + slot
+                        ];
+                        uint pos = atomicAdd(
+                            u_surfel_grid.radiance_surfel_grid[
+                                giRadianceSurfelPvsClassBase()
+                                    + shIndex * GI_PVS_NORMAL_CLASSES + normalClass
+                            ],
+                            1u
                         );
                         if (pos < GI_PVS_MAX_ENTRIES) {
                             u_surfel_grid.radiance_surfel_grid[pvsEntryBase + pos] = id;
@@ -519,6 +534,10 @@ void main() {
         for (uint i = 0u; i < 9u; i++) {
             sh[i] = vec4(0.0);
         }
+        uint classCount[6];
+        for (uint c = 0u; c < 6u; c++) {
+            classCount[c] = 0u;
+        }
         for (uint j = 0u; j < count; j++) {
             uint id = u_surfel_grid.radiance_surfel_grid[
                 pvsEntryBase + start + j
@@ -530,6 +549,7 @@ void main() {
             if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
                 continue;
             }
+            classCount[giRadianceSurfelNormalClass(surfel.normal.xyz)] += 1u;
             float confidence = clamp(surfel.normal.w, 0.0, 1.0);
             float c2 = confidence * confidence;
             float c4 = c2 * c2;
@@ -573,6 +593,34 @@ void main() {
             u_surfel_grid.radiance_surfel_grid[o + 1u] = floatBitsToUint(sh[i].y);
             u_surfel_grid.radiance_surfel_grid[o + 2u] = floatBitsToUint(sh[i].z);
             u_surfel_grid.radiance_surfel_grid[o + 3u] = floatBitsToUint(sh[i].a);
+        }
+        uint classBase = giRadianceSurfelPvsClassBase()
+            + shIndex * GI_PVS_NORMAL_CLASSES;
+        for (uint c = 0u; c < 6u; c++) {
+            u_surfel_grid.radiance_surfel_grid[classBase + c] = classCount[c];
+        }
+    }
+
+    if (phase == 18u) {
+        uint shIndex = gid;
+        uint occupied = u_surfel_grid.radiance_surfel_grid[3];
+        if (shIndex >= min(occupied, GI_PVS_SH_CAPACITY)) {
+            return;
+        }
+        uint slot = u_surfel_grid.radiance_surfel_grid[
+            giRadianceSurfelPvsShSlotBase() + shIndex
+        ];
+        uint count = u_surfel_grid.radiance_surfel_grid[
+            giRadianceSurfelPvsCountBase() + slot
+        ];
+        uint end = u_surfel_grid.radiance_surfel_grid[pvsHashBase + slot * 2u + 1u];
+        uint cursor = end - count;
+        uint classBase = giRadianceSurfelPvsClassBase()
+            + shIndex * GI_PVS_NORMAL_CLASSES;
+        for (uint c = 0u; c < 6u; c++) {
+            uint classSize = u_surfel_grid.radiance_surfel_grid[classBase + c];
+            u_surfel_grid.radiance_surfel_grid[classBase + c] = cursor;
+            cursor += classSize;
         }
     }
 }
