@@ -275,16 +275,24 @@ void main() {
         );
         vec3 n = normalize(surfel.normal.xyz);
         vec3 local = surfel.position.xyz - floor(surfel.position.xyz);
-        ivec3 subcell = clamp(ivec3(floor(local * 8.0)), ivec3(0), ivec3(7));
-        uint positionCode = uint(subcell.x)
-            | (uint(subcell.y) << 3)
-            | (uint(subcell.z) << 6);
+        ivec3 subcell = clamp(
+            ivec3(floor(local * vec3(256.0, 256.0, 128.0))),
+            ivec3(0),
+            ivec3(255, 255, 127)
+        );
+        uint positionCode = (uint(subcell.x) >> 5)
+            | ((uint(subcell.y) >> 5) << 3)
+            | ((uint(subcell.z) >> 4) << 6);
+        uint positionExtra = (uint(subcell.x) & 31u)
+            | ((uint(subcell.y) & 31u) << 5)
+            | ((uint(subcell.z) & 15u) << 10);
         uint nx = uint(clamp(n.x * 0.5 + 0.5, 0.0, 1.0) * 127.0 + 0.5);
         uint ny = uint(clamp(n.y * 0.5 + 0.5, 0.0, 1.0) * 127.0 + 0.5);
         uint nz = uint(clamp(n.z * 0.5 + 0.5, 0.0, 1.0) * 127.0 + 0.5);
         uint metadata = nx | (ny << 7) | (nz << 14)
             | (positionCode << GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT);
-        u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u] = id;
+        u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u] =
+            id | (positionExtra << 18);
         u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u + 1u] =
             metadata;
     }

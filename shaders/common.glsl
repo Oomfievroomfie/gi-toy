@@ -591,6 +591,7 @@ uint giRadianceSurfelOccupancyBase() {
 }
 
 const uint GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK = 127u;
+const uint GI_RADIANCE_SURFEL_ENTRY_ID_MASK = (1u << 18) - 1u;
 const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 21u;
 
 void giRadianceSurfelBvhStoreNode(
@@ -676,7 +677,7 @@ bool giRadianceSurfelCsrHasNeighbor(vec3 point, vec3 normal) {
                 for (uint i = 0u; i < count; i++) {
                     uint otherId = u_surfel_grid.radiance_surfel_grid[
                         entryBase + (start + i) * 2u
-                    ];
+                    ] & GI_RADIANCE_SURFEL_ENTRY_ID_MASK;
                     RadianceSurfel other = u_surfel_records.radiance_surfels[otherId];
                     if (other.position.w < 0.0) {
                         continue;
@@ -803,7 +804,8 @@ vec3 giRadianceSurfelLookup(
                 uint start = end - count;
                 for (uint i = 0u; i < count; i++) {
                     uint entryWord = entryBase + (start + i) * 2u;
-                    uint id = u_surfel_grid.radiance_surfel_grid[entryWord];
+                    uint idWord = u_surfel_grid.radiance_surfel_grid[entryWord];
+                    uint id = idWord & GI_RADIANCE_SURFEL_ENTRY_ID_MASK;
                     uint entry = u_surfel_grid.radiance_surfel_grid[
                         entryWord + 1u
                     ];
@@ -812,21 +814,27 @@ vec3 giRadianceSurfelLookup(
                         float((entry >> 7) & GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK),
                         float((entry >> 14) & GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK)
                     ) / 127.0 * 2.0 - 1.0;
-                    if (dot(normal, entryNormal) <= 0.0) {
+                    if (dot(normal, entryNormal) <= 0.02) {
                         continue;
                     }
                     uint positionCode = entry >> GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT;
-                    vec3 subcellMin = cellMin + 0.125 * vec3(
-                        float(positionCode & 7u),
-                        float((positionCode >> 3) & 7u),
-                        float((positionCode >> 6) & 7u)
+                    uint extra = idWord >> 18;
+                    uint qx = ((positionCode & 7u) << 5) | (extra & 31u);
+                    uint qy = (((positionCode >> 3) & 7u) << 5) | ((extra >> 5) & 31u);
+                    uint qz = (((positionCode >> 6) & 7u) << 4) | ((extra >> 10) & 15u);
+                    vec3 subcellMin = cellMin + vec3(
+                        float(qx) / 256.0,
+                        float(qy) / 256.0,
+                        float(qz) / 128.0
                     );
-                    vec3 subcellMax = subcellMin + vec3(0.125);
+                    vec3 subcellSize = vec3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 128.0);
+                    vec3 subcellMax = subcellMin + subcellSize;
                     float subcellPlaneOffset = dot(
-                        normal, subcellMin + vec3(0.0625) - surfacePoint
+                        normal, subcellMin + 0.5 * subcellSize - surfacePoint
                     );
                     if (abs(subcellPlaneOffset)
-                        > PLANE_TOLERANCE + 0.0625 * planeHalfExtent) {
+                        > PLANE_TOLERANCE
+                            + 0.5 * dot(abs(normal), subcellSize)) {
                         continue;
                     }
                     vec3 nearestSubcellPoint = clamp(
