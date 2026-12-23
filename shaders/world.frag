@@ -159,7 +159,11 @@ void main() {
         indirect = hemisphereAmbient(n);
     }
 
+#ifdef DEBUG_SKIP_ALBEDO
+    vec3 col = direct + indirect;
+#else
     vec3 col = albedo * (direct + indirect);
+#endif
     out_water_depth = 0.0;
     out_color = vec4(col, 1.0);
 }

@@ -54,8 +54,26 @@ fn main() {
         shader_dir.join("path_upsample.glsl").display()
     );
     println!("cargo:rerun-if-env-changed=GLSLC");
+    println!("cargo:rerun-if-env-changed=GITOY_DEBUG_BYPASS_TONEMAP");
+    println!("cargo:rerun-if-env-changed=GITOY_DEBUG_SKIP_ALBEDO");
 
     let glslc = find_glslc();
+    let debug_bypass_tonemap = env::var("GITOY_DEBUG_BYPASS_TONEMAP")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    let debug_skip_albedo = env::var("GITOY_DEBUG_SKIP_ALBEDO")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    let debug_command = |program: &Path| {
+        let mut command = Command::new(program);
+        if debug_bypass_tonemap {
+            command.arg("-DDEBUG_BYPASS_TONEMAP");
+        }
+        if debug_skip_albedo {
+            command.arg("-DDEBUG_SKIP_ALBEDO");
+        }
+        command
+    };
     let shaders = [
         ("impostor.vert", "impostor_vert.spv"),
         ("impostor.frag", "impostor_frag.spv"),
@@ -86,7 +104,7 @@ fn main() {
         let input = shader_dir.join(src);
         let output = out_dir.join(dst);
         println!("cargo:rerun-if-changed={}", input.display());
-        let status = Command::new(&glslc)
+        let status = debug_command(&glslc)
             .arg("--target-env=vulkan1.3")
             .arg("-O")
             .arg("-I")
@@ -114,7 +132,7 @@ fn main() {
     ] {
         let input = shader_dir.join("path_denoise.frag");
         let output = out_dir.join(dst);
-        let mut command = Command::new(&glslc);
+        let mut command = debug_command(&glslc);
         command
             .arg("--target-env=vulkan1.3")
             .arg("-O")
@@ -147,7 +165,7 @@ fn main() {
     ] {
         let input = shader_dir.join("tonemap.frag");
         let output = out_dir.join(dst);
-        let mut command = Command::new(&glslc);
+        let mut command = debug_command(&glslc);
         command
             .arg("--target-env=vulkan1.3")
             .arg("-O")
@@ -171,7 +189,7 @@ fn main() {
     for (dst, extra) in [("billboard_frag_unlit.spv", "BILLBOARD_UNLIT")] {
         let input = shader_dir.join("billboard.frag");
         let output = out_dir.join(dst);
-        let status = Command::new(&glslc)
+        let status = debug_command(&glslc)
             .arg("--target-env=vulkan1.3")
             .arg("-O")
             .arg(format!("-D{extra}"))
@@ -196,7 +214,7 @@ fn main() {
     ] {
         let input = shader_dir.join("world.frag");
         let output = out_dir.join(dst);
-        let status = Command::new(&glslc)
+        let status = debug_command(&glslc)
             .arg("--target-env=vulkan1.3")
             .arg("-O")
             .arg(format!("-D{extra}"))
@@ -222,7 +240,7 @@ fn main() {
     ] {
         let input = shader_dir.join("world.frag");
         let output = out_dir.join(dst);
-        let mut command = Command::new(&glslc);
+        let mut command = debug_command(&glslc);
         command
             .arg("--target-env=vulkan1.3")
             .arg("-O")
@@ -261,7 +279,7 @@ fn main() {
     ] {
         let input = shader_dir.join(src);
         let output = out_dir.join(dst);
-        let status = Command::new(&glslc)
+        let status = debug_command(&glslc)
             .arg("--target-env=vulkan1.3")
             .arg("-O")
             .arg("-DRAY_QUERY=1")
@@ -285,7 +303,7 @@ fn main() {
     ] {
         let input = shader_dir.join("world.frag");
         let output = out_dir.join(dst);
-        let status = Command::new(&glslc)
+        let status = debug_command(&glslc)
             .arg("--target-env=vulkan1.3")
             .arg("-O")
             // Final world shading does not trace rays: CSM supplies sunlight
@@ -308,7 +326,7 @@ fn main() {
         }
     }
     let input = shader_dir.join("world_path.frag");
-    let status = Command::new(&glslc)
+    let status = debug_command(&glslc)
         .arg("--target-env=vulkan1.3")
         .arg("-O")
         .arg("-DRAY_QUERY=1")
@@ -324,7 +342,7 @@ fn main() {
         panic!("glslc failed to compile ray-query reflection path variant");
     }
     let input = shader_dir.join("path_fog.frag");
-    let status = Command::new(&glslc)
+    let status = debug_command(&glslc)
         .arg("--target-env=vulkan1.3")
         .arg("-O")
         .arg("-DRAY_QUERY=1")

@@ -425,8 +425,10 @@ void main() {
         }
     }
 
+#ifndef DEBUG_BYPASS_TONEMAP
     col *= u.gi_params.x;
     col = col / (1.0 + col);
     col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
+#endif
     out_color = vec4(col, 1.0);
 }
