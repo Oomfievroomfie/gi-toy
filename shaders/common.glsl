@@ -518,13 +518,14 @@ bool giSurfelKnown(vec3 point, vec3 normal) {
 // Moment-free radiance surfels. The radiance accumulation and exact hit
 // position/normal are stored once in the record below. A GPU-built dynamic BVH
 // is the construction-side storage/query structure, while the compact CSR grid
-// is the shading lookup. The only cell-indexed discovery state is a one-bit
-// occupancy per unit cell and dominant normal bin. Coordinates are never
-// snapped to the cell.
+// is the shading lookup. Coordinates are never snapped to the cell.
 //
 // Normal bins 0/1 = +/-X, 2/3 = +/-Y, 4/5 = +/-Z. The auxiliary word array
 // starts with the allocated and live record counts.
-const int GI_RADIANCE_SURFEL_CAPACITY = 262144;
+const int GI_RADIANCE_SURFEL_CAPACITY = 1 << 20;
+const float GI_SURFEL_EFFECT_RADIUS = 1.1;
+const float GI_SURFEL_EFFECT_RADIUS2 =
+    GI_SURFEL_EFFECT_RADIUS * GI_SURFEL_EFFECT_RADIUS;
 struct RadianceSurfel {
     vec4 position;
     f16vec4 normal;
@@ -587,19 +588,14 @@ uint giRadianceSurfelCsrBlockSumBase() {
         + 2u * uint(GI_RADIANCE_SURFEL_CAPACITY);
 }
 
-uint giRadianceSurfelOccupancyBase() {
+uint giRadianceSurfelCellBoundBase() {
     return giRadianceSurfelCsrBlockSumBase()
         + (giRadianceSurfelCellCount() + 255u) / 256u;
 }
 
-uint giRadianceSurfelCellBoundBase() {
-    return giRadianceSurfelOccupancyBase()
-        + (giRadianceSurfelCellCount() * 6u * 2u + 31u) / 32u;
-}
-
 const uint GI_PVS_HASH_SLOTS = 1u << 21;
 const uint GI_PVS_HASH_MASK = GI_PVS_HASH_SLOTS - 1u;
-const uint GI_PVS_MAX_ENTRIES = 24000000u;
+const uint GI_PVS_MAX_ENTRIES = 40000000u;
 const float GI_PVS_CUBE_SIZE = 0.5;
 const float GI_PVS_INV_CUBE_SIZE = 4.0;
 
@@ -670,7 +666,7 @@ uint giPvsHash(uint key) {
 }
 
 const uint GI_RADIANCE_SURFEL_ENTRY_NORMAL_MASK = 127u;
-const uint GI_RADIANCE_SURFEL_ENTRY_ID_MASK = (1u << 18) - 1u;
+const uint GI_RADIANCE_SURFEL_ENTRY_ID_MASK = 0xFFFFFFFFu;
 const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 21u;
 
 void giRadianceSurfelBvhStoreNode(
@@ -807,22 +803,6 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
         return;
     }
     vec3 n = normalize(normal);
-    int bin = giRadianceSurfelBin(n);
-    uint cell = giRadianceSurfelCell(point);
-    // Per-sweep construction bitset: one successful candidate per cell and
-    // dominant normal bin. This is only a tiny transient uniqueness filter, not
-    // the lookup acceleration structure.
-    uint bit = (cell * 6u + uint(bin)) * 2u;
-    uint word = giRadianceSurfelOccupancyBase() + (bit >> 5u);
-    uint shift = bit & 31u;
-    uint mask0 = 1u << shift;
-    if ((atomicOr(u_surfel_grid.radiance_surfel_grid[word], mask0) & mask0) != 0u) {
-        uint mask1 = 1u << (shift + 1u);
-        if ((atomicOr(u_surfel_grid.radiance_surfel_grid[word], mask1) & mask1)
-            != 0u) {
-            return;
-        }
-    }
     // Exact position/normal duplicate check against the previous published CSR.
     if (giRadianceSurfelCsrHasNeighbor(point, n)) {
         return;
@@ -895,7 +875,7 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
     if (activeCount == 0u) {
         return vec3(0.0);
     }
-    const float RADIUS2 = 1.25 * 1.25;
+    const float RADIUS2 = GI_SURFEL_EFFECT_RADIUS2;
     const float PLANE_TOLERANCE = 0.2;
     const float PLANE_TOLERANCE2 = PLANE_TOLERANCE * PLANE_TOLERANCE;
     ivec3 pvsDims = u.dims.xyz * 2;
@@ -1012,8 +992,8 @@ vec3 giRadianceSurfelLookupOld(
     if (activeCount == 0u) {
         return vec3(0.0);
     }
-    const float RADIUS = 1.25;
-    const float RADIUS2 = RADIUS * RADIUS;
+    const float RADIUS = GI_SURFEL_EFFECT_RADIUS;
+    const float RADIUS2 = GI_SURFEL_EFFECT_RADIUS2;
     // Keep the original normal-sensitive weight and original radial fade.
     // Tighten only the planar distance: the offset from the queried tangent
     // plane. There is no extra angular cutoff and no coplanar/parallel-surface

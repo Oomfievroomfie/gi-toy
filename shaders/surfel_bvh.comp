@@ -59,7 +59,7 @@ void main() {
         uint id = 0xFFFFFFFFu;
         if (i < activeCount) {
             RadianceSurfel surfel = u_surfel_records.radiance_surfels[i];
-            if (surfel.position.w >= 0.0 && surfel.radiance.w > 0.0) {
+            if (surfel.position.w >= 0.0) {
                 key = bvhMorton(surfel.position.xyz);
                 id = i;
             }
@@ -292,9 +292,9 @@ void main() {
         uint metadata = nx | (ny << 7) | (nz << 14)
             | (positionCode << GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT);
         u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u] =
-            id | (positionExtra << 18);
+            id;
         u_surfel_grid.radiance_surfel_grid[entryBase + slot * 2u + 1u] =
-            metadata;
+            0u;
         return;
     }
 
@@ -345,7 +345,7 @@ void main() {
     uint pvsEntryBase = giRadianceSurfelPvsEntryBase();
     uint pvsBlockSumBase = giRadianceSurfelPvsBlockSumBase();
     ivec3 pvsDims = u.dims.xyz * 2;
-    float pvsRadius2 = 1.25 * 1.25;
+    float pvsRadius2 = GI_SURFEL_EFFECT_RADIUS2;
     uint gid = gl_GlobalInvocationID.x;
 
     if (phase == 11u) {
@@ -371,8 +371,8 @@ void main() {
         }
         uint normalClass = giRadianceSurfelNormalClass(surfel.normal.xyz);
         vec3 p = surfel.position.xyz;
-        ivec3 lo = max(ivec3(floor((p - vec3(1.25)) * 2.0)), ivec3(0));
-        ivec3 hi = min(ivec3(floor((p + vec3(1.25)) * 2.0)), pvsDims - 1);
+        ivec3 lo = max(ivec3(floor((p - vec3(GI_SURFEL_EFFECT_RADIUS)) * 2.0)), ivec3(0));
+        ivec3 hi = min(ivec3(floor((p + vec3(GI_SURFEL_EFFECT_RADIUS)) * 2.0)), pvsDims - 1);
         for (int z = lo.z; z <= hi.z; z++) {
             for (int y = lo.y; y <= hi.y; y++) {
                 for (int x = lo.x; x <= hi.x; x++) {
@@ -624,8 +624,8 @@ void main() {
                 ) * 0.125;
                 vec3 delta = surfel.position.xyz - (center + offset);
                 float r2 = dot(delta, delta);
-                if (r2 < 1.5625) {
-                    float r = 1.0 - r2 / 1.5625;
+                if (r2 < GI_SURFEL_EFFECT_RADIUS2) {
+                    float r = 1.0 - r2 / GI_SURFEL_EFFECT_RADIUS2;
                     kernel += r * r;
                 }
             }
@@ -654,6 +654,32 @@ void main() {
             uint o = outBase + i * 2u;
             u_surfel_grid.radiance_surfel_grid[o] = packHalf2x16(sh[i].xy);
             u_surfel_grid.radiance_surfel_grid[o + 1u] = packHalf2x16(sh[i].zw);
+        }
+    }
+
+    if (phase == 23u) {
+        if (gid == 0u) {
+            u_surfel_grid.radiance_surfel_grid[2] = u_surfel_grid.radiance_surfel_grid[0];
+        }
+        return;
+    }
+
+    if (phase == 24u) {
+        uint id = gid;
+        uint start = u_surfel_grid.radiance_surfel_grid[2];
+        uint activeCount = min(u_surfel_grid.radiance_surfel_grid[0], capacity);
+        if (id < start || id >= activeCount) {
+            return;
+        }
+        RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
+        if (surfel.position.w < 0.0) {
+            return;
+        }
+        vec3 n = normalize(vec3(surfel.normal.xyz));
+        if (giRadianceSurfelDominated(id, surfel.position.xyz, n)) {
+            surfel.position.w = -1.0;
+            u_surfel_records.radiance_surfels[id] = surfel;
+            atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 0xFFFFFFFFu);
         }
     }
 }

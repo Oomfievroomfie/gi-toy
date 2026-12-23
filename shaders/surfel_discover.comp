@@ -22,6 +22,7 @@ layout(push_constant) uniform Push {
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 const float SURFEL_DISCOVERY_MAX_DIST = 5.0;
+const int SURFEL_DISCOVERY_CHUNKS = 4;
 
 uint surfelHash(uint x) {
     x ^= x >> 16;
@@ -89,8 +90,10 @@ void main() {
     // Runtime-opaque loop bound: 64 rays per node per sweep, rotated by
     // a new random SO(3) basis each sweep.
     int rayCount = int(u.cube_dims.w) * 8;
+    int raysPerChunk = rayCount / SURFEL_DISCOVERY_CHUNKS;
+    int rayStart = int(pc.range.x) * raysPerChunk;
     mat3 rotation = surfelSweepRotation(c, pc.frame);
-    for (int r = 0; r < rayCount; r++) {
+    for (int r = rayStart; r < rayStart + raysPerChunk; r++) {
         vec3 dir = rotation * giUniformProbeDirection(r, rayCount);
         Hit hit;
         if (raycastWorldFrontface(
