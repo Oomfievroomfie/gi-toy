@@ -68,9 +68,9 @@ void main() {
         return;
     }
     vec3 origin = giProbePosition(c);
-    // Runtime-opaque loop bound: 32 rays per node per sweep, rotated by
+    // Runtime-opaque loop bound: 64 rays per node per sweep, rotated by
     // a new random SO(3) basis each sweep.
-    int rayCount = int(u.cube_dims.w) * 4;
+    int rayCount = int(u.cube_dims.w) * 8;
     mat3 rotation = surfelSweepRotation(c, pc.frame);
     for (int r = 0; r < rayCount; r++) {
         vec3 dir = rotation * giUniformProbeDirection(r, rayCount);

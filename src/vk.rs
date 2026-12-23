@@ -60,12 +60,12 @@ const GI_SURFEL_TABLE_BYTES: u64 = GI_SURFEL_TABLE_SIZE as u64 * 8;
 /// Fixed-capacity path-traced radiance surfel field. Records are three vec4s:
 /// exact position, exact normal, and mean incident indirect radiance with the
 /// path sample count in alpha. The dense cell grid stores two header words
-/// (allocated and live counts) followed by seven words per one-unit cell: six
-/// dominant-normal bucket ids and one occupancy mask.
+/// (allocated and live counts) followed by thirteen words per one-unit cell:
+/// two slots of six dominant-normal bucket ids and one occupancy mask.
 const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 18;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[f32; 12]>() as u64;
 const SURFEL_RADIANCE_BYTES: u64 = SURFEL_RADIANCE_CAPACITY as u64 * SURFEL_RECORD_BYTES;
-const SURFEL_GRID_BUCKETS: u64 = (WX as u64) * (WY as u64) * (WZ as u64) * 7 + 2;
+const SURFEL_GRID_BUCKETS: u64 = (WX as u64) * (WY as u64) * (WZ as u64) * 13 + 2;
 const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;

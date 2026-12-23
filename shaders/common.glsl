@@ -523,6 +523,9 @@ bool giSurfelKnown(vec3 point, vec3 normal) {
 // bucket 0/1 = +/-X, 2/3 = +/-Y, 4/5 = +/-Z. Bucket 0 of the word array is the
 // number of allocated surfels; bucket 1.. are cells.
 const int GI_RADIANCE_SURFEL_CAPACITY = 262144;
+// Two independent surfel slots per cell and dominant normal half-space. These
+// are candidate sets for the shading lookup, not a uniqueness decision.
+const int GI_RADIANCE_SURFEL_SLOTS = 2;
 struct RadianceSurfel {
     vec4 position;
     vec4 normal;
@@ -575,13 +578,23 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     }
     vec3 n = normalize(normal);
     int bin = giRadianceSurfelBin(n);
-    uint cellBase = 2u + giRadianceSurfelCell(point) * 7u;
-    uint bucket = cellBase + uint(bin);
+    uint cellBase = 2u + giRadianceSurfelCell(point) * 13u;
+    uint bucket = 0u;
+    int slot = 0;
     // 0 = empty, 0xFFFFFFFF = claimed while its record is being written,
     // otherwise bucket = surfel index + 1.
-    if (atomicCompSwap(
-        u_surfel_grid.radiance_surfel_grid[bucket], 0u, 0xFFFFFFFFu
-    ) != 0u) {
+    for (; slot < GI_RADIANCE_SURFEL_SLOTS; slot++) {
+        uint candidateBucket = cellBase + uint(slot) * 6u + uint(bin);
+        if (atomicCompSwap(
+            u_surfel_grid.radiance_surfel_grid[candidateBucket],
+            0u,
+            0xFFFFFFFFu
+        ) == 0u) {
+            bucket = candidateBucket;
+            break;
+        }
+    }
+    if (slot >= GI_RADIANCE_SURFEL_SLOTS) {
         return;
     }
     uint id = atomicAdd(u_surfel_grid.radiance_surfel_grid[0], 1u);
@@ -604,7 +617,10 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     // the record before making its index visible to concurrent discoveries.
     memoryBarrierBuffer();
     u_surfel_grid.radiance_surfel_grid[bucket] = id + 1u;
-    atomicOr(u_surfel_grid.radiance_surfel_grid[cellBase + 6u], 1u << uint(bin));
+    atomicOr(
+        u_surfel_grid.radiance_surfel_grid[cellBase + 12u],
+        1u << uint(slot * 6 + bin)
+    );
     atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 1u);
 }
 
@@ -621,7 +637,7 @@ vec3 giRadianceSurfelLookup(
     if (activeCount == 0u) {
         return vec3(0.0);
     }
-    const float RADIUS = 1.5;
+    const float RADIUS = 1.25;
     const float RADIUS2 = RADIUS * RADIUS;
     // Keep the original normal-sensitive weight and original radial fade.
     // Tighten only the planar distance: the offset from the queried tangent
@@ -655,16 +671,18 @@ vec3 giRadianceSurfelLookup(
                     continue;
                 }
                 uint cellIndex = uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
-                uint cellBase = 2u + cellIndex * 7u;
-                uint mask = u_surfel_grid.radiance_surfel_grid[cellBase + 6u];
+                uint cellBase = 2u + cellIndex * 13u;
+                uint mask = u_surfel_grid.radiance_surfel_grid[cellBase + 12u];
                 if (mask == 0u) {
                     continue;
                 }
-                for (int bin = 0; bin < 6; bin++) {
-                    if ((mask & (1u << uint(bin))) == 0u) {
-                        continue;
-                    }
-                    uint bucket = cellBase + uint(bin);
+                for (int slot = 0; slot < GI_RADIANCE_SURFEL_SLOTS; slot++) {
+                    for (int bin = 0; bin < 6; bin++) {
+                        int bit = slot * 6 + bin;
+                        if ((mask & (1u << uint(bit))) == 0u) {
+                            continue;
+                        }
+                        uint bucket = cellBase + uint(slot) * 6u + uint(bin);
                     uint stored = u_surfel_grid.radiance_surfel_grid[bucket];
                     if (stored == 0u || stored >= 0x80000000u) {
                         continue;
@@ -693,9 +711,11 @@ vec3 giRadianceSurfelLookup(
                     float r = 1.0 - r2 / RADIUS2;
                     float plane = 1.0 - planeOffset * planeOffset / PLANE_TOLERANCE2;
                     float confidence = clamp(surfel.normal.w, 0.0, 1.0);
-                    float w = nDotN * r * r * plane * plane * confidence;
+                    float c2 = confidence * confidence;
+                    float w = nDotN * r * r * plane * plane * c2 * c2;
                     sum += surfel.radiance.rgb * w;
                     weightSum += w;
+                    }
                 }
             }
         }
@@ -703,10 +723,9 @@ vec3 giRadianceSurfelLookup(
     if (weightSum <= 1e-12) {
         return vec3(0.0);
     }
-    // Saturate quickly so a nearby surfel (or a small valid neighbourhood)
-    // governs the result; probe fallback only wins in genuinely sparse regions
-    // or at the outer fade of the compact support.
-    coverage = 1.0 - exp(-8.0 * weightSum);
+    // Fudge factor and clamp: DDGI should only participate in almost-uncovered
+    // cases, not dilute every surfel lookup with an exponential tail.
+    coverage = clamp(weightSum * 16.0, 0.0, 1.0);
     return sum / weightSum;
 }
 
@@ -733,18 +752,20 @@ bool giRadianceSurfelDominated(uint id, vec3 position, vec3 normal) {
                     continue;
                 }
                 uint cellIndex = uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
-                uint cellBase = 2u + cellIndex * 7u;
-                uint mask = u_surfel_grid.radiance_surfel_grid[cellBase + 6u];
+                uint cellBase = 2u + cellIndex * 13u;
+                uint mask = u_surfel_grid.radiance_surfel_grid[cellBase + 12u];
                 if (mask == 0u) {
                     continue;
                 }
-                for (int bin = 0; bin < 6; bin++) {
-                    if ((mask & (1u << uint(bin))) == 0u) {
-                        continue;
-                    }
-                    uint stored = u_surfel_grid.radiance_surfel_grid[
-                        cellBase + uint(bin)
-                    ];
+                for (int slot = 0; slot < GI_RADIANCE_SURFEL_SLOTS; slot++) {
+                    for (int bin = 0; bin < 6; bin++) {
+                        int bit = slot * 6 + bin;
+                        if ((mask & (1u << uint(bit))) == 0u) {
+                            continue;
+                        }
+                        uint stored = u_surfel_grid.radiance_surfel_grid[
+                            cellBase + uint(slot) * 6u + uint(bin)
+                        ];
                     if (stored == 0u || stored >= 0x80000000u) {
                         continue;
                     }
@@ -763,6 +784,7 @@ bool giRadianceSurfelDominated(uint id, vec3 position, vec3 normal) {
                     vec3 delta = other.position.xyz - position;
                     if (dot(delta, delta) < GI_SURFEL_DEDUPE_DISTANCE2) {
                         return true;
+                    }
                     }
                 }
             }
@@ -1728,6 +1750,13 @@ vec3 giMomentFreeProbeLookup(vec3 p, vec3 n) {
 vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) {
     ivec3 dims = giDims();
     vec3 surfacePoint = p - n * 0.75;
+#ifdef GI_VIS_DST_BINDING
+    // SURFEL-mode probe updates use only the five-node square-pyramid
+    // barycentric weights: no Chebyshev moments and no facing weight.
+    if (TRACE_TYPE == 5) {
+        return giMomentFreeProbeLookup(p, n);
+    }
+#endif
 #ifndef GI_VIS_DST_BINDING
     // SURFEL radiance is only readable by graphics after the full solve has
     // published it. During the solve, and wherever no surfel has support, use
@@ -1735,8 +1764,12 @@ vec3 sampleGiBounceInternal(vec3 p, vec3 n, bool useVisibility, bool useSurfel) 
     if (u.surfel_params.w > 1.5) {
         float coverage;
         vec3 surfel = giRadianceSurfelLookup(surfacePoint, n, coverage);
-        vec3 fallback = giMomentFreeProbeLookup(p, n);
-        return mix(fallback, surfel, coverage);
+        float ddgiWeight = 1.0 - coverage;
+        if (ddgiWeight > 1e-4) {
+            vec3 fallback = giMomentFreeProbeLookup(p, n);
+            return mix(fallback, surfel, coverage);
+        }
+        return surfel;
     } else if (u.surfel_params.w > 0.5) {
         return giMomentFreeProbeLookup(p, n);
     }

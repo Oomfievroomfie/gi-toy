@@ -23,7 +23,7 @@ layout(push_constant) uniform Push {
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-const float SURFEL_MAX_HISTORY = 128.0;
+const float SURFEL_MAX_HISTORY = 256.0;
 
 void main() {
     uint id = gl_GlobalInvocationID.x;
@@ -59,9 +59,9 @@ void main() {
     // cos(theta) / pi), so its mean is incident irradiance / pi. Final shading
     // multiplies that by the receiver albedo, which applies the Lambert
     // cosine factor exactly once.
-    // A runtime-opaque bound keeps this loop rolled. Four paths per sweep
-    // accumulate 64 samples over the fixed sixteen-sweep GI budget.
-    int samples = int(u.cube_dims.w) - 4;
+    // A runtime-opaque bound keeps this loop rolled. Sixteen paths per sweep
+    // accumulate 256 samples over the fixed sixteen-sweep GI budget.
+    int samples = int(u.cube_dims.w) * 2;
     vec3 sum = vec3(0.0);
     float crossedBackfaceSamples = 0.0;
     for (int i = 0; i < samples; i++) {
