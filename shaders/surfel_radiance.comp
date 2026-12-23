@@ -26,7 +26,11 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 const float SURFEL_MAX_HISTORY = 256.0;
 
 void main() {
-    uint id = gl_GlobalInvocationID.x;
+    uint local = gl_GlobalInvocationID.x;
+    if (local >= uint(pc.range.y)) {
+        return;
+    }
+    uint id = uint(pc.range.x) + local;
     uint activeCount = min(
         u_surfel_grid.radiance_surfel_grid[0],
         uint(GI_RADIANCE_SURFEL_CAPACITY)

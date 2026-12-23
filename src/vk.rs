@@ -64,6 +64,15 @@ const GI_SURFEL_TABLE_BYTES: u64 = GI_SURFEL_TABLE_SIZE as u64 * 8;
 /// the compact CSR shading lookup.
 const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 20;
 const SURFEL_DISCOVERY_CHUNKS: i32 = 4;
+const SURFEL_RADIANCE_TASKS: u32 = 8;
+const SURFEL_PVS_PHASES: [i32; 17] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21,
+];
+const SURFEL_TASK_DEDUPE: u32 = SURFEL_DISCOVERY_CHUNKS as u32;
+const SURFEL_TASK_RADIANCE_BASE: u32 = SURFEL_TASK_DEDUPE + 1;
+const SURFEL_TASK_PVS_BASE: u32 = SURFEL_TASK_RADIANCE_BASE + SURFEL_RADIANCE_TASKS;
+const SURFEL_TASK_COUNT: u32 = SURFEL_TASK_PVS_BASE + SURFEL_PVS_PHASES.len() as u32;
+const SURFEL_TASK_IDLE: u32 = u32::MAX;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[u32; 8]>() as u64;
 const SURFEL_RADIANCE_BYTES: u64 = SURFEL_RADIANCE_CAPACITY as u64 * SURFEL_RECORD_BYTES;
 const SURFEL_BVH_NODE_WORDS: u64 = 2 * SURFEL_RADIANCE_CAPACITY as u64 * 8;
@@ -97,6 +106,11 @@ const SURFEL_GRID_BUCKETS: u64 = 4
     + SURFEL_PVS_SH_SLOT_WORDS
     + SURFEL_PVS_CLASS_BOUNDARY_WORDS;
 const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
+const SURFEL_GRID_HEADER_BYTES: u64 = 16;
+const SURFEL_GRID_CSR_START_BYTES: u64 =
+    (4 + SURFEL_BVH_NODE_WORDS + SURFEL_BVH_SORT_WORDS) * 4;
+const SURFEL_GRID_CSR_BYTES: u64 =
+    (2 * SURFEL_CELL_COUNT + 2 * SURFEL_RADIANCE_CAPACITY as u64) * 4;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
 /// Number of z slices written per frame while building the next generation.
@@ -6361,6 +6375,7 @@ pub struct Renderer {
     /// True only after a SURFEL-mode sweep (and its PVS lookup) has been
     /// published for the current field generation.
     surfel_ready: bool,
+    surfel_task: u32,
     pending_screenshot: Option<PathBuf>,
     billboard_mode: BillboardMode,
     /// GI/sun-shadow tracing strategy: IX, J-TRACE, Raycast, SURFEL, or low-res PATH.
@@ -6466,7 +6481,8 @@ impl Renderer {
                 gi_frame: 0,
                 gi_reset_pending: false,
             gi_converged: false,
-            surfel_ready: false,
+        surfel_ready: false,
+        surfel_task: SURFEL_TASK_IDLE,
                 pending_screenshot: None,
                 billboard_mode: BillboardMode::Normal,
             })
@@ -6643,7 +6659,8 @@ impl Renderer {
                 gi_frame: 0,
                 gi_reset_pending: false,
             gi_converged: false,
-            surfel_ready: false,
+        surfel_ready: false,
+        surfel_task: SURFEL_TASK_IDLE,
                 pending_screenshot: None,
                 billboard_mode: BillboardMode::Normal,
             })
@@ -7145,27 +7162,43 @@ impl Renderer {
         let mut frame = self.gi_frame;
         let mut first_batch = reset;
         let mut sweep_end;
-        loop {
-            let (next_front, did_step, did_end) = self.record_gi_commands(
-                cb,
-                0,
-                front,
-                active,
-                first_batch,
-                slice,
-                frame,
-            );
-            sweep_end = did_end;
-            first_batch = false;
-            if did_end {
-                front = next_front;
-                frame = frame.wrapping_add(1);
-                slice = 0;
-            } else if did_step {
-                slice = (slice + GI_SLICES_PER_FRAME) % GI_WZ;
-            }
-            if !did_step || !full_solve || did_end {
-                break;
+        if reset {
+            self.surfel_task = SURFEL_TASK_IDLE;
+        }
+        if self.trace_mode == TraceMode::SurfelRadiance
+            && self.surfel_task < SURFEL_TASK_COUNT
+        {
+            self.record_surfel_task(cb, 0, front, frame, self.surfel_task);
+            self.surfel_task += 1;
+            sweep_end = false;
+        } else {
+            loop {
+                let started_slice = slice;
+                let (next_front, did_step, did_end) = self.record_gi_commands(
+                    cb,
+                    0,
+                    front,
+                    active,
+                    first_batch,
+                    slice,
+                    frame,
+                );
+                sweep_end = did_end;
+                first_batch = false;
+                if did_end {
+                    front = next_front;
+                    frame = frame.wrapping_add(1);
+                    slice = 0;
+                    self.surfel_task = SURFEL_TASK_IDLE;
+                } else if did_step {
+                    if self.trace_mode == TraceMode::SurfelRadiance && started_slice == 0 {
+                        self.surfel_task = 0;
+                    }
+                    slice = (slice + GI_SLICES_PER_FRAME) % GI_WZ;
+                }
+                if !did_step || !full_solve || did_end {
+                    break;
+                }
             }
         }
         vk_try!(
@@ -7199,6 +7232,233 @@ impl Renderer {
         self.gi.result_ready = false;
         self.gi_reset_pending = false;
         Ok(())
+    }
+
+    /// One bounded piece of SURFEL construction work, submitted as its own GI
+    /// batch between probe updates. Keeping each piece small avoids a long
+    /// graphics-queue stall while the fixed sweep budget is converging.
+    unsafe fn record_surfel_task(
+        &self,
+        cb: vk::CommandBuffer,
+        frame_slot: usize,
+        gi_front: usize,
+        gi_frame: u32,
+        task: u32,
+    ) {
+        let dev = &self.core.device;
+        let compute_set = self.gi.compute_sets[frame_slot][gi_front];
+        barrier_memory(
+            dev,
+            cb,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+        );
+        if task == 0 {
+            if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [23, 0, 0, 0],
+                    gi_frame,
+                    1,
+                );
+            }
+        }
+        if task < SURFEL_DISCOVERY_CHUNKS as u32 {
+            if let Some(pipeline) = self.gi.surfel_discovery_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                let push = GiPush {
+                    range: [task as i32, GI_WZ, 0, 0],
+                    frame: gi_frame,
+                    vis_bins: GI_VIS_W * GI_VIS_H,
+                    pad: [0; 2],
+                };
+                dev.cmd_push_constants(
+                    cb,
+                    self.gi.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push),
+                );
+                dev.cmd_dispatch(
+                    cb,
+                    (GI_WX as u32).div_ceil(4),
+                    (GI_WY as u32).div_ceil(4),
+                    (GI_STORAGE_WZ as u32).div_ceil(4),
+                );
+                barrier_memory(
+                    dev,
+                    cb,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                );
+            }
+            return;
+        }
+        let capacity = SURFEL_RADIANCE_CAPACITY;
+        let groups = capacity.div_ceil(256);
+        if task == SURFEL_TASK_DEDUPE {
+            if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [0, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
+                let mut k = 2u32;
+                while k <= capacity {
+                    let mut j = k >> 1;
+                    while j > 0 {
+                        dispatch_surfel_bvh_stage(
+                            dev,
+                            cb,
+                            self.gi.pipeline_layout,
+                            [1, k as i32, j as i32, 0],
+                            gi_frame,
+                            groups,
+                        );
+                        j >>= 1;
+                    }
+                    k <<= 1;
+                }
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [2, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
+                let mut count = capacity / 2;
+                while count >= 1 {
+                    dispatch_surfel_bvh_stage(
+                        dev,
+                        cb,
+                        self.gi.pipeline_layout,
+                        [3, count as i32, 0, 0],
+                        gi_frame,
+                        count.div_ceil(256),
+                    );
+                    if count == 1 {
+                        break;
+                    }
+                    count /= 2;
+                }
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [24, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
+            }
+            return;
+        }
+        if task < SURFEL_TASK_PVS_BASE {
+            let chunk = task - SURFEL_TASK_RADIANCE_BASE;
+            let count = capacity / SURFEL_RADIANCE_TASKS;
+            let start = chunk * count;
+            if let Some(pipeline) = self.gi.surfel_radiance_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                let push = GiPush {
+                    range: [start as i32, count as i32, 0, 0],
+                    frame: gi_frame,
+                    vis_bins: GI_VIS_W * GI_VIS_H,
+                    pad: [0; 2],
+                };
+                dev.cmd_push_constants(
+                    cb,
+                    self.gi.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push),
+                );
+                dev.cmd_dispatch(cb, count.div_ceil(64), 1, 1);
+                barrier_memory(
+                    dev,
+                    cb,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                );
+            }
+            return;
+        }
+        let phase = SURFEL_PVS_PHASES[(task - SURFEL_TASK_PVS_BASE) as usize];
+        if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            dev.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.gi.pipeline_layout,
+                0,
+                &[compute_set],
+                &[],
+            );
+            let cell_groups = (SURFEL_CELL_COUNT as u32).div_ceil(256);
+            let pvs_slot_groups = (SURFEL_PVS_HASH_SLOTS as u32).div_ceil(256);
+            let sh_groups = (SURFEL_PVS_SH_CAPACITY as u32).div_ceil(256);
+            let groups = match phase {
+                4 | 6 | 8 | 10 => cell_groups,
+                5 | 9 | 12 | 16 | 19 => groups,
+                7 | 14 => 1,
+                11 | 13 | 15 => pvs_slot_groups,
+                17 | 18 => sh_groups,
+                21 => (SURFEL_PVS_SH_CAPACITY as u32 * 6).div_ceil(256),
+                _ => 0,
+            };
+            dispatch_surfel_bvh_stage(
+                dev,
+                cb,
+                self.gi.pipeline_layout,
+                [phase, 0, 0, 0],
+                gi_frame,
+                groups,
+            );
+        }
     }
 
     /// Records one slice batch of the next probe generation. Returns
@@ -7277,7 +7537,11 @@ impl Renderer {
             // advance at the next sweep boundary without a read/write race.
             if let Some(field) = &self.gi.surfel_field {
                 let records_copy = vk::BufferCopy::default().size(SURFEL_RADIANCE_BYTES);
-                let grid_copy = vk::BufferCopy::default().size(SURFEL_GRID_BYTES);
+                let header_copy = vk::BufferCopy::default().size(SURFEL_GRID_HEADER_BYTES);
+                let csr_copy = vk::BufferCopy::default()
+                    .src_offset(SURFEL_GRID_CSR_START_BYTES)
+                    .dst_offset(SURFEL_GRID_CSR_START_BYTES)
+                    .size(SURFEL_GRID_CSR_BYTES);
                 dev.cmd_copy_buffer(
                     cb,
                     field.records_buffers[gi_front],
@@ -7288,7 +7552,7 @@ impl Renderer {
                     cb,
                     field.grid_buffers[gi_front],
                     field.grid_buffers[next_front],
-                    &[grid_copy],
+                    &[header_copy, csr_copy],
                 );
                 barrier_memory(
                     dev,
@@ -7349,139 +7613,6 @@ impl Renderer {
                     vk::AccessFlags2::SHADER_WRITE,
                     vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                );
-            }
-        }
-
-        let surfel_discovery_stride = GI_WZ / SURFEL_DISCOVERY_CHUNKS;
-        if self.trace_mode == TraceMode::SurfelRadiance
-            && gi_slice < GI_WZ
-            && gi_slice % surfel_discovery_stride == 0
-        {
-            let chunk = gi_slice / surfel_discovery_stride;
-            let capacity = SURFEL_RADIANCE_CAPACITY;
-            let groups = capacity.div_ceil(256);
-            if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-                dev.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.gi.pipeline_layout,
-                    0,
-                    &[compute_set],
-                    &[],
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [23, 0, 0, 0],
-                    gi_frame,
-                    1,
-                );
-            }
-            if let Some(pipeline) = self.gi.surfel_discovery_pipeline {
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-                dev.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.gi.pipeline_layout,
-                    0,
-                    &[compute_set],
-                    &[],
-                );
-                let push = GiPush {
-                    range: [chunk, GI_WZ, 0, 0],
-                    frame: gi_frame,
-                    vis_bins: GI_VIS_W * GI_VIS_H,
-                    pad: [0; 2],
-                };
-                dev.cmd_push_constants(
-                    cb,
-                    self.gi.pipeline_layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&push),
-                );
-                dev.cmd_dispatch(
-                    cb,
-                    (GI_WX as u32).div_ceil(4),
-                    (GI_WY as u32).div_ceil(4),
-                    (GI_STORAGE_WZ as u32).div_ceil(4),
-                );
-                barrier_memory(
-                    dev,
-                    cb,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                );
-            }
-            if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-                dev.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.gi.pipeline_layout,
-                    0,
-                    &[compute_set],
-                    &[],
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [0, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                let mut k = 2u32;
-                while k <= capacity {
-                    let mut j = k >> 1;
-                    while j > 0 {
-                        dispatch_surfel_bvh_stage(
-                            dev,
-                            cb,
-                            self.gi.pipeline_layout,
-                            [1, k as i32, j as i32, 0],
-                            gi_frame,
-                            groups,
-                        );
-                        j >>= 1;
-                    }
-                    k <<= 1;
-                }
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [2, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                let mut count = capacity / 2;
-                while count >= 1 {
-                    dispatch_surfel_bvh_stage(
-                        dev,
-                        cb,
-                        self.gi.pipeline_layout,
-                        [3, count as i32, 0, 0],
-                        gi_frame,
-                        count.div_ceil(256),
-                    );
-                    if count == 1 {
-                        break;
-                    }
-                    count /= 2;
-                }
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [24, 0, 0, 0],
-                    gi_frame,
-                    groups,
                 );
             }
         }
@@ -7560,202 +7691,6 @@ impl Renderer {
             vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
         );
-        if sweep_end && self.trace_mode == TraceMode::SurfelRadiance {
-            if let Some(pipeline) = self.gi.surfel_radiance_pipeline {
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-                dev.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.gi.pipeline_layout,
-                    0,
-                    &[compute_set],
-                    &[],
-                );
-                let push = GiPush {
-                    range: [0, 0, 0, 0],
-                    frame: gi_frame,
-                    vis_bins: GI_VIS_W * GI_VIS_H,
-                    pad: [0; 2],
-                };
-                dev.cmd_push_constants(
-                    cb,
-                    self.gi.pipeline_layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&push),
-                );
-                dev.cmd_dispatch(cb, (SURFEL_RADIANCE_CAPACITY as u32).div_ceil(64), 1, 1);
-                barrier_memory(
-                    dev,
-                    cb,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                );
-            }
-            if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-                dev.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.gi.pipeline_layout,
-                    0,
-                    &[compute_set],
-                    &[],
-                );
-                let capacity = SURFEL_RADIANCE_CAPACITY;
-                let groups = capacity.div_ceil(256);
-                let cell_groups = (SURFEL_CELL_COUNT as u32).div_ceil(256);
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [4, 0, 0, 0],
-                    gi_frame,
-                    cell_groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [5, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [6, 0, 0, 0],
-                    gi_frame,
-                    cell_groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [7, 0, 0, 0],
-                    gi_frame,
-                    1,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [8, 0, 0, 0],
-                    gi_frame,
-                    cell_groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [9, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [10, 0, 0, 0],
-                    gi_frame,
-                    cell_groups,
-                );
-                let pvs_slot_groups = (SURFEL_PVS_HASH_SLOTS as u32).div_ceil(256);
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [11, 0, 0, 0],
-                    gi_frame,
-                    pvs_slot_groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [12, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [13, 0, 0, 0],
-                    gi_frame,
-                    pvs_slot_groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [14, 0, 0, 0],
-                    gi_frame,
-                    1,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [15, 0, 0, 0],
-                    gi_frame,
-                    pvs_slot_groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [16, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [17, 0, 0, 0],
-                    gi_frame,
-                    (SURFEL_PVS_SH_CAPACITY as u32).div_ceil(256),
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [18, 0, 0, 0],
-                    gi_frame,
-                    (SURFEL_PVS_SH_CAPACITY as u32).div_ceil(256),
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [19, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [21, 0, 0, 0],
-                    gi_frame,
-                    (SURFEL_PVS_SH_CAPACITY as u32 * 6).div_ceil(256),
-                );
-                barrier_memory(
-                    dev,
-                    cb,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                );
-            }
-        }
         (
             if sweep_end { next_front } else { gi_front },
             true,
