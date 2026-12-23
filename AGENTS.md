@@ -8,7 +8,7 @@ gitoy is a Rust/Vulkan 1.3 renderer and procedural game-world demo. This file is
 - Keep changes focused. Commit every completed experiment or deliverable immediately; commit messages and committed text must contain no profanity.
 - Use Git (`C:\Program Files\Git\cmd\git.exe`), stay on `main`, and work from this repository. Do not create source backups with `Copy-Item`; use Git history/diff/restore for safety.
 - Preserve `.cargo-home`. Never delete `renders/`. Generated output belongs under `target\` or `renders\` and must not be committed.
-- Read the relevant code before changing behavior. Do not update `README.md` for routine code changes or experiments; update it only when the user explicitly asks for documentation changes.
+- Read the relevant code before changing behavior. Update `README.md` only after the work is complete, immediately before the final commit that finishes the turn. Never update it at the start of a task or midway through experiments.
 - Use the existing Vulkan 1.3 patterns and helpers: dynamic rendering and `synchronization2`. Do not introduce legacy render-pass or synchronization flows.
 - Pipelines are created eagerly at boot. Watch shader size and constant-bound loop expansion; prefer closed-form scalar math and runtime-opaque loop bounds where the codebase already does.
 - Use the in-code timers. Performance evidence comes from a stated run state; do not present a repeatedly run cherry-picked sample as extra evidence.
