@@ -96,6 +96,7 @@ fn main() {
         ("surfel_link.vert", "surfel_link_vert.spv"),
         ("surfel_link.frag", "surfel_link_frag.spv"),
         ("surfel_debug.vert", "surfel_debug_vert.spv"),
+        ("surfel_bvh.comp", "surfel_bvh_comp.spv"),
         ("shadow.vert", "shadow_vert.spv"),
         ("shadow.frag", "shadow_frag.spv"),
     ];

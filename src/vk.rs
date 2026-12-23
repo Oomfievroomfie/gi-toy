@@ -59,13 +59,24 @@ const GI_SURFEL_TABLE_SIZE: u32 = 1 << 23;
 const GI_SURFEL_TABLE_BYTES: u64 = GI_SURFEL_TABLE_SIZE as u64 * 8;
 /// Fixed-capacity path-traced radiance surfel field. Records are three vec4s:
 /// exact position, exact normal, and mean incident indirect radiance with the
-/// path sample count in alpha. The dense cell grid stores two header words
-/// (allocated and live counts) followed by thirteen words per one-unit cell:
-/// two slots of six dominant-normal bucket ids and one occupancy mask.
+/// path sample count in alpha. Two header words hold the allocated and live
+/// counts. The same buffer holds the construction BVH, its Morton sort keys,
+/// the compact CSR shading lookup, and a tiny one-bit construction occupancy.
 const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 18;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[f32; 12]>() as u64;
 const SURFEL_RADIANCE_BYTES: u64 = SURFEL_RADIANCE_CAPACITY as u64 * SURFEL_RECORD_BYTES;
-const SURFEL_GRID_BUCKETS: u64 = (WX as u64) * (WY as u64) * (WZ as u64) * 13 + 2;
+const SURFEL_BVH_NODE_WORDS: u64 = 2 * SURFEL_RADIANCE_CAPACITY as u64 * 8;
+const SURFEL_BVH_SORT_WORDS: u64 = SURFEL_RADIANCE_CAPACITY as u64 * 2;
+const SURFEL_CELL_COUNT: u64 = WX as u64 * WY as u64 * WZ as u64;
+const SURFEL_CSR_WORDS: u64 = SURFEL_CELL_COUNT * 2
+    + SURFEL_RADIANCE_CAPACITY as u64
+    + (SURFEL_CELL_COUNT + 255) / 256;
+const SURFEL_OCCUPANCY_WORDS: u64 = (SURFEL_CELL_COUNT * 6 + 31) / 32;
+const SURFEL_GRID_BUCKETS: u64 = 2
+    + SURFEL_BVH_NODE_WORDS
+    + SURFEL_BVH_SORT_WORDS
+    + SURFEL_CSR_WORDS
+    + SURFEL_OCCUPANCY_WORDS;
 const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
 const PROBE_SPHERE_VERTEX_COUNT: u32 = 12 * 3 * 2;
@@ -1252,6 +1263,38 @@ unsafe fn barrier_memory(
     let barriers = [barrier];
     let dep = vk::DependencyInfo::default().memory_barriers(&barriers);
     device.cmd_pipeline_barrier2(cmd, &dep);
+}
+
+unsafe fn dispatch_surfel_bvh_stage(
+    device: &Device,
+    cmd: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    range: [i32; 4],
+    frame: u32,
+    groups: u32,
+) {
+    let push = GiPush {
+        range,
+        frame,
+        vis_bins: GI_VIS_W * GI_VIS_H,
+        pad: [0; 2],
+    };
+    device.cmd_push_constants(
+        cmd,
+        layout,
+        vk::ShaderStageFlags::COMPUTE,
+        0,
+        bytemuck::bytes_of(&push),
+    );
+    device.cmd_dispatch(cmd, groups, 1, 1);
+    barrier_memory(
+        device,
+        cmd,
+        vk::PipelineStageFlags2::COMPUTE_SHADER,
+        vk::AccessFlags2::SHADER_WRITE,
+        vk::PipelineStageFlags2::COMPUTE_SHADER,
+        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+    );
 }
 
 unsafe fn destroy_buffer(device: &Device, buffer: vk::Buffer, memory: vk::DeviceMemory) {
@@ -3676,6 +3719,7 @@ struct GiResources {
     surfel_pipeline: Option<vk::Pipeline>,
     surfel_discovery_pipeline: Option<vk::Pipeline>,
     surfel_radiance_pipeline: Option<vk::Pipeline>,
+    surfel_bvh_pipeline: Option<vk::Pipeline>,
     progress_command_buffer: vk::CommandBuffer,
     progress_command_pool: vk::CommandPool,
     progress_fence: vk::Fence,
@@ -4068,6 +4112,15 @@ unsafe fn create_gi_resources(
     } else {
         None
     };
+    let surfel_bvh_pipeline = if core.ray_query_supported {
+        Some(create_compute_pipeline(
+            &core.device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/surfel_bvh_comp.spv")),
+            pipeline_layout,
+        )?)
+    } else {
+        None
+    };
     let gi_ubo_size = size_of::<SceneUbo>() as u64;
     let (gi_ubo_buffer, gi_ubo_memory) = core.create_buffer(
         gi_ubo_size,
@@ -4313,10 +4366,11 @@ unsafe fn create_gi_resources(
         copy_pipeline,
         update_pipeline,
         update_pipeline_ray,
-        surfel_pipeline,
-        surfel_discovery_pipeline,
-        surfel_radiance_pipeline,
-        progress_command_buffer,
+            surfel_pipeline,
+            surfel_discovery_pipeline,
+            surfel_radiance_pipeline,
+            surfel_bvh_pipeline,
+            progress_command_buffer,
         progress_command_pool,
         progress_fence,
         render_done_semaphore,
@@ -7305,6 +7359,71 @@ impl Renderer {
             }
         }
 
+        if gi_slice == 0 && self.trace_mode == TraceMode::SurfelRadiance {
+            // The sweep's discovery has finished; build the dynamic BVH over
+            // all live records now so deduplication and radiance can use it.
+            if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                let capacity = SURFEL_RADIANCE_CAPACITY;
+                let groups = capacity.div_ceil(256);
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [0, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
+                let mut k = 2u32;
+                while k <= capacity {
+                    let mut j = k >> 1;
+                    while j > 0 {
+                        dispatch_surfel_bvh_stage(
+                            dev,
+                            cb,
+                            self.gi.pipeline_layout,
+                            [1, k as i32, j as i32, 0],
+                            gi_frame,
+                            groups,
+                        );
+                        j >>= 1;
+                    }
+                    k <<= 1;
+                }
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [2, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
+                let mut count = capacity / 2;
+                while count >= 1 {
+                    dispatch_surfel_bvh_stage(
+                        dev,
+                        cb,
+                        self.gi.pipeline_layout,
+                        [3, count as i32, 0, 0],
+                        gi_frame,
+                        count.div_ceil(256),
+                    );
+                    if count == 1 {
+                        break;
+                    }
+                    count /= 2;
+                }
+            }
+        }
+
         if gi_slice == 0 {
             // Seed the write generation once at the start of its sweep. This
             // preserves probes skipped by the update while the remaining
@@ -7404,6 +7523,77 @@ impl Renderer {
                     bytemuck::bytes_of(&push),
                 );
                 dev.cmd_dispatch(cb, (SURFEL_RADIANCE_CAPACITY as u32).div_ceil(64), 1, 1);
+                barrier_memory(
+                    dev,
+                    cb,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                );
+            }
+            if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                let capacity = SURFEL_RADIANCE_CAPACITY;
+                let groups = capacity.div_ceil(256);
+                let cell_groups = (SURFEL_CELL_COUNT as u32).div_ceil(256);
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [4, 0, 0, 0],
+                    gi_frame,
+                    cell_groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [5, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [6, 0, 0, 0],
+                    gi_frame,
+                    cell_groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [7, 0, 0, 0],
+                    gi_frame,
+                    1,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [8, 0, 0, 0],
+                    gi_frame,
+                    cell_groups,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [9, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
                 barrier_memory(
                     dev,
                     cb,

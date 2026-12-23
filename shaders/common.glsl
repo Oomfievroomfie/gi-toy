@@ -513,19 +513,16 @@ bool giSurfelKnown(vec3 point, vec3 normal) {
     return false;
 }
 
-// Moment-free radiance surfels. The six buckets per one-unit world cell are
-// only a sparse layout/deduplication grid: a slot stores the exact hit
-// position and normal, and the radiance accumulation is stored once in the
-// record below. A bucket holds at most one sample, so two samples with nearly
-// the same origin and dominant normal direction cannot be created. Coordinates
-// are never snapped to the cell.
+// Moment-free radiance surfels. The radiance accumulation and exact hit
+// position/normal are stored once in the record below. A GPU-built dynamic BVH
+// is the construction-side storage/query structure, while the compact CSR grid
+// is the shading lookup. The only cell-indexed discovery state is a one-bit
+// occupancy per unit cell and dominant normal bin. Coordinates are never
+// snapped to the cell.
 //
-// bucket 0/1 = +/-X, 2/3 = +/-Y, 4/5 = +/-Z. Bucket 0 of the word array is the
-// number of allocated surfels; bucket 1.. are cells.
+// Normal bins 0/1 = +/-X, 2/3 = +/-Y, 4/5 = +/-Z. The auxiliary word array
+// starts with the allocated and live record counts.
 const int GI_RADIANCE_SURFEL_CAPACITY = 262144;
-// Two independent surfel slots per cell and dominant normal half-space. These
-// are candidate sets for the shading lookup, not a uniqueness decision.
-const int GI_RADIANCE_SURFEL_SLOTS = 2;
 struct RadianceSurfel {
     vec4 position;
     vec4 normal;
@@ -556,6 +553,86 @@ layout(std430, set = 0, binding = SURFEL_GRID_BACK_BINDING) buffer RadianceSurfe
 #define u_surfel_grid u_surfel_grid_front
 #endif
 
+uint giRadianceSurfelBvhNodeBase() {
+    return 2u;
+}
+
+uint giRadianceSurfelBvhSortBase() {
+    return giRadianceSurfelBvhNodeBase()
+        + 2u * uint(GI_RADIANCE_SURFEL_CAPACITY) * 8u;
+}
+
+uint giRadianceSurfelCellCount() {
+    ivec3 dims = u.dims.xyz;
+    return uint(dims.x) * uint(dims.y) * uint(dims.z);
+}
+
+uint giRadianceSurfelCsrCountBase() {
+    return giRadianceSurfelBvhSortBase()
+        + 2u * uint(GI_RADIANCE_SURFEL_CAPACITY);
+}
+
+uint giRadianceSurfelCsrOffsetBase() {
+    return giRadianceSurfelCsrCountBase() + giRadianceSurfelCellCount();
+}
+
+uint giRadianceSurfelCsrEntryBase() {
+    return giRadianceSurfelCsrOffsetBase() + giRadianceSurfelCellCount();
+}
+
+uint giRadianceSurfelCsrBlockSumBase() {
+    return giRadianceSurfelCsrEntryBase() + uint(GI_RADIANCE_SURFEL_CAPACITY);
+}
+
+uint giRadianceSurfelOccupancyBase() {
+    return giRadianceSurfelCsrBlockSumBase()
+        + (giRadianceSurfelCellCount() + 255u) / 256u;
+}
+
+const uint GI_RADIANCE_SURFEL_ENTRY_ID_MASK = (1u << 18) - 1u;
+const uint GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT = 18u;
+const uint GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT = 21u;
+const uint GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT = 27u;
+const uint GI_RADIANCE_SURFEL_ENTRY_QUALITY_MAX = 31u;
+const uint GI_RADIANCE_SURFEL_ENTRY_MIN_QUALITY = 16u;
+
+void giRadianceSurfelBvhStoreNode(
+    uint node,
+    vec3 minBound,
+    vec3 maxBound,
+    uint leafId
+) {
+    uint word = giRadianceSurfelBvhNodeBase() + node * 8u;
+    u_surfel_grid.radiance_surfel_grid[word + 0u] = floatBitsToUint(minBound.x);
+    u_surfel_grid.radiance_surfel_grid[word + 1u] = floatBitsToUint(minBound.y);
+    u_surfel_grid.radiance_surfel_grid[word + 2u] = floatBitsToUint(minBound.z);
+    u_surfel_grid.radiance_surfel_grid[word + 3u] = leafId;
+    u_surfel_grid.radiance_surfel_grid[word + 4u] = floatBitsToUint(maxBound.x);
+    u_surfel_grid.radiance_surfel_grid[word + 5u] = floatBitsToUint(maxBound.y);
+    u_surfel_grid.radiance_surfel_grid[word + 6u] = floatBitsToUint(maxBound.z);
+    u_surfel_grid.radiance_surfel_grid[word + 7u] = 0u;
+}
+
+void giRadianceSurfelBvhLoadNode(
+    uint node,
+    out vec3 minBound,
+    out vec3 maxBound,
+    out uint leafId
+) {
+    uint word = giRadianceSurfelBvhNodeBase() + node * 8u;
+    minBound = vec3(
+        uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[word + 0u]),
+        uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[word + 1u]),
+        uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[word + 2u])
+    );
+    leafId = u_surfel_grid.radiance_surfel_grid[word + 3u];
+    maxBound = vec3(
+        uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[word + 4u]),
+        uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[word + 5u]),
+        uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[word + 6u])
+    );
+}
+
 int giRadianceSurfelBin(vec3 normal) {
     float ax = abs(normal.x);
     float ay = abs(normal.y);
@@ -571,6 +648,58 @@ uint giRadianceSurfelCell(vec3 point) {
     return uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
 }
 
+const float GI_SURFEL_DEDUPE_DISTANCE2 = 0.25 * 0.25;
+const float GI_SURFEL_DEDUPE_COS = 0.85;
+
+bool giRadianceSurfelCsrHasNeighbor(vec3 point, vec3 normal) {
+    ivec3 dims = u.dims.xyz;
+    ivec3 base = ivec3(floor(point));
+    uint countBase = giRadianceSurfelCsrCountBase();
+    uint offsetBase = giRadianceSurfelCsrOffsetBase();
+    uint entryBase = giRadianceSurfelCsrEntryBase();
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                ivec3 cell = base + ivec3(dx, dy, dz);
+                if (any(lessThan(cell, ivec3(0)))
+                    || any(greaterThanEqual(cell, dims))) {
+                    continue;
+                }
+                uint cellIndex = uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
+                uint count = u_surfel_grid.radiance_surfel_grid[
+                    countBase + cellIndex
+                ];
+                if (count == 0u) {
+                    continue;
+                }
+                uint end = u_surfel_grid.radiance_surfel_grid[
+                    offsetBase + cellIndex
+                ];
+                uint start = end - count;
+                for (uint i = 0u; i < count; i++) {
+                    uint entry = u_surfel_grid.radiance_surfel_grid[
+                        entryBase + start + i
+                    ];
+                    uint otherId = entry & GI_RADIANCE_SURFEL_ENTRY_ID_MASK;
+                    RadianceSurfel other = u_surfel_records.radiance_surfels[otherId];
+                    if (other.position.w < 0.0) {
+                        continue;
+                    }
+                    if (dot(normal, normalize(other.normal.xyz))
+                        < GI_SURFEL_DEDUPE_COS) {
+                        continue;
+                    }
+                    vec3 delta = other.position.xyz - point;
+                    if (dot(delta, delta) < GI_SURFEL_DEDUPE_DISTANCE2) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     if (u_surfel_grid.radiance_surfel_grid[0]
         >= uint(GI_RADIANCE_SURFEL_CAPACITY)) {
@@ -578,23 +707,18 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     }
     vec3 n = normalize(normal);
     int bin = giRadianceSurfelBin(n);
-    uint cellBase = 2u + giRadianceSurfelCell(point) * 13u;
-    uint bucket = 0u;
-    int slot = 0;
-    // 0 = empty, 0xFFFFFFFF = claimed while its record is being written,
-    // otherwise bucket = surfel index + 1.
-    for (; slot < GI_RADIANCE_SURFEL_SLOTS; slot++) {
-        uint candidateBucket = cellBase + uint(slot) * 6u + uint(bin);
-        if (atomicCompSwap(
-            u_surfel_grid.radiance_surfel_grid[candidateBucket],
-            0u,
-            0xFFFFFFFFu
-        ) == 0u) {
-            bucket = candidateBucket;
-            break;
-        }
+    uint cell = giRadianceSurfelCell(point);
+    // Per-sweep construction bitset: one successful candidate per cell and
+    // dominant normal bin. This is only a tiny transient uniqueness filter, not
+    // the lookup acceleration structure.
+    uint bit = cell * 6u + uint(bin);
+    uint word = giRadianceSurfelOccupancyBase() + (bit >> 5u);
+    uint mask = 1u << (bit & 31u);
+    if ((atomicOr(u_surfel_grid.radiance_surfel_grid[word], mask) & mask) != 0u) {
+        return;
     }
-    if (slot >= GI_RADIANCE_SURFEL_SLOTS) {
+    // Exact position/normal duplicate check against the previous published CSR.
+    if (giRadianceSurfelCsrHasNeighbor(point, n)) {
         return;
     }
     uint id = atomicAdd(u_surfel_grid.radiance_surfel_grid[0], 1u);
@@ -603,7 +727,6 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
             u_surfel_grid.radiance_surfel_grid[0],
             uint(GI_RADIANCE_SURFEL_CAPACITY)
         );
-        u_surfel_grid.radiance_surfel_grid[bucket] = 0u;
         return;
     }
     RadianceSurfel surfel;
@@ -613,14 +736,6 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     surfel.normal = vec4(n, 1.0);
     surfel.radiance = vec4(0.0);
     u_surfel_records.radiance_surfels[id] = surfel;
-    // The radiance sweep is a later dispatch in this command buffer. Publish
-    // the record before making its index visible to concurrent discoveries.
-    memoryBarrierBuffer();
-    u_surfel_grid.radiance_surfel_grid[bucket] = id + 1u;
-    atomicOr(
-        u_surfel_grid.radiance_surfel_grid[cellBase + 12u],
-        1u << uint(slot * 6 + bin)
-    );
     atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 1u);
 }
 
@@ -630,14 +745,15 @@ vec3 giRadianceSurfelLookup(
     out float coverage
 ) {
     coverage = 0.0;
+    uint capacity = uint(GI_RADIANCE_SURFEL_CAPACITY);
     uint activeCount = min(
         u_surfel_grid.radiance_surfel_grid[0],
-        uint(GI_RADIANCE_SURFEL_CAPACITY)
+        capacity
     );
     if (activeCount == 0u) {
         return vec3(0.0);
     }
-    const float RADIUS = 1.25;
+    const float RADIUS = 1.1;
     const float RADIUS2 = RADIUS * RADIUS;
     // Keep the original normal-sensitive weight and original radial fade.
     // Tighten only the planar distance: the offset from the queried tangent
@@ -651,6 +767,17 @@ vec3 giRadianceSurfelLookup(
     // Runtime cell range for the larger planar support radius.
     ivec3 lo = max(ivec3(floor(surfacePoint - vec3(RADIUS))), ivec3(0));
     ivec3 hi = min(ivec3(floor(surfacePoint + vec3(RADIUS))), dims - 1);
+    const float BIN_OPPOSITE_LIMIT = 0.81649658;
+    uint allowedBins = 0u;
+    if (normal.x >= -BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 0u;
+    if (normal.x <= BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 1u;
+    if (normal.y >= -BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 2u;
+    if (normal.y <= BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 3u;
+    if (normal.z >= -BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 4u;
+    if (normal.z <= BIN_OPPOSITE_LIMIT) allowedBins |= 1u << 5u;
+    uint countBase = giRadianceSurfelCsrCountBase();
+    uint offsetBase = giRadianceSurfelCsrOffsetBase();
+    uint entryBase = giRadianceSurfelCsrEntryBase();
     vec3 sum = vec3(0.0);
     float weightSum = 0.0;
     for (int cz = lo.z; cz <= hi.z; cz++) {
@@ -671,23 +798,52 @@ vec3 giRadianceSurfelLookup(
                     continue;
                 }
                 uint cellIndex = uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
-                uint cellBase = 2u + cellIndex * 13u;
-                uint mask = u_surfel_grid.radiance_surfel_grid[cellBase + 12u];
-                if (mask == 0u) {
+                uint count = u_surfel_grid.radiance_surfel_grid[
+                    countBase + cellIndex
+                ];
+                if (count == 0u) {
                     continue;
                 }
-                for (int slot = 0; slot < GI_RADIANCE_SURFEL_SLOTS; slot++) {
-                    for (int bin = 0; bin < 6; bin++) {
-                        int bit = slot * 6 + bin;
-                        if ((mask & (1u << uint(bit))) == 0u) {
-                            continue;
-                        }
-                        uint bucket = cellBase + uint(slot) * 6u + uint(bin);
-                    uint stored = u_surfel_grid.radiance_surfel_grid[bucket];
-                    if (stored == 0u || stored >= 0x80000000u) {
+                uint end = u_surfel_grid.radiance_surfel_grid[
+                    offsetBase + cellIndex
+                ];
+                uint start = end - count;
+                for (uint i = 0u; i < count; i++) {
+                    uint entry = u_surfel_grid.radiance_surfel_grid[
+                        entryBase + start + i
+                    ];
+                    uint quality = (entry >> GI_RADIANCE_SURFEL_ENTRY_QUALITY_SHIFT)
+                        & GI_RADIANCE_SURFEL_ENTRY_QUALITY_MAX;
+                    if (quality < GI_RADIANCE_SURFEL_ENTRY_MIN_QUALITY) {
                         continue;
                     }
-                    uint id = stored - 1u;
+                    uint bin = (entry >> GI_RADIANCE_SURFEL_ENTRY_BIN_SHIFT) & 7u;
+                    if ((allowedBins & (1u << bin)) == 0u) {
+                        continue;
+                    }
+                    uint positionCode = (entry
+                        >> GI_RADIANCE_SURFEL_ENTRY_POS_SHIFT) & 63u;
+                    vec3 subcellMin = cellMin + 0.25 * vec3(
+                        float(positionCode & 3u),
+                        float((positionCode >> 2) & 3u),
+                        float((positionCode >> 4) & 3u)
+                    );
+                    vec3 subcellMax = subcellMin + vec3(0.25);
+                    float subcellPlaneOffset = dot(
+                        normal, subcellMin + vec3(0.125) - surfacePoint
+                    );
+                    if (abs(subcellPlaneOffset)
+                        > PLANE_TOLERANCE + 0.25 * planeHalfExtent) {
+                        continue;
+                    }
+                    vec3 nearestSubcellPoint = clamp(
+                        surfacePoint, subcellMin, subcellMax
+                    );
+                    vec3 toSubcell = nearestSubcellPoint - surfacePoint;
+                    if (dot(toSubcell, toSubcell) >= RADIUS2) {
+                        continue;
+                    }
+                    uint id = entry & GI_RADIANCE_SURFEL_ENTRY_ID_MASK;
                     if (id >= activeCount) {
                         continue;
                     }
@@ -716,7 +872,6 @@ vec3 giRadianceSurfelLookup(
                     float w = normalWeight * r * r * plane * plane * c2 * c2;
                     sum += surfel.radiance.rgb * w;
                     weightSum += w;
-                    }
                 }
             }
         }
@@ -731,64 +886,52 @@ vec3 giRadianceSurfelLookup(
 }
 
 // True when an earlier surfel already covers this origin within the
-// deduplication radius and with a similar orientation. Cell/bucket boundaries
-// are deliberately irrelevant here: the exact positions and normals are
-// compared against the neighbours on both sides of every boundary.
-const float GI_SURFEL_DEDUPE_DISTANCE2 = 0.25 * 0.25;
-const float GI_SURFEL_DEDUPE_COS = 0.85;
-
+// deduplication radius and with a similar orientation. This is the BVH's
+// construction-side exact query; cell boundaries are never part of the test.
 bool giRadianceSurfelDominated(uint id, vec3 position, vec3 normal) {
+    uint capacity = uint(GI_RADIANCE_SURFEL_CAPACITY);
     uint activeCount = min(
         u_surfel_grid.radiance_surfel_grid[0],
-        uint(GI_RADIANCE_SURFEL_CAPACITY)
+        capacity
     );
-    ivec3 dims = u.dims.xyz;
-    ivec3 base = ivec3(floor(position));
-    for (int dz = -1; dz <= 1; dz++) {
-        for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                ivec3 cell = base + ivec3(dx, dy, dz);
-                if (any(lessThan(cell, ivec3(0)))
-                    || any(greaterThanEqual(cell, dims))) {
-                    continue;
-                }
-                uint cellIndex = uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
-                uint cellBase = 2u + cellIndex * 13u;
-                uint mask = u_surfel_grid.radiance_surfel_grid[cellBase + 12u];
-                if (mask == 0u) {
-                    continue;
-                }
-                for (int slot = 0; slot < GI_RADIANCE_SURFEL_SLOTS; slot++) {
-                    for (int bin = 0; bin < 6; bin++) {
-                        int bit = slot * 6 + bin;
-                        if ((mask & (1u << uint(bit))) == 0u) {
-                            continue;
-                        }
-                        uint stored = u_surfel_grid.radiance_surfel_grid[
-                            cellBase + uint(slot) * 6u + uint(bin)
-                        ];
-                    if (stored == 0u || stored >= 0x80000000u) {
-                        continue;
-                    }
-                    uint otherId = stored - 1u;
-                    if (otherId >= id || otherId >= activeCount) {
-                        continue;
-                    }
-                    RadianceSurfel other = u_surfel_records.radiance_surfels[otherId];
-                    if (other.position.w < 0.0) {
-                        continue;
-                    }
-                    float normalDot = dot(normal, normalize(other.normal.xyz));
-                    if (normalDot < GI_SURFEL_DEDUPE_COS) {
-                        continue;
-                    }
-                    vec3 delta = other.position.xyz - position;
-                    if (dot(delta, delta) < GI_SURFEL_DEDUPE_DISTANCE2) {
-                        return true;
-                    }
-                    }
-                }
+    const int STACK_SIZE = 32;
+    int stack[STACK_SIZE];
+    int stackSize = 0;
+    stack[stackSize++] = 1;
+    while (stackSize > 0) {
+        uint node = uint(stack[--stackSize]);
+        vec3 nodeMin;
+        vec3 nodeMax;
+        uint leafId;
+        giRadianceSurfelBvhLoadNode(node, nodeMin, nodeMax, leafId);
+        if (any(greaterThan(nodeMin, nodeMax))) {
+            continue;
+        }
+        vec3 nearestNode = clamp(position, nodeMin, nodeMax);
+        vec3 toNode = nearestNode - position;
+        if (dot(toNode, toNode) >= GI_SURFEL_DEDUPE_DISTANCE2) {
+            continue;
+        }
+        if (node < capacity) {
+            if (stackSize + 2 <= STACK_SIZE) {
+                stack[stackSize++] = int(node * 2u);
+                stack[stackSize++] = int(node * 2u + 1u);
             }
+            continue;
+        }
+        if (leafId >= id || leafId >= activeCount) {
+            continue;
+        }
+        RadianceSurfel other = u_surfel_records.radiance_surfels[leafId];
+        if (other.position.w < 0.0) {
+            continue;
+        }
+        if (dot(normal, normalize(other.normal.xyz)) < GI_SURFEL_DEDUPE_COS) {
+            continue;
+        }
+        vec3 delta = other.position.xyz - position;
+        if (dot(delta, delta) < GI_SURFEL_DEDUPE_DISTANCE2) {
+            return true;
         }
     }
     return false;
