@@ -658,6 +658,23 @@ vec3 giRadianceSurfelNormalClassDir(uint c) {
     return vec3(0.0, 0.0, -1.0);
 }
 
+const uint GI_PVS_CLASS_HASH_SLOTS = 1u << 25;
+const uint GI_PVS_CLASS_HASH_MASK = GI_PVS_CLASS_HASH_SLOTS - 1u;
+
+uint giRadianceSurfelPvsClassHashBase() {
+    return giRadianceSurfelPvsClassBase()
+        + GI_PVS_SH_CAPACITY * GI_PVS_NORMAL_CLASSES;
+}
+
+uint giPvsClassHash(uint key) {
+    key ^= key >> 16;
+    key *= 0x7FEB352Du;
+    key ^= key >> 15;
+    key *= 0x846CA68Bu;
+    key ^= key >> 16;
+    return key & GI_PVS_CLASS_HASH_MASK;
+}
+
 uint giPvsHash(uint key) {
     key ^= key >> 16;
     key *= 0x7FEB352Du;
@@ -937,23 +954,30 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
     segmentEnd[0] = start + count;
     if (u.surfel_params.y > 0.5) {
         segmentCount = 0u;
-        uint shIndex = u_surfel_grid.radiance_surfel_grid[
-            giRadianceSurfelPvsShIndexBase() + slot
-        ];
-        if (shIndex < GI_PVS_SH_CAPACITY) {
-            uint classBase = giRadianceSurfelPvsClassBase()
-                + shIndex * GI_PVS_NORMAL_CLASSES;
-            for (uint c = 0u; c < GI_PVS_NORMAL_CLASSES; c++) {
-                uint classEnd = u_surfel_grid.radiance_surfel_grid[classBase + c];
-                uint classStart = c == 0u
-                    ? start
-                    : u_surfel_grid.radiance_surfel_grid[classBase + c - 1u];
-                if (classEnd > classStart
-                    && dot(normal, giRadianceSurfelNormalClassDir(c)) > -0.81649658) {
-                    segmentStart[segmentCount] = classStart;
-                    segmentEnd[segmentCount] = classEnd;
-                    segmentCount += 1u;
+        uint cubeBaseKey = cubeKey - 1u;
+        for (uint c = 0u; c < GI_PVS_NORMAL_CLASSES; c++) {
+            if (dot(normal, giRadianceSurfelNormalClassDir(c)) <= -0.81649658) {
+                continue;
+            }
+            uint classKey = cubeBaseKey * 6u + c + 1u;
+            uint h = giPvsClassHash(classKey);
+            while (true) {
+                uint at = giRadianceSurfelPvsClassHashBase() + h * 3u;
+                uint stored = u_surfel_grid.radiance_surfel_grid[at];
+                if (stored == 0u) {
+                    break;
                 }
+                if (stored == classKey) {
+                    uint classStart = u_surfel_grid.radiance_surfel_grid[at + 1u];
+                    uint classCount = u_surfel_grid.radiance_surfel_grid[at + 2u];
+                    if (classCount > 0u) {
+                        segmentStart[segmentCount] = classStart;
+                        segmentEnd[segmentCount] = classStart + classCount;
+                        segmentCount += 1u;
+                    }
+                    break;
+                }
+                h = (h + 1u) & GI_PVS_CLASS_HASH_MASK;
             }
         }
     }
