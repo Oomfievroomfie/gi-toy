@@ -617,6 +617,21 @@ uint giRadianceSurfelPvsCountBase() {
     return giRadianceSurfelPvsBlockSumBase() + GI_PVS_HASH_SLOTS / 256u;
 }
 
+const uint GI_PVS_SH_CAPACITY = 8000000u;
+const uint GI_PVS_SH_FLOATS = 36u;
+
+uint giRadianceSurfelPvsShIndexBase() {
+    return giRadianceSurfelPvsCountBase() + GI_PVS_HASH_SLOTS;
+}
+
+uint giRadianceSurfelPvsShBase() {
+    return giRadianceSurfelPvsShIndexBase() + GI_PVS_HASH_SLOTS;
+}
+
+uint giRadianceSurfelPvsShSlotBase() {
+    return giRadianceSurfelPvsShBase() + GI_PVS_SH_CAPACITY * GI_PVS_SH_FLOATS;
+}
+
 uint giPvsHash(uint key) {
     key ^= key >> 16;
     key *= 0x7FEB352Du;
@@ -777,6 +792,50 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 1u);
 }
 
+bool giRadianceSurfelPvsShSlot(uint cubeKey, out uint shSlot) {
+    uint slot = giPvsHash(cubeKey);
+    uint hashBase = giRadianceSurfelPvsHashBase();
+    while (true) {
+        uint at = hashBase + slot * 2u;
+        uint storedKey = u_surfel_grid.radiance_surfel_grid[at] & 0x03FFFFFFu;
+        if (storedKey == 0u) {
+            return false;
+        }
+        if (storedKey == cubeKey) {
+            shSlot = u_surfel_grid.radiance_surfel_grid[
+                giRadianceSurfelPvsShIndexBase() + slot
+            ];
+            return shSlot < GI_PVS_SH_CAPACITY;
+        }
+        slot = (slot + 1u) & GI_PVS_HASH_MASK;
+    }
+}
+
+vec4 giRadianceSurfelShEvaluate(uint shSlot, vec3 n) {
+    uint shBase = giRadianceSurfelPvsShBase() + shSlot * GI_PVS_SH_FLOATS;
+    vec4 sh[9];
+    for (uint i = 0u; i < 9u; i++) {
+        uint o = shBase + i * 4u;
+        sh[i] = vec4(
+            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o]),
+            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 1u]),
+            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 2u]),
+            uintBitsToFloat(u_surfel_grid.radiance_surfel_grid[o + 3u])
+        );
+    }
+    float x = n.x;
+    float y = n.y;
+    float z = n.z;
+    vec4 result = sh[0] * SH_C0
+        + (sh[1] * x + sh[2] * y + sh[3] * z) * SH_IRR1;
+    vec4 l2 = sh[4] * (1.09254843 * x * y)
+        + sh[5] * (1.09254843 * y * z)
+        + sh[6] * (0.315391565 * (3.0 * z * z - 1.0))
+        + sh[7] * (1.09254843 * x * z)
+        + sh[8] * (0.546274215 * (x * x - y * y));
+    return (result + l2 * 0.25) * 2.956797;
+}
+
 vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) {
     coverage = 0.0;
     uint capacity = uint(GI_RADIANCE_SURFEL_CAPACITY);
@@ -793,6 +852,40 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
     uint hashBase = giRadianceSurfelPvsHashBase();
     uint pvsEntryBase = giRadianceSurfelPvsEntryBase();
     uint pvsCountBase = giRadianceSurfelPvsCountBase();
+    if (u.surfel_params.x > 0.5) {
+        vec3 gridPoint = surfacePoint * 4.0 - vec3(0.5);
+        ivec3 baseCube = ivec3(floor(gridPoint));
+        vec3 frac = gridPoint - vec3(baseCube);
+        vec4 sum = vec4(0.0);
+        for (int dz = 0; dz < 2; dz++) {
+            for (int dy = 0; dy < 2; dy++) {
+                for (int dx = 0; dx < 2; dx++) {
+                    ivec3 c = baseCube + ivec3(dx, dy, dz);
+                    if (any(lessThan(c, ivec3(0)))
+                        || any(greaterThanEqual(c, pvsDims))) {
+                        continue;
+                    }
+                    float w = mix(1.0 - frac.x, frac.x, float(dx))
+                        * mix(1.0 - frac.y, frac.y, float(dy))
+                        * mix(1.0 - frac.z, frac.z, float(dz));
+                    if (w <= 0.0) {
+                        continue;
+                    }
+                    uint key = uint(c.x + pvsDims.x * (c.y + pvsDims.y * c.z)) + 1u;
+                    uint shSlot;
+                    if (giRadianceSurfelPvsShSlot(key, shSlot)) {
+                        sum += giRadianceSurfelShEvaluate(shSlot, normal) * w;
+                    }
+                }
+            }
+        }
+        float weightSum = sum.a;
+        if (weightSum <= 1e-12) {
+            return vec3(0.0);
+        }
+        coverage = clamp(weightSum * 16.0, 0.0, 1.0);
+        return max(sum.rgb / weightSum, vec3(0.0));
+    }
     uint slot = giPvsHash(cubeKey);
     uint count = 0u;
     uint start = 0u;

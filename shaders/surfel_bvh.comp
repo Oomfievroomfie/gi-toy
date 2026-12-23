@@ -354,6 +354,9 @@ void main() {
             u_surfel_grid.radiance_surfel_grid[pvsHashBase + slot * 2u] = 0u;
             u_surfel_grid.radiance_surfel_grid[pvsHashBase + slot * 2u + 1u] = 0u;
         }
+        if (slot == 0u) {
+            u_surfel_grid.radiance_surfel_grid[3] = 0u;
+        }
         return;
     }
 
@@ -432,6 +435,19 @@ void main() {
         }
         if (slot < GI_PVS_HASH_SLOTS) {
             uint at = pvsHashBase + slot * 2u;
+            if (u_surfel_grid.radiance_surfel_grid[at] != 0u) {
+                uint shIndex = atomicAdd(
+                    u_surfel_grid.radiance_surfel_grid[3], 1u
+                );
+                u_surfel_grid.radiance_surfel_grid[
+                    giRadianceSurfelPvsShIndexBase() + slot
+                ] = shIndex;
+                if (shIndex < GI_PVS_SH_CAPACITY) {
+                    u_surfel_grid.radiance_surfel_grid[
+                        giRadianceSurfelPvsShSlotBase() + shIndex
+                    ] = slot;
+                }
+            }
             u_surfel_grid.radiance_surfel_grid[
                 giRadianceSurfelPvsCountBase() + slot
             ] = count;
@@ -470,6 +486,93 @@ void main() {
             ] += u_surfel_grid.radiance_surfel_grid[
                 pvsBlockSumBase + (slot >> 8u)
             ];
+        }
+    }
+
+    if (phase == 17u) {
+        uint shIndex = gid;
+        uint occupied = u_surfel_grid.radiance_surfel_grid[3];
+        if (shIndex >= min(occupied, GI_PVS_SH_CAPACITY)) {
+            return;
+        }
+        uint slot = u_surfel_grid.radiance_surfel_grid[
+            giRadianceSurfelPvsShSlotBase() + shIndex
+        ];
+        uint at = pvsHashBase + slot * 2u;
+        uint keyWord = u_surfel_grid.radiance_surfel_grid[at];
+        if (keyWord == 0u) {
+            return;
+        }
+        uint key = keyWord - 1u;
+        uint xy = uint(pvsDims.x) * uint(pvsDims.y);
+        uint cz = key / xy;
+        uint rem = key - cz * xy;
+        uint cy = rem / uint(pvsDims.x);
+        uint cx = rem - cy * uint(pvsDims.x);
+        vec3 center = (vec3(float(cx), float(cy), float(cz)) + 0.5) * 0.25;
+        uint count = u_surfel_grid.radiance_surfel_grid[
+            giRadianceSurfelPvsCountBase() + slot
+        ];
+        uint end = u_surfel_grid.radiance_surfel_grid[at + 1u];
+        uint start = end - count;
+        vec4 sh[9];
+        for (uint i = 0u; i < 9u; i++) {
+            sh[i] = vec4(0.0);
+        }
+        for (uint j = 0u; j < count; j++) {
+            uint id = u_surfel_grid.radiance_surfel_grid[
+                pvsEntryBase + start + j
+            ];
+            if (id >= activeCount) {
+                continue;
+            }
+            RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
+            if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
+                continue;
+            }
+            float confidence = clamp(surfel.normal.w, 0.0, 1.0);
+            float c2 = confidence * confidence;
+            float c4 = c2 * c2;
+            float kernel = 0.0;
+            for (uint q = 0u; q < 8u; q++) {
+                vec3 offset = vec3(
+                    float((q & 1u) * 2u - 1u),
+                    float(((q >> 1u) & 1u) * 2u - 1u),
+                    float(((q >> 2u) & 1u) * 2u - 1u)
+                ) * 0.0625;
+                vec3 delta = surfel.position.xyz - (center + offset);
+                float r2 = dot(delta, delta);
+                if (r2 < 1.5625) {
+                    float r = 1.0 - r2 / 1.5625;
+                    kernel += r * r;
+                }
+            }
+            kernel *= c4 * 0.125;
+            if (kernel <= 0.0) {
+                continue;
+            }
+            vec3 n = normalize(surfel.normal.xyz);
+            vec4 value = vec4(surfel.radiance.rgb * kernel, kernel);
+            float x = n.x;
+            float y = n.y;
+            float z = n.z;
+            sh[0] += value * SH_C0;
+            sh[1] += value * (SH_C1 * x);
+            sh[2] += value * (SH_C1 * y);
+            sh[3] += value * (SH_C1 * z);
+            sh[4] += value * (1.09254843 * x * y);
+            sh[5] += value * (1.09254843 * y * z);
+            sh[6] += value * (0.315391565 * (3.0 * z * z - 1.0));
+            sh[7] += value * (1.09254843 * x * z);
+            sh[8] += value * (0.546274215 * (x * x - y * y));
+        }
+        uint outBase = giRadianceSurfelPvsShBase() + shIndex * GI_PVS_SH_FLOATS;
+        for (uint i = 0u; i < 9u; i++) {
+            uint o = outBase + i * 4u;
+            u_surfel_grid.radiance_surfel_grid[o] = floatBitsToUint(sh[i].x);
+            u_surfel_grid.radiance_surfel_grid[o + 1u] = floatBitsToUint(sh[i].y);
+            u_surfel_grid.radiance_surfel_grid[o + 2u] = floatBitsToUint(sh[i].z);
+            u_surfel_grid.radiance_surfel_grid[o + 3u] = floatBitsToUint(sh[i].a);
         }
     }
 }

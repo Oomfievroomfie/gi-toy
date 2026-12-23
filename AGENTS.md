@@ -37,6 +37,7 @@ $env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'target\testbuild-gpu'
 
 ## Formatting and patch hygiene
 
+- Never use PowerShell for text edits. Use the editor/apply_patch tools. If Python is used for a text edit on Windows, explicitly specify UTF-8 and newline handling (`encoding="utf-8"` and `newline="\n"`); otherwise Python may transcode or emit CRLF.
 - PowerShell redirection (`git diff > file.patch`) in this environment has written UTF-16LE with a BOM, which `git apply` rejects as "No valid patches". Do not pipe Git patches through `>`; write UTF-8/LF files with Python binary I/O or use `apply_patch`, and check the first bytes if a patch fails.
 - Original tracked text files here are LF. Git for Windows subprocess output can contain CRLF, and Python text-mode writes on Windows can add CRLF. A patch/file with CRLF adds trailing whitespace to only the changed lines. Normalize explicitly (`data.replace(b"\r\n", b"\n")`, binary writes or `newline="\n"`) and finish with `git diff --check`.
 - Do not run `cargo fmt --all` blindly in this repo: it reformats pre-existing code outside the change and creates many unrelated hunks. Format only touched code, or restore the originals and reapply only the semantic hunks; verify with `git diff --stat` and the list of `@@` headers that the diff stays scoped.
