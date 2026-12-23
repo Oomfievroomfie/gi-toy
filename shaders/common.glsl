@@ -523,7 +523,7 @@ bool giSurfelKnown(vec3 point, vec3 normal) {
 // Normal bins 0/1 = +/-X, 2/3 = +/-Y, 4/5 = +/-Z. The auxiliary word array
 // starts with the allocated and live record counts.
 const int GI_RADIANCE_SURFEL_CAPACITY = 1 << 20;
-const float GI_SURFEL_EFFECT_RADIUS = 1.1;
+const float GI_SURFEL_EFFECT_RADIUS = 0.9;
 const float GI_SURFEL_EFFECT_RADIUS2 =
     GI_SURFEL_EFFECT_RADIUS * GI_SURFEL_EFFECT_RADIUS;
 struct RadianceSurfel {
