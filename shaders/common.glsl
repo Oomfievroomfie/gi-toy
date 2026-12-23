@@ -955,10 +955,11 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
         if (r2 >= RADIUS2) {
             continue;
         }
-        float nDotN = dot(normal, vec3(surfel.normal.xyz));
-        if (nDotN <= 0.0) {
+        float d = dot(normal, vec3(surfel.normal.xyz));
+        if (d <= 0.0) {
             continue;
         }
+        float nDotN = mix(d, d * d, 0.9);
         float planeOffset = dot(delta, normal);
         if (abs(planeOffset) >= PLANE_TOLERANCE) {
             continue;
@@ -1118,11 +1119,11 @@ vec3 giRadianceSurfelLookupOld(
                     if (r2 >= RADIUS2) {
                         continue;
                     }
-        float nDotN = dot(normal, vec3(surfel.normal.xyz));
-                    if (nDotN <= 0.0) {
+        float d = dot(normal, vec3(surfel.normal.xyz));
+                    if (d <= 0.0) {
                         continue;
                     }
-                    float normalWeight = nDotN;
+                    float normalWeight = mix(d, d * d, 0.9);
                     float planeOffset = dot(delta, normal);
                     if (abs(planeOffset) >= PLANE_TOLERANCE) {
                         continue;
