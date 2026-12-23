@@ -725,8 +725,28 @@ uint giRadianceSurfelCell(vec3 point) {
     return uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
 }
 
-const float GI_SURFEL_DEDUPE_DISTANCE2 = 0.5 * 0.5;
+const float GI_SURFEL_DEDUPE_MIN_RADIUS = 0.25;
+const float GI_SURFEL_DEDUPE_MAX_RADIUS = 0.5;
+const float GI_SURFEL_DEDUPE_MIN_RADIUS2 =
+    GI_SURFEL_DEDUPE_MIN_RADIUS * GI_SURFEL_DEDUPE_MIN_RADIUS;
+const float GI_SURFEL_DEDUPE_MAX_RADIUS2 =
+    GI_SURFEL_DEDUPE_MAX_RADIUS * GI_SURFEL_DEDUPE_MAX_RADIUS;
+const float GI_SURFEL_DEDUPE_DENSITY_SCALE = 2.0;
 const float GI_SURFEL_DEDUPE_COS = 0.85;
+
+float giRadianceSurfelDedupeWeight(float distance2) {
+    float q = max(1.0 - distance2 / GI_SURFEL_DEDUPE_MAX_RADIUS2, 0.0);
+    return q * q;
+}
+
+float giRadianceSurfelDedupeRadius(float density) {
+    float t = 1.0 - exp(-GI_SURFEL_DEDUPE_DENSITY_SCALE * density);
+    return mix(
+        GI_SURFEL_DEDUPE_MIN_RADIUS,
+        GI_SURFEL_DEDUPE_MAX_RADIUS,
+        t
+    );
+}
 
 bool giRadianceSurfelCsrHasNeighbor(vec3 point, vec3 normal) {
     ivec3 dims = u.dims.xyz;
@@ -734,6 +754,8 @@ bool giRadianceSurfelCsrHasNeighbor(vec3 point, vec3 normal) {
     uint countBase = giRadianceSurfelCsrCountBase();
     uint offsetBase = giRadianceSurfelCsrOffsetBase();
     uint entryBase = giRadianceSurfelCsrEntryBase();
+    float density = 0.0;
+    float nearest2 = 1e30;
     for (int dz = -1; dz <= 1; dz++) {
         for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
@@ -766,14 +788,17 @@ bool giRadianceSurfelCsrHasNeighbor(vec3 point, vec3 normal) {
                         continue;
                     }
                     vec3 delta = other.position.xyz - point;
-                    if (dot(delta, delta) < GI_SURFEL_DEDUPE_DISTANCE2) {
-                        return true;
+                    float distance2 = dot(delta, delta);
+                    if (distance2 < GI_SURFEL_DEDUPE_MAX_RADIUS2) {
+                        density += giRadianceSurfelDedupeWeight(distance2);
+                        nearest2 = min(nearest2, distance2);
                     }
                 }
             }
         }
     }
-    return false;
+    float radius = giRadianceSurfelDedupeRadius(density);
+    return nearest2 < radius * radius;
 }
 
 void giRadianceSurfelInsert(vec3 point, vec3 normal) {
@@ -1155,6 +1180,8 @@ bool giRadianceSurfelDominated(uint id, vec3 position, vec3 normal) {
     int stack[STACK_SIZE];
     int stackSize = 0;
     stack[stackSize++] = 1;
+    float density = 0.0;
+    float nearest2 = 1e30;
     while (stackSize > 0) {
         uint node = uint(stack[--stackSize]);
         vec3 nodeMin;
@@ -1166,7 +1193,7 @@ bool giRadianceSurfelDominated(uint id, vec3 position, vec3 normal) {
         }
         vec3 nearestNode = clamp(position, nodeMin, nodeMax);
         vec3 toNode = nearestNode - position;
-        if (dot(toNode, toNode) >= GI_SURFEL_DEDUPE_DISTANCE2) {
+        if (dot(toNode, toNode) >= GI_SURFEL_DEDUPE_MAX_RADIUS2) {
             continue;
         }
         if (node < capacity) {
@@ -1187,11 +1214,14 @@ bool giRadianceSurfelDominated(uint id, vec3 position, vec3 normal) {
             continue;
         }
         vec3 delta = other.position.xyz - position;
-        if (dot(delta, delta) < GI_SURFEL_DEDUPE_DISTANCE2) {
-            return true;
+        float distance2 = dot(delta, delta);
+        if (distance2 < GI_SURFEL_DEDUPE_MAX_RADIUS2) {
+            density += giRadianceSurfelDedupeWeight(distance2);
+            nearest2 = min(nearest2, distance2);
         }
     }
-    return false;
+    float radius = giRadianceSurfelDedupeRadius(density);
+    return nearest2 < radius * radius;
 }
 
 struct Hit {
