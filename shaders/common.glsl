@@ -725,7 +725,7 @@ uint giRadianceSurfelCell(vec3 point) {
     return uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
 }
 
-const float GI_SURFEL_DEDUPE_DISTANCE2 = 0.25 * 0.25;
+const float GI_SURFEL_DEDUPE_DISTANCE2 = 0.5 * 0.5;
 const float GI_SURFEL_DEDUPE_COS = 0.85;
 
 bool giRadianceSurfelCsrHasNeighbor(vec3 point, vec3 normal) {
