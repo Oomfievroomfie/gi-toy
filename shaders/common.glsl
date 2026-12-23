@@ -618,6 +618,12 @@ vec3 giRadianceSurfelLookup(
     }
     const float RADIUS = 1.0;
     const float RADIUS2 = RADIUS * RADIUS;
+    // Keep the original normal-sensitive weight and original radial fade.
+    // Tighten only the planar distance: the offset from the queried tangent
+    // plane. There is no extra angular cutoff and no coplanar/parallel-surface
+    // distance fade replacing the original radial support.
+    const float PLANE_TOLERANCE = 0.2;
+    const float PLANE_TOLERANCE2 = PLANE_TOLERANCE * PLANE_TOLERANCE;
     ivec3 dims = u.dims.xyz;
     ivec3 base = ivec3(floor(surfacePoint));
     // Runtime-opaque bound: one cell in each direction, covering RADIUS.
@@ -656,8 +662,13 @@ vec3 giRadianceSurfelLookup(
                     if (nDotN <= 0.0) {
                         continue;
                     }
+                    float planeOffset = dot(delta, normal);
+                    if (abs(planeOffset) >= PLANE_TOLERANCE) {
+                        continue;
+                    }
                     float r = 1.0 - r2 / RADIUS2;
-                    float w = nDotN * r * r;
+                    float plane = 1.0 - planeOffset * planeOffset / PLANE_TOLERANCE2;
+                    float w = nDotN * r * r * plane * plane;
                     sum += surfel.radiance.rgb * w;
                     weightSum += w;
                 }
