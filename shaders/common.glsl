@@ -704,6 +704,7 @@ vec3 giRadianceSurfelLookup(
                     if (nDotN <= 0.0) {
                         continue;
                     }
+                    float normalWeight = 0.1 + 0.9 * nDotN;
                     float planeOffset = dot(delta, normal);
                     if (abs(planeOffset) >= PLANE_TOLERANCE) {
                         continue;
@@ -712,7 +713,7 @@ vec3 giRadianceSurfelLookup(
                     float plane = 1.0 - planeOffset * planeOffset / PLANE_TOLERANCE2;
                     float confidence = clamp(surfel.normal.w, 0.0, 1.0);
                     float c2 = confidence * confidence;
-                    float w = nDotN * r * r * plane * plane * c2 * c2;
+                    float w = normalWeight * r * r * plane * plane * c2 * c2;
                     sum += surfel.radiance.rgb * w;
                     weightSum += w;
                     }
@@ -725,7 +726,7 @@ vec3 giRadianceSurfelLookup(
     }
     // Fudge factor and clamp: DDGI should only participate in almost-uncovered
     // cases, not dilute every surfel lookup with an exponential tail.
-    coverage = clamp(weightSum * 16.0, 0.0, 1.0);
+    coverage = clamp(weightSum * 32.0, 0.0, 1.0);
     return sum / weightSum;
 }
 

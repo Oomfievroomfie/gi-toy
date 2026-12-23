@@ -58,6 +58,22 @@ mat3 surfelSweepRotation(ivec3 cell, uint frame) {
     );
 }
 
+vec3 jitteredSurfelOrigin(ivec3 cell, vec3 center, uint frame, int ray) {
+    uint h = uint(cell.x) * 73856093u
+        ^ uint(cell.y) * 19349663u
+        ^ uint(cell.z) * 83492791u
+        ^ (frame + 71u) * 2654435761u
+        ^ (uint(ray) + 97u) * 1597334677u;
+    h = surfelHash(h);
+    float ux = float(h & 0xFFFFFFu) / 16777216.0;
+    h = surfelHash(h);
+    float uy = float(h & 0xFFFFFFu) / 16777216.0;
+    h = surfelHash(h);
+    float uz = float(h & 0xFFFFFFu) / 16777216.0;
+    vec3 jitter = vec3(ux, uy, uz) * 2.0 - 1.0;
+    return center + jitter * (GI_SPACING * 0.25);
+}
+
 void main() {
     ivec3 c = ivec3(gl_GlobalInvocationID);
     if (any(greaterThanEqual(c, giDims()))) {
@@ -67,7 +83,7 @@ void main() {
         && any(greaterThanEqual(giProbeCoarse(c), giCoarseDims() - 1))) {
         return;
     }
-    vec3 origin = giProbePosition(c);
+    vec3 center = giProbePosition(c);
     // Runtime-opaque loop bound: 64 rays per node per sweep, rotated by
     // a new random SO(3) basis each sweep.
     int rayCount = int(u.cube_dims.w) * 8;
@@ -76,7 +92,10 @@ void main() {
         vec3 dir = rotation * giUniformProbeDirection(r, rayCount);
         Hit hit;
         if (raycastWorldFrontface(
-            origin, dir, SURFEL_DISCOVERY_MAX_DIST, hit
+            jitteredSurfelOrigin(c, center, pc.frame, r),
+            dir,
+            SURFEL_DISCOVERY_MAX_DIST,
+            hit
         )) {
             giRadianceSurfelInsert(hit.pos, normalize(hit.normal));
         }
