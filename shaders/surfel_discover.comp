@@ -22,7 +22,6 @@ layout(push_constant) uniform Push {
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 const float SURFEL_DISCOVERY_MAX_DIST = 5.0;
-const float SURFEL_CLASSIFY_MAX_DIST = 160.0;
 
 uint surfelHash(uint x) {
     x ^= x >> 16;
@@ -69,15 +68,6 @@ void main() {
         return;
     }
     vec3 origin = giProbePosition(c);
-    // Only discover from free-space lattice nodes. An upward hit through a
-    // back face means this node is inside solid geometry; rays starting there
-    // can pass through ignored back faces and seed black interior surfels.
-    Hit classifyHit;
-    if (raycastWorld(
-        origin, vec3(0.0, 1.0, 0.0), SURFEL_CLASSIFY_MAX_DIST, classifyHit
-    ) && dot(classifyHit.normal, vec3(0.0, 1.0, 0.0)) > 0.0) {
-        return;
-    }
     // Runtime-opaque loop bound: 32 rays per node per sweep, rotated by
     // a new random SO(3) basis each sweep.
     int rayCount = int(u.cube_dims.w) * 4;
@@ -85,11 +75,9 @@ void main() {
     for (int r = 0; r < rayCount; r++) {
         vec3 dir = rotation * giUniformProbeDirection(r, rayCount);
         Hit hit;
-        // Accept the first hit only if it is front-facing. The previous
-        // front-face-only traversal skipped back faces and could seed a surface
-        // hidden behind an open shell with no lit hemisphere to sample.
-        if (raycastWorld(origin, dir, SURFEL_DISCOVERY_MAX_DIST, hit)
-            && !hit.backface) {
+        if (raycastWorldFrontface(
+            origin, dir, SURFEL_DISCOVERY_MAX_DIST, hit
+        )) {
             giRadianceSurfelInsert(hit.pos, normalize(hit.normal));
         }
     }

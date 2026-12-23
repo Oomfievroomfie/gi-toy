@@ -4,6 +4,18 @@
 const float PATH_MAX_DIST = 500.0;
 const float PATH_SHADOW_DIST = 300.0;
 
+// PATH traces all surfaces two-sided. SURFEL radiance is built on front-face
+// hits, so its rays deliberately cull backfaces: a surfel inside an object
+// must be able to trace away through the backs of its enclosure to find light,
+// rather than bouncing around the inside of the solid and staying black.
+bool pathTraceSurface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+#ifdef PATH_CULL_BACKFACES
+    return raycastWorldFrontface(origin, dir, maxDist, hit);
+#else
+    return raycastWorld(origin, dir, maxDist, hit);
+#endif
+}
+
 uint pathHash(uint x) {
     x ^= x >> 16;
     x *= 0x7FEB352Du;
@@ -99,7 +111,7 @@ vec3 pathDirectSun(vec3 position, vec3 normal, bool backface) {
     // Keep this in line with the bounce-ray bias. The 0.6 bias used by probe
     // updates (to clear impostor-cell boundaries) moves the shadow origin past
     // door and wall corners, leaking sunlit GI into the adjacent room.
-    if (raycastWorld(
+    if (pathTraceSurface(
         position + normal * 0.05,
         sunDir,
         PATH_SHADOW_DIST,
@@ -136,7 +148,7 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
     int maxHits = int(u.cube_dims.w) / 2;
     for (int b = 0; b < maxHits; b++) {
         Hit hit;
-        if (!raycastWorld(origin, direction, PATH_MAX_DIST, hit)) {
+        if (!pathTraceSurface(origin, direction, PATH_MAX_DIST, hit)) {
             radiance += throughput * importanceWeight * skyRadiance(direction);
             break;
         }

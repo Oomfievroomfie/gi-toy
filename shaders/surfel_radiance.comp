@@ -10,6 +10,7 @@
 #define GI_SURFEL_WRITE_SIDE
 #include "common.glsl"
 #define PATH_UNGUIDED 1
+#define PATH_CULL_BACKFACES 1
 #include "path_shared.glsl"
 
 layout(push_constant) uniform Push {
@@ -54,6 +55,10 @@ void main() {
         return;
     }
 
+    // pathSample draws cosine-weighted hemispherical directions (pdf =
+    // cos(theta) / pi), so its mean is incident irradiance / pi. Final shading
+    // multiplies that by the receiver albedo, which applies the Lambert
+    // cosine factor exactly once.
     // A runtime-opaque bound keeps this loop rolled. Four paths per sweep
     // accumulate 64 samples over the fixed sixteen-sweep GI budget.
     int samples = int(u.cube_dims.w) - 4;
