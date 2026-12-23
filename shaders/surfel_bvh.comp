@@ -612,7 +612,7 @@ void main() {
             if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
                 continue;
             }
-            float confidence = clamp(surfel.normal.w, 0.0, 1.0);
+            float confidence = clamp(float(surfel.normal.w), 0.0, 1.0);
             float c2 = confidence * confidence;
             float c4 = c2 * c2;
             float kernel = 0.0;
@@ -633,8 +633,8 @@ void main() {
             if (kernel <= 0.0) {
                 continue;
             }
-            vec3 n = normalize(surfel.normal.xyz);
-            vec4 value = vec4(surfel.radiance.rgb * kernel, kernel);
+            vec3 n = normalize(vec3(surfel.normal.xyz));
+            vec4 value = vec4(vec3(surfel.radiance.rgb) * kernel, kernel);
             float x = n.x;
             float y = n.y;
             float z = n.z;

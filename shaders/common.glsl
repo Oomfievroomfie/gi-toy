@@ -7,6 +7,8 @@
 #ifdef RAY_QUERY
 #extension GL_EXT_ray_query : require
 #endif
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #ifndef UBO_BINDING
 #define UBO_BINDING 11
@@ -525,8 +527,8 @@ bool giSurfelKnown(vec3 point, vec3 normal) {
 const int GI_RADIANCE_SURFEL_CAPACITY = 262144;
 struct RadianceSurfel {
     vec4 position;
-    vec4 normal;
-    vec4 radiance; // rgb = mean incident indirect radiance, w = sample count
+    f16vec4 normal;
+    f16vec4 radiance; // rgb = mean incident indirect radiance, w = sample count
 };
 layout(std430, set = 0, binding = SURFEL_RADIANCE_BINDING) buffer RadianceSurfelFront {
     RadianceSurfel radiance_surfels[];
@@ -759,7 +761,7 @@ bool giRadianceSurfelCsrHasNeighbor(vec3 point, vec3 normal) {
                     if (other.position.w < 0.0) {
                         continue;
                     }
-                    if (dot(normal, normalize(other.normal.xyz))
+                    if (dot(normal, normalize(vec3(other.normal.xyz)))
                         < GI_SURFEL_DEDUPE_COS) {
                         continue;
                     }
@@ -812,8 +814,8 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     surfel.position = vec4(point, 0.0);
     // normal.w carries the 0..1 confidence estimate accumulated from how many
     // first-step path rays had to pass through backfaces.
-    surfel.normal = vec4(n, 1.0);
-    surfel.radiance = vec4(0.0);
+    surfel.normal = f16vec4(vec4(n, 1.0));
+    surfel.radiance = f16vec4(vec4(0.0));
     u_surfel_records.radiance_surfels[id] = surfel;
     atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 1u);
 }
@@ -948,7 +950,7 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
         if (r2 >= RADIUS2) {
             continue;
         }
-        float nDotN = dot(normal, surfel.normal.xyz);
+        float nDotN = dot(normal, vec3(surfel.normal.xyz));
         if (nDotN <= 0.0) {
             continue;
         }
@@ -958,10 +960,10 @@ vec3 giRadianceSurfelLookup(vec3 surfacePoint, vec3 normal, out float coverage) 
         }
         float r = 1.0 - r2 / RADIUS2;
         float plane = 1.0 - planeOffset * planeOffset / PLANE_TOLERANCE2;
-        float confidence = clamp(surfel.normal.w, 0.0, 1.0);
+        float confidence = clamp(float(surfel.normal.w), 0.0, 1.0);
         float c2 = confidence * confidence;
         float w = nDotN * r * r * plane * plane * c2 * c2;
-        sum += surfel.radiance.rgb * w;
+        sum += vec3(surfel.radiance.rgb) * w;
         weightSum += w;
     }
     if (weightSum <= 1e-12) {
@@ -1111,7 +1113,7 @@ vec3 giRadianceSurfelLookupOld(
                     if (r2 >= RADIUS2) {
                         continue;
                     }
-                    float nDotN = dot(normal, surfel.normal.xyz);
+        float nDotN = dot(normal, vec3(surfel.normal.xyz));
                     if (nDotN <= 0.0) {
                         continue;
                     }
@@ -1122,10 +1124,10 @@ vec3 giRadianceSurfelLookupOld(
                     }
                     float r = 1.0 - r2 / RADIUS2;
                     float plane = 1.0 - planeOffset * planeOffset / PLANE_TOLERANCE2;
-                    float confidence = clamp(surfel.normal.w, 0.0, 1.0);
+        float confidence = clamp(float(surfel.normal.w), 0.0, 1.0);
                     float c2 = confidence * confidence;
                     float w = normalWeight * r * r * plane * plane * c2 * c2;
-                    sum += surfel.radiance.rgb * w;
+        sum += vec3(surfel.radiance.rgb) * w;
                     weightSum += w;
                 }
             }
@@ -1181,7 +1183,7 @@ bool giRadianceSurfelDominated(uint id, vec3 position, vec3 normal) {
         if (other.position.w < 0.0) {
             continue;
         }
-        if (dot(normal, normalize(other.normal.xyz)) < GI_SURFEL_DEDUPE_COS) {
+        if (dot(normal, normalize(vec3(other.normal.xyz))) < GI_SURFEL_DEDUPE_COS) {
             continue;
         }
         vec3 delta = other.position.xyz - position;
