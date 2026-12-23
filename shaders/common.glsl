@@ -594,7 +594,9 @@ void giRadianceSurfelInsert(vec3 point, vec3 normal) {
     }
     RadianceSurfel surfel;
     surfel.position = vec4(point, 0.0);
-    surfel.normal = vec4(n, 0.0);
+    // normal.w carries the 0..1 confidence estimate accumulated from how many
+    // first-step path rays had to pass through backfaces.
+    surfel.normal = vec4(n, 1.0);
     surfel.radiance = vec4(0.0);
     u_surfel_records.radiance_surfels[id] = surfel;
     // The radiance sweep is a later dispatch in this command buffer. Publish
@@ -665,7 +667,8 @@ vec3 giRadianceSurfelLookup(
                     }
                     float r = 1.0 - r2 / RADIUS2;
                     float plane = 1.0 - planeOffset * planeOffset / PLANE_TOLERANCE2;
-                    float w = nDotN * r * r * plane * plane;
+                    float confidence = clamp(surfel.normal.w, 0.0, 1.0);
+                    float w = nDotN * r * r * plane * plane * confidence;
                     sum += surfel.radiance.rgb * w;
                     weightSum += w;
                 }
@@ -1281,12 +1284,20 @@ bool raycastWorld(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 // the back of trim geometry, hiding the lit wall triangle behind it. This
 // dedicated query confirms only front-facing candidates, so the committed hit
 // is still the nearest front face while back-facing candidates are dropped.
-bool raycastWorldFrontface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+bool raycastWorldFrontfaceTracked(
+    vec3 origin,
+    vec3 dir,
+    float maxDist,
+    out Hit hit,
+    out bool crossedBackface
+) {
     hit.pos = origin;
     hit.normal = vec3(0.0, 1.0, 0.0);
     hit.albedo = vec3(0.0);
     hit.t = 0.0;
     hit.backface = false;
+    crossedBackface = false;
+    float nearestBackface = 1e30;
     rayQueryEXT q;
     rayQueryInitializeEXT(
         q,
@@ -1300,13 +1311,18 @@ bool raycastWorldFrontface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     );
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false)
-                == gl_RayQueryCandidateIntersectionTriangleEXT
-            && rayQueryGetIntersectionFrontFaceEXT(q, false)) {
-            rayQueryConfirmIntersectionEXT(q);
+            == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            float candidateT = rayQueryGetIntersectionTEXT(q, false);
+            if (rayQueryGetIntersectionFrontFaceEXT(q, false)) {
+                rayQueryConfirmIntersectionEXT(q);
+            } else if (candidateT > 1e-5) {
+                nearestBackface = min(nearestBackface, candidateT);
+            }
         }
     }
     if (rayQueryGetIntersectionTypeEXT(q, true)
         != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        crossedBackface = nearestBackface < maxDist;
         return false;
     }
     float t = rayQueryGetIntersectionTEXT(q, true);
@@ -1338,7 +1354,13 @@ bool raycastWorldFrontface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
         + u_ray_vertices.ray_vertex_floats[v2 * 9 + 8] * bary.y;
     hit.albedo = textureLod(u_atlas, vec3(uv, layer), 0.0).rgb;
     hit.t = t;
+    crossedBackface = nearestBackface < t;
     return true;
+}
+
+bool raycastWorldFrontface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+    bool ignored;
+    return raycastWorldFrontfaceTracked(origin, dir, maxDist, hit, ignored);
 }
 
 #endif

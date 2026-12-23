@@ -122,10 +122,17 @@ vec3 pathDirectSun(vec3 position, vec3 normal, bool backface) {
     return u.sun_color.rgb * ndl;
 }
 
-vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
+vec3 pathSampleTracked(
+    vec3 position,
+    vec3 normal,
+    vec2 xi,
+    uint seed,
+    out bool firstStepCrossedBackface
+) {
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
     float importanceWeight = 1.0;
+    firstStepCrossedBackface = false;
 #ifdef PATH_UNGUIDED
     // SURFEL radiance is estimated only from its own world-space path.
     // Compile the probe-guidance lookup out instead of relying on a runtime
@@ -148,7 +155,21 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
     int maxHits = int(u.cube_dims.w) / 2;
     for (int b = 0; b < maxHits; b++) {
         Hit hit;
-        if (!pathTraceSurface(origin, direction, PATH_MAX_DIST, hit)) {
+        bool hitSurface;
+#ifdef PATH_CULL_BACKFACES
+        if (b == 0) {
+            // The first ray is from the surfel itself. Record whether it had
+            // to pass through backfaces before reaching its accepted hit/sky.
+            hitSurface = raycastWorldFrontfaceTracked(
+                origin, direction, PATH_MAX_DIST, hit, firstStepCrossedBackface
+            );
+        } else {
+            hitSurface = pathTraceSurface(origin, direction, PATH_MAX_DIST, hit);
+        }
+#else
+        hitSurface = pathTraceSurface(origin, direction, PATH_MAX_DIST, hit);
+#endif
+        if (!hitSurface) {
             radiance += throughput * importanceWeight * skyRadiance(direction);
             break;
         }
@@ -173,6 +194,13 @@ vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
         origin = hit.pos + hitNormal * 0.05;
     }
     return radiance;
+}
+
+vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
+    bool ignoredBackfaceCrossing;
+    return pathSampleTracked(
+        position, normal, xi, seed, ignoredBackfaceCrossing
+    );
 }
 
 vec3 pathVolumeRadiance(vec3 p, vec3 direction, uint seed) {
