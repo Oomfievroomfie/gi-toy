@@ -721,8 +721,8 @@ uint giRadianceSurfelCell(vec3 point) {
     return uint(cell.x + dims.x * (cell.y + dims.y * cell.z));
 }
 
-const float GI_SURFEL_DEDUPE_MIN_RADIUS = 0.37;
-const float GI_SURFEL_DEDUPE_MAX_RADIUS = 0.74;
+const float GI_SURFEL_DEDUPE_MIN_RADIUS = 0.35;
+const float GI_SURFEL_DEDUPE_MAX_RADIUS = 0.70;
 const float GI_SURFEL_DEDUPE_MIN_RADIUS2 =
     GI_SURFEL_DEDUPE_MIN_RADIUS * GI_SURFEL_DEDUPE_MIN_RADIUS;
 const float GI_SURFEL_DEDUPE_MAX_RADIUS2 =
