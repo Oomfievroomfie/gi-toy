@@ -6348,6 +6348,9 @@ pub struct Renderer {
     gi_frame: u32,
     gi_reset_pending: bool,
     gi_converged: bool,
+    /// True only after a SURFEL-mode sweep (and its PVS lookup) has been
+    /// published for the current field generation.
+    surfel_ready: bool,
     pending_screenshot: Option<PathBuf>,
     billboard_mode: BillboardMode,
     /// GI/sun-shadow tracing strategy: IX, J-TRACE, Raycast, SURFEL, or low-res PATH.
@@ -6452,7 +6455,8 @@ impl Renderer {
                 gi_slice: 0,
                 gi_frame: 0,
                 gi_reset_pending: false,
-                gi_converged: false,
+            gi_converged: false,
+            surfel_ready: false,
                 pending_screenshot: None,
                 billboard_mode: BillboardMode::Normal,
             })
@@ -6628,7 +6632,8 @@ impl Renderer {
                 gi_slice: 0,
                 gi_frame: 0,
                 gi_reset_pending: false,
-                gi_converged: false,
+            gi_converged: false,
+            surfel_ready: false,
                 pending_screenshot: None,
                 billboard_mode: BillboardMode::Normal,
             })
@@ -6725,6 +6730,7 @@ impl Renderer {
             self.gi_slice = 0;
             self.gi_frame = 0;
             self.gi_converged = false;
+            self.surfel_ready = false;
         }
         self.gi_enabled = gi_enabled;
     }
@@ -6743,6 +6749,7 @@ impl Renderer {
         self.gi_slice = 0;
         self.gi_frame = 0;
         self.gi_converged = false;
+        self.surfel_ready = false;
     }
 
     pub fn impostor_view_count(&self) -> usize {
@@ -6779,6 +6786,7 @@ impl Renderer {
             self.gi_slice = 0;
             self.gi_frame = 0;
             self.gi_converged = false;
+            self.surfel_ready = false;
         }
     }
 
@@ -6834,6 +6842,7 @@ impl Renderer {
             self.gi_slice = 0;
             self.gi_frame = 0;
             self.gi_converged = false;
+            self.surfel_ready = false;
         }
     }
 
@@ -7040,6 +7049,10 @@ impl Renderer {
         if sweep_end {
             self.gi_front = self.gi.progress_next_front;
             self.gi_frame = self.gi.progress_next_frame;
+            if !self.gi_reset_pending
+                && self.trace_mode == TraceMode::SurfelRadiance {
+                self.surfel_ready = true;
+            }
         }
         if self.gi_reset_pending {
             self.gi_converged = false;
@@ -8912,7 +8925,7 @@ impl Renderer {
             && self.gi_enabled
             && self.gi_converged) as u8 as f32;
         ubo.surfel_params[3] = if self.gi_enabled && self.trace_mode == TraceMode::SurfelRadiance {
-            if self.gi_frame > 0 {
+            if self.surfel_ready {
                 2.0
             } else {
                 1.0
@@ -9241,7 +9254,7 @@ impl Renderer {
             && self.gi_enabled
             && self.gi_converged) as u8 as f32;
         ubo.surfel_params[3] = if self.gi_enabled && self.trace_mode == TraceMode::SurfelRadiance {
-            if self.gi_frame > 0 {
+            if self.surfel_ready {
                 2.0
             } else {
                 1.0
