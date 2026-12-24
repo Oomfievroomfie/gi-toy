@@ -67,8 +67,7 @@ const SURFEL_PVS_PHASES: [i32; 17] = [
 const SURFEL_TASK_DEDUPE: u32 = SURFEL_DISCOVERY_CHUNKS as u32;
 const SURFEL_TASK_RADIANCE_BASE: u32 = SURFEL_TASK_DEDUPE + 1;
 const SURFEL_TASK_COMPACT: u32 = SURFEL_TASK_RADIANCE_BASE + SURFEL_RADIANCE_TASKS;
-const SURFEL_TASK_REBUILD: u32 = SURFEL_TASK_COMPACT + 1;
-const SURFEL_TASK_PVS_BASE: u32 = SURFEL_TASK_REBUILD + 1;
+const SURFEL_TASK_PVS_BASE: u32 = SURFEL_TASK_COMPACT + 1;
 const SURFEL_TASK_COUNT: u32 = SURFEL_TASK_PVS_BASE + SURFEL_PVS_PHASES.len() as u32;
 const SURFEL_TASK_IDLE: u32 = u32::MAX;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[u32; 8]>() as u64;
@@ -7214,12 +7213,6 @@ impl Renderer {
     ) {
         let dev = &self.core.device;
         let compute_set = self.gi.compute_sets[frame_slot][gi_front];
-        if (task == SURFEL_TASK_COMPACT || task == SURFEL_TASK_REBUILD)
-            && gi_frame != 0
-            && gi_frame + 1 < GI_SWEEP_COUNT
-        {
-            return;
-        }
         barrier_memory(
             dev,
             cb,
@@ -7292,7 +7285,7 @@ impl Renderer {
         }
         let capacity = SURFEL_RADIANCE_CAPACITY;
         let groups = capacity.div_ceil(256);
-        if task == SURFEL_TASK_DEDUPE || task == SURFEL_TASK_REBUILD {
+        if task == SURFEL_TASK_DEDUPE {
             if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                 dev.cmd_bind_descriptor_sets(
@@ -7350,16 +7343,14 @@ impl Renderer {
                     }
                     count /= 2;
                 }
-                if task == SURFEL_TASK_DEDUPE {
-                    dispatch_surfel_bvh_stage(
-                        dev,
-                        cb,
-                        self.gi.pipeline_layout,
-                        [24, 0, 0, 0],
-                        gi_frame,
-                        groups,
-                    );
-                }
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [24, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
             }
             return;
         }
@@ -7453,31 +7444,22 @@ impl Renderer {
                     gi_frame,
                     1,
                 );
-                if let Some(field) = &self.gi.surfel_field {
-                    barrier_memory(
-                        dev,
-                        cb,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_WRITE,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_READ,
-                    );
-                    let copy = vk::BufferCopy::default().size(SURFEL_RADIANCE_BYTES);
-                    dev.cmd_copy_buffer(
-                        cb,
-                        field.compact_buffer,
-                        field.records_buffers[1 - gi_front],
-                        &[copy],
-                    );
-                    barrier_memory(
-                        dev,
-                        cb,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                    );
-                }
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [30, 0, 0, 0],
+                    gi_frame,
+                    blocks,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [31, 0, 0, 0],
+                    gi_frame,
+                    blocks,
+                );
             }
             return;
         }
