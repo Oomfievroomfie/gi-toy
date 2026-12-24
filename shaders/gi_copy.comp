@@ -29,6 +29,15 @@ void main() {
     if (any(greaterThanEqual(c, dims))) {
         return;
     }
+    imageStore(dst0, c, imageLoad(gi0, c));
+    imageStore(dst1, c, imageLoad(gi1, c));
+    imageStore(dst2, c, imageLoad(gi2, c));
+    imageStore(dst3, c, imageLoad(gi3, c));
+    if (TRACE_TYPE == 5) {
+        // SURFEL probe updates and fallback shading use only L0-L1 SH and no
+        // visibility or luminance history. Leave the unused bands untouched.
+        return;
+    }
     // The per-probe equirectangular visibility map is 16x8. Copy every texel: a
     // square 4x4 loop leaves the right half of each probe un-copied, so the
     // un-updated bins alternate between the two history sets and flicker.
@@ -39,10 +48,6 @@ void main() {
             imageStore(giNormalDst, mc, imageLoad(giNormal, mc));
         }
     }
-    imageStore(dst0, c, imageLoad(gi0, c));
-    imageStore(dst1, c, imageLoad(gi1, c));
-    imageStore(dst2, c, imageLoad(gi2, c));
-    imageStore(dst3, c, imageLoad(gi3, c));
     imageStore(dst4, c, imageLoad(gi4, c));
     imageStore(dst5, c, imageLoad(gi5, c));
     imageStore(dst6, c, imageLoad(gi6, c));

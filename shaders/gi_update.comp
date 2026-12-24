@@ -206,6 +206,9 @@ void fillInvalidProbe(ivec3 c, vec3 probePos, Hit classifyHit) {
     imageStore(dst1, c, imageLoad(gi1, source));
     imageStore(dst2, c, imageLoad(gi2, source));
     imageStore(dst3, c, imageLoad(gi3, source));
+    if (TRACE_TYPE == 5) {
+        return;
+    }
     imageStore(dst4, c, imageLoad(gi4, source));
     // Pack the primary source pointer and the low part of the alternate
     // source pointer into the otherwise unused alpha channel of gi5 (the L2
@@ -312,11 +315,13 @@ void main() {
     // pipeline creation extremely expensive. The push constant has the same
     // value but is unknown to the shader compiler, so these loops stay rolled.
     int visBins = pc.visBins;
-    for (int b = 0; b < visBins; b++) {
-        visDepthSum[b] = 0.0;
-        visDepth2Sum[b] = 0.0;
-        visWeight[b] = 0.0;
-        visNormalSum[b] = vec4(0.0);
+    if (traceType != 5) {
+        for (int b = 0; b < visBins; b++) {
+            visDepthSum[b] = 0.0;
+            visDepth2Sum[b] = 0.0;
+            visWeight[b] = 0.0;
+            visNormalSum[b] = vec4(0.0);
+        }
     }
 
     bool giOn = u.gi_params.y > 0.5 && u.gi_params.y < 1.5;
@@ -436,11 +441,13 @@ void main() {
             c1 += radiance * (SH_C1 * dx * weight);
             c2 += radiance * (SH_C1 * dy * weight);
             c3 += radiance * (SH_C1 * dz * weight);
-            c4 += radiance * (1.09254843 * dx * dy * weight);
-            c5 += radiance * (1.09254843 * dy * dz * weight);
-            c6 += radiance * (0.315391565 * (3.0 * dz * dz - 1.0) * weight);
-            c7 += radiance * (1.09254843 * dx * dz * weight);
-            c8 += radiance * (0.546274215 * (dx * dx - dy * dy) * weight);
+            if (traceType != 5) {
+                c4 += radiance * (1.09254843 * dx * dy * weight);
+                c5 += radiance * (1.09254843 * dy * dz * weight);
+                c6 += radiance * (0.315391565 * (3.0 * dz * dz - 1.0) * weight);
+                c7 += radiance * (1.09254843 * dx * dz * weight);
+                c8 += radiance * (0.546274215 * (dx * dx - dy * dy) * weight);
+            }
         } else if (rayHit && !rejectedBackface) {
             vec3 probeToHit = h.pos - probePos;
             rayDepth = clamp(length(probeToHit), 0.0, GI_MAX_DIST);
@@ -481,14 +488,9 @@ void main() {
     vec4 o1 = imageLoad(gi1, c);
     vec4 o2 = imageLoad(gi2, c);
     vec4 o3 = imageLoad(gi3, c);
-    vec4 o4 = imageLoad(gi4, c);
-    vec4 o5 = imageLoad(gi5, c);
-    vec4 o6 = imageLoad(gi6, c);
-    vec4 o7 = imageLoad(gi7, c);
 
     float countNew = min(o0.a + 1.0, MAX_HISTORY);
     float alpha = 1.0 / countNew;
-    vec3 oldC8 = vec3(o2.a, o3.a, o4.a);
     // Continuous observation confidence: the fraction of primary rays that
     // survived back-face rejection, averaged with the same history as SH.
     // It lives in gi1.a, which is otherwise unused, and only discounts how
@@ -503,11 +505,6 @@ void main() {
     vec3 r1 = mix(o1.rgb, c1, alpha);
     vec3 r2 = mix(o2.rgb, c2, alpha);
     vec3 r3 = mix(o3.rgb, c3, alpha);
-    vec3 r4 = mix(o4.rgb, c4, alpha);
-    vec3 r5 = mix(o5.rgb, c5, alpha);
-    vec3 r6 = mix(o6.rgb, c6, alpha);
-    vec3 r7 = mix(o7.rgb, c7, alpha);
-    vec3 r8 = mix(oldC8, c8, alpha);
     if (traceType != 5) {
         vec2 frameMoments[GI_VIS_W * GI_VIS_H];
         for (int b = 0; b < visBins; b++) {
@@ -537,6 +534,21 @@ void main() {
     }
     imageStore(dst0, c, vec4(r0, countNew));
     imageStore(dst1, c, vec4(r1, coverageConfidence));
+    if (traceType == 5) {
+        imageStore(dst2, c, vec4(r2, 0.0));
+        imageStore(dst3, c, vec4(r3, 0.0));
+        return;
+    }
+    vec4 o4 = imageLoad(gi4, c);
+    vec4 o5 = imageLoad(gi5, c);
+    vec4 o6 = imageLoad(gi6, c);
+    vec4 o7 = imageLoad(gi7, c);
+    vec3 oldC8 = vec3(o2.a, o3.a, o4.a);
+    vec3 r4 = mix(o4.rgb, c4, alpha);
+    vec3 r5 = mix(o5.rgb, c5, alpha);
+    vec3 r6 = mix(o6.rgb, c6, alpha);
+    vec3 r7 = mix(o7.rgb, c7, alpha);
+    vec3 r8 = mix(oldC8, c8, alpha);
     imageStore(dst2, c, vec4(r2, r8.r));
     imageStore(dst3, c, vec4(r3, r8.g));
     imageStore(dst4, c, vec4(r4, r8.b));

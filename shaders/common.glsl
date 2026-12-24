@@ -2116,12 +2116,17 @@ vec3 giProbeRadiance(ivec3 cell, vec3 n) {
     vec4 g1 = imageLoad(gi1, cell);
     vec4 g2 = imageLoad(gi2, cell);
     vec4 g3 = imageLoad(gi3, cell);
-    vec4 g4 = imageLoad(gi4, cell);
-    vec3 c8 = vec3(g2.a, g3.a, g4.a);
     float x = n.x;
     float y = n.y;
     float z = n.z;
     vec3 result = g0.rgb * SH_C0 + (g1.rgb * x + g2.rgb * y + g3.rgb * z) * SH_IRR1;
+    if (TRACE_TYPE == 5) {
+        // SURFEL mode keeps only the L0-L1 DDGI probe field. Its probe updates
+        // and fallback shading never read the higher bands.
+        return result;
+    }
+    vec4 g4 = imageLoad(gi4, cell);
+    vec3 c8 = vec3(g2.a, g3.a, g4.a);
     vec3 l2 = g4.rgb * (1.09254843 * x * y)
             + imageLoad(gi5, cell).rgb * (1.09254843 * y * z)
             + imageLoad(gi6, cell).rgb * (0.315391565 * (3.0 * z * z - 1.0))
