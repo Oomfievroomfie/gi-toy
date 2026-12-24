@@ -71,11 +71,11 @@ void main() {
             float(h & 0xFFFFFFu) / 16777216.0,
             float((h >> 8) & 0xFFFFFFu) / 16777216.0
         );
-        uint seed = pathHash(h ^ 0x68E31DA4u);
-        bool firstStepCrossedBackface;
-        vec3 sampleRadiance = pathSampleTracked(
-            p, n, xi, seed, firstStepCrossedBackface
-        );
+            uint seed = pathHash(h ^ 0x68E31DA4u);
+            bool firstStepCrossedBackface;
+            vec3 sampleRadiance = pathSampleTracked(
+                p, n, xi, seed, i == 0, firstStepCrossedBackface
+            );
         if (firstStepCrossedBackface) {
             crossedBackfaceSamples += 1.0;
         }
@@ -84,11 +84,18 @@ void main() {
 
     vec3 passMean = sum / float(samples);
     float oldCount = float(surfel.radiance.w);
-    float newCount = oldCount + float(samples);
-    float oldConfidence = clamp(float(surfel.normal.w), 0.0, 1.0);
-    float backfaceCount = (1.0 - oldConfidence) * oldCount
-        + crossedBackfaceSamples;
-    surfel.normal.w = float16_t(clamp(1.0 - backfaceCount / newCount, 0.0, 1.0));
+        float newCount = oldCount + float(samples);
+        float oldConfidence = clamp(float(surfel.normal.w), 0.0, 1.0);
+        // Confidence is updated once per sweep, from the first of the
+        // sweep's sixteen paths. Radiance still averages all sixteen.
+        float oldConfidenceCount = oldCount / float(samples);
+        float backfaceCount = (1.0 - oldConfidence) * oldConfidenceCount
+            + crossedBackfaceSamples;
+        surfel.normal.w = float16_t(clamp(
+            1.0 - backfaceCount / (oldConfidenceCount + 1.0),
+            0.0,
+            1.0
+        ));
     vec3 meanRadiance = oldCount > 0.0
         ? mix(vec3(surfel.radiance.rgb), passMean, float(samples) / newCount)
         : passMean;

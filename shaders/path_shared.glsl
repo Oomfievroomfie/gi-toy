@@ -137,6 +137,7 @@ vec3 pathSampleTracked(
     vec3 normal,
     vec2 xi,
     uint seed,
+    bool trackBackface,
     out bool firstStepCrossedBackface
 ) {
     vec3 radiance = vec3(0.0);
@@ -167,7 +168,7 @@ vec3 pathSampleTracked(
         Hit hit;
         bool hitSurface;
 #ifdef PATH_CULL_BACKFACES
-        if (b == 0) {
+        if (b == 0 && trackBackface) {
             // The first ray is from the surfel itself. Record whether it had
             // to pass through backfaces before reaching its accepted hit/sky.
             hitSurface = raycastWorldFrontfaceTrackedFast(
@@ -209,7 +210,7 @@ vec3 pathSampleTracked(
 vec3 pathSample(vec3 position, vec3 normal, vec2 xi, uint seed) {
     bool ignoredBackfaceCrossing;
     return pathSampleTracked(
-        position, normal, xi, seed, ignoredBackfaceCrossing
+        position, normal, xi, seed, false, ignoredBackfaceCrossing
     );
 }
 
