@@ -69,6 +69,7 @@ const SURFEL_PVS_PHASES: [i32; 17] = [
 const SURFEL_TASK_RADIANCE_BASE: u32 =
     SURFEL_DISCOVERY_CHUNKS as u32 * SURFEL_TASKS_PER_DISCOVERY_CHUNK;
 const SURFEL_TASK_PVS_BASE: u32 = SURFEL_TASK_RADIANCE_BASE + SURFEL_RADIANCE_TASKS;
+const SURFEL_TASK_SURFEL_SH_BASE: u32 = SURFEL_TASK_PVS_BASE + 13;
 const SURFEL_TASK_COUNT: u32 = SURFEL_TASK_PVS_BASE + SURFEL_PVS_PHASES.len() as u32;
 const SURFEL_TASK_IDLE: u32 = u32::MAX;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[u32; 8]>() as u64;
@@ -6934,6 +6935,7 @@ impl Renderer {
     /// radiance-surfel SH selector.
     /// GI updates and final shading use the same mode; clear its history.
     pub fn cycle_gi_interpolation_mode(&mut self) -> GiInterpolationMode {
+        let previous = self.gi_mode;
         if self.trace_mode == TraceMode::SurfelRadiance {
             self.gi_mode = match self.gi_mode {
                 GiInterpolationMode::Chebyshev => GiInterpolationMode::SurfelSh,
@@ -6949,6 +6951,15 @@ impl Renderer {
                 GiInterpolationMode::ChebyshevNormals => GiInterpolationMode::ProbeOnly,
                 GiInterpolationMode::ProbeOnly => GiInterpolationMode::Chebyshev,
             };
+            self.reset_gi();
+        }
+        if self.trace_mode == TraceMode::SurfelRadiance
+            && self.gi_mode == GiInterpolationMode::SurfelSh
+            && previous != GiInterpolationMode::SurfelSh
+        {
+            // The normal-class PVS and SH cache are built on demand. Restart
+            // accumulation so switching into that lookup cannot sample a cache
+            // that earlier sweeps skipped.
             self.reset_gi();
         }
         self.gi_mode
@@ -7201,6 +7212,13 @@ impl Renderer {
         let mut sweep_end;
         if reset {
             self.surfel_task = SURFEL_TASK_IDLE;
+        }
+        if self.trace_mode == TraceMode::SurfelRadiance
+            && self.gi_mode != GiInterpolationMode::SurfelSh
+            && self.surfel_task >= SURFEL_TASK_SURFEL_SH_BASE
+            && self.surfel_task < SURFEL_TASK_COUNT
+        {
+            self.surfel_task = SURFEL_TASK_COUNT;
         }
         if self.trace_mode == TraceMode::SurfelRadiance
             && self.surfel_task < SURFEL_TASK_COUNT
