@@ -27,10 +27,11 @@ const float SURFEL_MAX_HISTORY = 256.0;
 
 void main() {
     uint local = gl_GlobalInvocationID.x;
-    if (local >= uint(pc.range.y)) {
+    uint tasks = uint(pc.range.y);
+    uint id = local * tasks + uint(pc.range.x);
+    if (id >= uint(GI_RADIANCE_SURFEL_CAPACITY)) {
         return;
     }
-    uint id = uint(pc.range.x) + local;
     uint activeCount = min(
         u_surfel_grid.radiance_surfel_grid[0],
         uint(GI_RADIANCE_SURFEL_CAPACITY)

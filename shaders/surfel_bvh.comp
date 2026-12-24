@@ -9,6 +9,10 @@
 #define GI_SURFEL_WRITE_SIDE // select the back buffer of the front/back ping-pong
 #include "common.glsl"
 
+layout(std430, set = 0, binding = 46) buffer RadianceSurfelCompact {
+    RadianceSurfel radiance_surfels[];
+} u_surfel_compact;
+
 layout(push_constant) uniform Push {
     ivec4 range;
     uint frame;
@@ -681,5 +685,85 @@ void main() {
             u_surfel_records.radiance_surfels[id] = surfel;
             atomicAdd(u_surfel_grid.radiance_surfel_grid[1], 0xFFFFFFFFu);
         }
+    }
+
+    if (phase == 25u) {
+        uint i = gid;
+        if (i >= capacity) {
+            return;
+        }
+        uint alive = 0u;
+        if (i < activeCount) {
+            RadianceSurfel surfel = u_surfel_records.radiance_surfels[i];
+            alive = (surfel.position.w >= 0.0 && surfel.radiance.w > 0.0) ? 1u : 0u;
+        }
+        u_surfel_grid.radiance_surfel_grid[sortBase + i] = alive;
+        return;
+    }
+
+    if (phase == 26u) {
+        uint i = workgroupId * 256u + lid;
+        uint value = u_surfel_grid.radiance_surfel_grid[sortBase + i];
+        scanValues[lid] = value;
+        barrier();
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            uint add = lid >= offset ? scanValues[lid - offset] : 0u;
+            barrier();
+            scanValues[lid] += add;
+            barrier();
+        }
+        u_surfel_grid.radiance_surfel_grid[sortBase + i] = scanValues[lid] - value;
+        if (lid == 255u) {
+            u_surfel_grid.radiance_surfel_grid[
+                sortBase + capacity + workgroupId
+            ] = scanValues[255];
+        }
+        return;
+    }
+
+    if (phase == 27u) {
+        if (gid == 0u) {
+            uint blocks = (capacity + 255u) / 256u;
+            uint total = 0u;
+            for (uint b = 0u; b < blocks; b++) {
+                uint value = u_surfel_grid.radiance_surfel_grid[
+                    sortBase + capacity + b
+                ];
+                u_surfel_grid.radiance_surfel_grid[
+                    sortBase + capacity + b
+                ] = total;
+                total += value;
+            }
+            u_surfel_grid.radiance_surfel_grid[sortBase + capacity + blocks] = total;
+        }
+        return;
+    }
+
+    if (phase == 28u) {
+        uint i = workgroupId * 256u + lid;
+        if (i >= activeCount) {
+            return;
+        }
+        RadianceSurfel surfel = u_surfel_records.radiance_surfels[i];
+        if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
+            return;
+        }
+        uint newId = u_surfel_grid.radiance_surfel_grid[
+            sortBase + capacity + workgroupId
+        ] + u_surfel_grid.radiance_surfel_grid[sortBase + i];
+        u_surfel_compact.radiance_surfels[newId] = surfel;
+        return;
+    }
+
+    if (phase == 29u) {
+        if (gid == 0u) {
+            uint blocks = (capacity + 255u) / 256u;
+            uint total = u_surfel_grid.radiance_surfel_grid[
+                sortBase + capacity + blocks
+            ];
+            u_surfel_grid.radiance_surfel_grid[0] = total;
+            u_surfel_grid.radiance_surfel_grid[1] = total;
+        }
+        return;
     }
 }

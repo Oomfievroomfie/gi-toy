@@ -66,7 +66,9 @@ const SURFEL_PVS_PHASES: [i32; 17] = [
 ];
 const SURFEL_TASK_DEDUPE: u32 = SURFEL_DISCOVERY_CHUNKS as u32;
 const SURFEL_TASK_RADIANCE_BASE: u32 = SURFEL_TASK_DEDUPE + 1;
-const SURFEL_TASK_PVS_BASE: u32 = SURFEL_TASK_RADIANCE_BASE + SURFEL_RADIANCE_TASKS;
+const SURFEL_TASK_COMPACT: u32 = SURFEL_TASK_RADIANCE_BASE + SURFEL_RADIANCE_TASKS;
+const SURFEL_TASK_REBUILD: u32 = SURFEL_TASK_COMPACT + 1;
+const SURFEL_TASK_PVS_BASE: u32 = SURFEL_TASK_REBUILD + 1;
 const SURFEL_TASK_COUNT: u32 = SURFEL_TASK_PVS_BASE + SURFEL_PVS_PHASES.len() as u32;
 const SURFEL_TASK_IDLE: u32 = u32::MAX;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[u32; 8]>() as u64;
@@ -3721,6 +3723,8 @@ struct SurfelField {
     records_memories: [vk::DeviceMemory; 2],
     grid_buffers: [vk::Buffer; 2],
     grid_memories: [vk::DeviceMemory; 2],
+    compact_buffer: vk::Buffer,
+    compact_memory: vk::DeviceMemory,
 }
 
 struct GiResources {
@@ -3906,6 +3910,13 @@ unsafe fn create_gi_resources(
             grid_buffers[side] = buffer;
             grid_memories[side] = memory;
         }
+        let (compact_buffer, compact_memory) = core.create_buffer(
+            SURFEL_RADIANCE_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
         core.one_time(|device, cb| {
             for buffer in records_buffers {
                 device.cmd_fill_buffer(cb, buffer, 0, SURFEL_RADIANCE_BYTES, 0);
@@ -3927,6 +3938,8 @@ unsafe fn create_gi_resources(
             records_memories,
             grid_buffers,
             grid_memories,
+            compact_buffer,
+            compact_memory,
         })
     } else {
         None
@@ -4295,6 +4308,10 @@ unsafe fn create_gi_resources(
                         scene.chunk_buffer,
                     ),
                 };
+            let compact_buffer = match &surfel_field {
+                Some(field) => field.compact_buffer,
+                None => scene.chunk_buffer,
+            };
             for (binding, buffer) in [
                 (42, records_front),
                 (43, records_back),
@@ -4311,6 +4328,15 @@ unsafe fn create_gi_resources(
                     vk::WHOLE_SIZE,
                 );
             }
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                46,
+                vk::DescriptorType::STORAGE_BUFFER,
+                compact_buffer,
+                0,
+                vk::WHOLE_SIZE,
+            );
             write_buffer_descriptor(
                 &core.device,
                 set,
@@ -5373,6 +5399,7 @@ unsafe fn create_compute_set_layout(
     bindings.push(binding(43, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(44, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(45, vk::DescriptorType::STORAGE_BUFFER, compute));
+    bindings.push(binding(46, vk::DescriptorType::STORAGE_BUFFER, compute));
     create_set_layout(device, &bindings)
 }
 
@@ -7187,6 +7214,12 @@ impl Renderer {
     ) {
         let dev = &self.core.device;
         let compute_set = self.gi.compute_sets[frame_slot][gi_front];
+        if (task == SURFEL_TASK_COMPACT || task == SURFEL_TASK_REBUILD)
+            && gi_frame != 0
+            && gi_frame + 1 < GI_SWEEP_COUNT
+        {
+            return;
+        }
         barrier_memory(
             dev,
             cb,
@@ -7259,7 +7292,7 @@ impl Renderer {
         }
         let capacity = SURFEL_RADIANCE_CAPACITY;
         let groups = capacity.div_ceil(256);
-        if task == SURFEL_TASK_DEDUPE {
+        if task == SURFEL_TASK_DEDUPE || task == SURFEL_TASK_REBUILD {
             if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                 dev.cmd_bind_descriptor_sets(
@@ -7317,21 +7350,22 @@ impl Renderer {
                     }
                     count /= 2;
                 }
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [24, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
+                if task == SURFEL_TASK_DEDUPE {
+                    dispatch_surfel_bvh_stage(
+                        dev,
+                        cb,
+                        self.gi.pipeline_layout,
+                        [24, 0, 0, 0],
+                        gi_frame,
+                        groups,
+                    );
+                }
             }
             return;
         }
-        if task < SURFEL_TASK_PVS_BASE {
+        if task >= SURFEL_TASK_RADIANCE_BASE && task < SURFEL_TASK_COMPACT {
             let chunk = task - SURFEL_TASK_RADIANCE_BASE;
             let count = capacity / SURFEL_RADIANCE_TASKS;
-            let start = chunk * count;
             if let Some(pipeline) = self.gi.surfel_radiance_pipeline {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                 dev.cmd_bind_descriptor_sets(
@@ -7343,7 +7377,7 @@ impl Renderer {
                     &[],
                 );
                 let push = GiPush {
-                    range: [start as i32, count as i32, 0, 0],
+                    range: [chunk as i32, SURFEL_RADIANCE_TASKS as i32, 0, 0],
                     frame: gi_frame,
                     vis_bins: GI_VIS_W * GI_VIS_H,
                     pad: [0; 2],
@@ -7364,6 +7398,86 @@ impl Renderer {
                     vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
                 );
+            }
+            return;
+        }
+        if task == SURFEL_TASK_COMPACT {
+            if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gi.pipeline_layout,
+                    0,
+                    &[compute_set],
+                    &[],
+                );
+                let blocks = capacity.div_ceil(256);
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [25, 0, 0, 0],
+                    gi_frame,
+                    blocks,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [26, 0, 0, 0],
+                    gi_frame,
+                    blocks,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [27, 0, 0, 0],
+                    gi_frame,
+                    1,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [28, 0, 0, 0],
+                    gi_frame,
+                    blocks,
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [29, 0, 0, 0],
+                    gi_frame,
+                    1,
+                );
+                if let Some(field) = &self.gi.surfel_field {
+                    barrier_memory(
+                        dev,
+                        cb,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_WRITE,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
+                    );
+                    let copy = vk::BufferCopy::default().size(SURFEL_RADIANCE_BYTES);
+                    dev.cmd_copy_buffer(
+                        cb,
+                        field.compact_buffer,
+                        field.records_buffers[1 - gi_front],
+                        &[copy],
+                    );
+                    barrier_memory(
+                        dev,
+                        cb,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                    );
+                }
             }
             return;
         }
@@ -9351,6 +9465,7 @@ impl Drop for Renderer {
                     );
                     destroy_buffer(dev, field.grid_buffers[side], field.grid_memories[side]);
                 }
+                destroy_buffer(dev, field.compact_buffer, field.compact_memory);
             }
             dev.destroy_pipeline(self.impostor.impostor_pipeline, None);
             dev.destroy_pipeline(self.impostor.compress_pipeline, None);
