@@ -16,17 +16,17 @@ layout(location = 0) out vec4 v_color;
 const float SURFEL_MARKER_LENGTH = 0.06;
 
 void main() {
-    uint id = uint(gl_InstanceIndex);
+    uint recordIndex = uint(gl_InstanceIndex);
     uint activeCount = min(
         u_surfel_grid.radiance_surfel_grid[0],
         uint(GI_RADIANCE_SURFEL_CAPACITY)
     );
-    if (id >= activeCount) {
+    if (recordIndex >= activeCount) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         v_color = vec4(0.0);
         return;
     }
-    RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
+    RadianceSurfel surfel = u_surfel_records.radiance_surfels[recordIndex];
     if (surfel.position.w < 0.0 || surfel.radiance.w <= 0.0) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         v_color = vec4(0.0);

@@ -28,18 +28,18 @@ const float SURFEL_MAX_HISTORY = 256.0;
 void main() {
     uint local = gl_GlobalInvocationID.x;
     uint tasks = uint(pc.range.y);
-    uint id = local * tasks + uint(pc.range.x);
-    if (id >= uint(GI_RADIANCE_SURFEL_CAPACITY)) {
+    uint recordIndex = local * tasks + uint(pc.range.x);
+    if (recordIndex >= uint(GI_RADIANCE_SURFEL_CAPACITY)) {
         return;
     }
     uint activeCount = min(
         u_surfel_grid.radiance_surfel_grid[0],
         uint(GI_RADIANCE_SURFEL_CAPACITY)
     );
-    if (id >= activeCount) {
+    if (recordIndex >= activeCount) {
         return;
     }
-    RadianceSurfel surfel = u_surfel_records.radiance_surfels[id];
+    RadianceSurfel surfel = u_surfel_records.radiance_surfels[recordIndex];
     if (surfel.position.w < 0.0) {
         return;
     }
@@ -61,7 +61,7 @@ void main() {
     float crossedBackfaceSamples = 0.0;
     for (int i = 0; i < samples; i++) {
         uint h = pathHash(
-            id * 0x9E3779B1u
+            recordIndex * 0x9E3779B1u
             ^ (pc.frame + 1u) * 0x85EBCA6Bu
             ^ (uint(i) + 1u) * 0xC2B2AE35u
             ^ 0x27D4EB2Du
@@ -94,5 +94,5 @@ void main() {
         : passMean;
     surfel.radiance.rgb = f16vec3(meanRadiance);
     surfel.radiance.w = float16_t(newCount);
-    u_surfel_records.radiance_surfels[id] = surfel;
+    u_surfel_records.radiance_surfels[recordIndex] = surfel;
 }

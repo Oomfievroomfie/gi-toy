@@ -13,13 +13,13 @@ const float PROBE_SPHERE_RADIUS = 0.025;
 
 void main() {
     ivec3 dims = giDims();
-    uint id = uint(gl_InstanceIndex);
+    uint probeIndex = uint(gl_InstanceIndex);
     uint nx = uint(dims.x);
     uint ny = uint(dims.y);
     ivec3 cell = ivec3(
-        int(id % nx),
-        int((id / nx) % ny),
-        int(id / (nx * ny))
+        int(probeIndex % nx),
+        int((probeIndex / nx) % ny),
+        int(probeIndex / (nx * ny))
     );
     vec3 center = giProbePosition(cell);
 
