@@ -71,6 +71,38 @@ void bvhBucketBounds(uint bucket, out vec3 minBound, out vec3 maxBound) {
         + vec3(BVH_BUCKET_MARGIN);
 }
 
+// Exclusive scan of a block-total array in one workgroup. The serial scans
+// used a single thread for 3072 and 8192 totals; splitting them over 256 lanes
+// keeps the same integer exclusive offsets while removing the long dependency
+// chain.
+uint scanBlockTotals(uint base, uint blocks) {
+    uint localIndex = gl_LocalInvocationID.x;
+    uint perThread = (blocks + 255u) / 256u;
+    uint begin = localIndex * perThread;
+    uint end = min(begin + perThread, blocks);
+    uint sum = 0u;
+    for (uint i = begin; i < end; i++) {
+        sum += u_surfel_grid.radiance_surfel_grid[base + i];
+    }
+    scanValues[localIndex] = sum;
+    barrier();
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        uint add = localIndex >= offset
+            ? scanValues[localIndex - offset]
+            : 0u;
+        barrier();
+        scanValues[localIndex] += add;
+        barrier();
+    }
+    uint running = scanValues[localIndex] - sum;
+    for (uint i = begin; i < end; i++) {
+        uint value = u_surfel_grid.radiance_surfel_grid[base + i];
+        u_surfel_grid.radiance_surfel_grid[base + i] = running;
+        running += value;
+    }
+    return scanValues[255];
+}
+
 void main() {
     uint phase = uint(pc.range.x);
     uint capacity = BVH_CAPACITY;
@@ -245,21 +277,8 @@ void main() {
     }
 
     if (phase == 7u) {
-        // Serial exclusive scan of the (cellCount / 256) block sums. There are
-        // only 3072 values for the current world dimensions.
-        if (gl_GlobalInvocationID.x == 0u) {
-            uint blocks = (cellCount + 255u) / 256u;
-            uint total = 0u;
-            for (uint b = 0u; b < blocks; b++) {
-                uint value = u_surfel_grid.radiance_surfel_grid[
-                    blockSumBase + b
-                ];
-                u_surfel_grid.radiance_surfel_grid[
-                    blockSumBase + b
-                ] = total;
-                total += value;
-            }
-        }
+        uint blocks = (cellCount + 255u) / 256u;
+        scanBlockTotals(blockSumBase, blocks);
         return;
     }
 
@@ -495,16 +514,11 @@ void main() {
     }
 
     if (phase == 14u) {
+        uint total = scanBlockTotals(
+            pvsBlockSumBase,
+            GI_PVS_HASH_SLOTS / 256u
+        );
         if (globalIndex == 0u) {
-            uint blocks = GI_PVS_HASH_SLOTS / 256u;
-            uint total = 0u;
-            for (uint b = 0u; b < blocks; b++) {
-                uint value = u_surfel_grid.radiance_surfel_grid[
-                    pvsBlockSumBase + b
-                ];
-                u_surfel_grid.radiance_surfel_grid[pvsBlockSumBase + b] = total;
-                total += value;
-            }
             u_surfel_grid.radiance_surfel_grid[2] = total;
         }
         return;
