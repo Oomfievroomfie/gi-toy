@@ -3724,6 +3724,8 @@ struct SurfelField {
     grid_memories: [vk::DeviceMemory; 2],
     compact_buffer: vk::Buffer,
     compact_memory: vk::DeviceMemory,
+    peak_buffer: vk::Buffer,
+    peak_memory: vk::DeviceMemory,
 }
 
 struct GiResources {
@@ -3916,6 +3918,13 @@ unsafe fn create_gi_resources(
                 | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
+        let (peak_buffer, peak_memory) = core.create_buffer(
+            4,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
         core.one_time(|device, cb| {
             for buffer in records_buffers {
                 device.cmd_fill_buffer(cb, buffer, 0, SURFEL_RADIANCE_BYTES, 0);
@@ -3923,6 +3932,7 @@ unsafe fn create_gi_resources(
             for buffer in grid_buffers {
                 device.cmd_fill_buffer(cb, buffer, 0, SURFEL_GRID_BYTES, 0);
             }
+            device.cmd_fill_buffer(cb, peak_buffer, 0, 4, 0);
             barrier_memory(
                 device,
                 cb,
@@ -3939,6 +3949,8 @@ unsafe fn create_gi_resources(
             grid_memories,
             compact_buffer,
             compact_memory,
+            peak_buffer,
+            peak_memory,
         })
     } else {
         None
@@ -4311,6 +4323,10 @@ unsafe fn create_gi_resources(
                 Some(field) => field.compact_buffer,
                 None => scene.chunk_buffer,
             };
+            let peak_buffer = match &surfel_field {
+                Some(field) => field.peak_buffer,
+                None => scene.chunk_buffer,
+            };
             for (binding, buffer) in [
                 (42, records_front),
                 (43, records_back),
@@ -4333,6 +4349,15 @@ unsafe fn create_gi_resources(
                 46,
                 vk::DescriptorType::STORAGE_BUFFER,
                 compact_buffer,
+                0,
+                vk::WHOLE_SIZE,
+            );
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                47,
+                vk::DescriptorType::STORAGE_BUFFER,
+                peak_buffer,
                 0,
                 vk::WHOLE_SIZE,
             );
@@ -5399,6 +5424,7 @@ unsafe fn create_compute_set_layout(
     bindings.push(binding(44, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(45, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(46, vk::DescriptorType::STORAGE_BUFFER, compute));
+    bindings.push(binding(47, vk::DescriptorType::STORAGE_BUFFER, compute));
     create_set_layout(device, &bindings)
 }
 
@@ -6635,10 +6661,12 @@ impl Renderer {
         self.gi.progress_in_flight
     }
 
-    /// Diagnostic `(allocated, live)` radiance surfel counts. This blocks
-    /// until the eight-byte readback completes and is intended for end-of-run
-    /// reporting.
-    pub unsafe fn surfel_counts(&self) -> Result<Option<(u32, u32)>, String> {
+    /// Diagnostic `(allocated, live, peak_allocated)` radiance surfel counts.
+    /// `allocated` is the current packed cursor, which tail compaction moves
+    /// backward; `peak_allocated` records the highest cursor reached before a
+    /// compaction reset. This blocks until the readback completes and is
+    /// intended for end-of-run reporting.
+    pub unsafe fn surfel_counts(&self) -> Result<Option<(u32, u32, u32)>, String> {
         let Some(field) = &self.gi.surfel_field else {
             return Ok(None);
         };
@@ -6647,17 +6675,24 @@ impl Renderer {
             "wait for surfel count readback"
         );
         let (staging, staging_memory) = self.core.create_buffer(
-            8,
+            12,
             vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
-        let copy = vk::BufferCopy::default().size(8);
+        let header_copy = vk::BufferCopy::default().size(8);
+        let peak_copy = vk::BufferCopy::default().dst_offset(8).size(4);
         let copy_result = self.core.one_time(|device, cb| {
             device.cmd_copy_buffer(
                 cb,
                 field.grid_buffers[self.gi_front],
                 staging,
-                &[copy],
+                &[header_copy],
+            );
+            device.cmd_copy_buffer(
+                cb,
+                field.peak_buffer,
+                staging,
+                &[peak_copy],
             );
             barrier_memory(
                 device,
@@ -6672,13 +6707,14 @@ impl Renderer {
             let ptr = vk_try!(
                 self.core
                     .device
-                    .map_memory(staging_memory, 0, 8, vk::MemoryMapFlags::empty(),),
+                    .map_memory(staging_memory, 0, 12, vk::MemoryMapFlags::empty(),),
                 "map surfel counts"
             ) as *const u32;
             let allocated = std::ptr::read_volatile(ptr);
             let live = std::ptr::read_volatile(ptr.add(1));
+            let peak_allocated = std::ptr::read_volatile(ptr.add(2));
             self.core.device.unmap_memory(staging_memory);
-            Ok(Some((allocated, live)))
+            Ok(Some((allocated, live, peak_allocated)))
         } else {
             copy_result.map(|_| None)
         };
@@ -7546,6 +7582,7 @@ impl Renderer {
                 for buffer in field.grid_buffers {
                     dev.cmd_fill_buffer(cb, buffer, 0, SURFEL_GRID_BYTES, 0);
                 }
+                dev.cmd_fill_buffer(cb, field.peak_buffer, 0, 4, 0);
             }
             barrier_memory(
                 dev,
@@ -9448,6 +9485,7 @@ impl Drop for Renderer {
                     destroy_buffer(dev, field.grid_buffers[side], field.grid_memories[side]);
                 }
                 destroy_buffer(dev, field.compact_buffer, field.compact_memory);
+                destroy_buffer(dev, field.peak_buffer, field.peak_memory);
             }
             dev.destroy_pipeline(self.impostor.impostor_pipeline, None);
             dev.destroy_pipeline(self.impostor.compress_pipeline, None);

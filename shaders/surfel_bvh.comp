@@ -13,6 +13,10 @@ layout(std430, set = 0, binding = 46) buffer RadianceSurfelCompact {
     RadianceSurfel radiance_surfels[];
 } u_surfel_compact;
 
+layout(std430, set = 0, binding = 47) buffer RadianceSurfelPeak {
+    uint peak_allocated;
+} u_surfel_peak;
+
 layout(push_constant) uniform Push {
     ivec4 range;
     uint frame;
@@ -769,6 +773,7 @@ void main() {
 
     if (phase == 29u) {
         if (gid == 0u) {
+            atomicMax(u_surfel_peak.peak_allocated, activeCount);
             uint total = u_surfel_grid.radiance_surfel_grid[
                 compactBase + capacity + compactBlocks
             ];
