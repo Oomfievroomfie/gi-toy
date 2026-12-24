@@ -1780,9 +1780,39 @@ bool raycastWorldFrontfaceFast(vec3 origin, vec3 dir, float maxDist, out Hit hit
     return true;
 }
 
+bool raycastWorldFrontfaceTrackedFast(
+    vec3 origin,
+    vec3 dir,
+    float maxDist,
+    out Hit hit,
+    out bool crossedBackface
+) {
+    bool hitSurface = raycastWorldFrontfaceFast(origin, dir, maxDist, hit);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(
+        q,
+        u_ray_accel,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsCullFrontFacingTrianglesEXT,
+        0xff,
+        origin,
+        0.0,
+        dir,
+        maxDist
+    );
+    while (rayQueryProceedEXT(q)) {}
+    bool hitBackface = rayQueryGetIntersectionTypeEXT(q, true)
+        == gl_RayQueryCommittedIntersectionTriangleEXT;
+    float backfaceT = hitBackface
+        ? rayQueryGetIntersectionTEXT(q, true)
+        : 1e30;
+    crossedBackface = backfaceT > 1e-5 && (
+        hitSurface ? backfaceT < hit.t : backfaceT < maxDist
+    );
+    return hitSurface;
+}
+
 bool raycastWorldFrontface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
-    bool ignored;
-    return raycastWorldFrontfaceTracked(origin, dir, maxDist, hit, ignored);
+    return raycastWorldFrontfaceFast(origin, dir, maxDist, hit);
 }
 
 bool raycastWorldFrontfaceOccluded(vec3 origin, vec3 dir, float maxDist) {

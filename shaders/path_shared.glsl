@@ -170,7 +170,7 @@ vec3 pathSampleTracked(
         if (b == 0) {
             // The first ray is from the surfel itself. Record whether it had
             // to pass through backfaces before reaching its accepted hit/sky.
-            hitSurface = raycastWorldFrontfaceTracked(
+            hitSurface = raycastWorldFrontfaceTrackedFast(
                 origin, direction, PATH_MAX_DIST, hit, firstStepCrossedBackface
             );
         } else {
