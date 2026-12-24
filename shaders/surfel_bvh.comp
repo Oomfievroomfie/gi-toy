@@ -103,6 +103,34 @@ uint scanBlockTotals(uint base, uint blocks) {
     return scanValues[255];
 }
 
+uint scanCompactBlockTotals(uint base, uint blocks) {
+    uint localIndex = gl_LocalInvocationID.x;
+    uint perThread = (blocks + 255u) / 256u;
+    uint begin = localIndex * perThread;
+    uint end = min(begin + perThread, blocks);
+    uint sum = 0u;
+    for (uint i = begin; i < end; i++) {
+        sum += u_compact_scratch.words[base + i];
+    }
+    scanValues[localIndex] = sum;
+    barrier();
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        uint add = localIndex >= offset
+            ? scanValues[localIndex - offset]
+            : 0u;
+        barrier();
+        scanValues[localIndex] += add;
+        barrier();
+    }
+    uint running = scanValues[localIndex] - sum;
+    for (uint i = begin; i < end; i++) {
+        uint value = u_compact_scratch.words[base + i];
+        u_compact_scratch.words[base + i] = running;
+        running += value;
+    }
+    return scanValues[255];
+}
+
 void main() {
     uint phase = uint(pc.range.x);
     uint capacity = BVH_CAPACITY;
@@ -753,13 +781,8 @@ void main() {
     }
 
     if (phase == 27u) {
+        uint total = scanCompactBlockTotals(capacity, compactBlocks);
         if (globalIndex == 0u) {
-            uint total = 0u;
-            for (uint b = 0u; b < compactBlocks; b++) {
-                uint value = u_compact_scratch.words[capacity + b];
-                u_compact_scratch.words[capacity + b] = total;
-                total += value;
-            }
             u_compact_scratch.words[capacity + compactBlocks] = total;
         }
         return;
