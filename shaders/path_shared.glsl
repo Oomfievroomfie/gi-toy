@@ -10,7 +10,7 @@ const float PATH_SHADOW_DIST = 300.0;
 // rather than bouncing around the inside of the solid and staying black.
 bool pathTraceSurface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
 #ifdef PATH_CULL_BACKFACES
-    return raycastWorldFrontface(origin, dir, maxDist, hit);
+    return raycastWorldFrontfaceFast(origin, dir, maxDist, hit);
 #else
     return raycastWorld(origin, dir, maxDist, hit);
 #endif
@@ -107,10 +107,19 @@ vec3 pathDirectSun(vec3 position, vec3 normal, bool backface) {
     if (ndl <= 0.0) {
         return vec3(0.0);
     }
-    Hit shadowHit;
     // Keep this in line with the bounce-ray bias. The 0.6 bias used by probe
     // updates (to clear impostor-cell boundaries) moves the shadow origin past
     // door and wall corners, leaking sunlit GI into the adjacent room.
+#ifdef PATH_CULL_BACKFACES
+    if (raycastWorldFrontfaceOccluded(
+        position + normal * 0.05,
+        sunDir,
+        PATH_SHADOW_DIST
+    )) {
+        return vec3(0.0);
+    }
+#else
+    Hit shadowHit;
     if (pathTraceSurface(
         position + normal * 0.05,
         sunDir,
@@ -119,6 +128,7 @@ vec3 pathDirectSun(vec3 position, vec3 normal, bool backface) {
     )) {
         return vec3(0.0);
     }
+#endif
     return u.sun_color.rgb * ndl;
 }
 

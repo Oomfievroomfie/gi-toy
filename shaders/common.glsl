@@ -1723,9 +1723,85 @@ bool raycastWorldFrontfaceTracked(
     return true;
 }
 
+// Nearest front-facing hit without candidate reporting. The acceleration
+// structure can commit the hit during traversal instead of returning every
+// back-facing triangle to the shader and confirming candidates by hand.
+bool raycastWorldFrontfaceFast(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
+    hit.pos = origin;
+    hit.normal = vec3(0.0, 1.0, 0.0);
+    hit.albedo = vec3(0.0);
+    hit.t = 0.0;
+    hit.backface = false;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(
+        q,
+        u_ray_accel,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+        0xff,
+        origin,
+        0.0,
+        dir,
+        maxDist
+    );
+    while (rayQueryProceedEXT(q)) {}
+    if (rayQueryGetIntersectionTypeEXT(q, true)
+        != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return false;
+    }
+    float t = rayQueryGetIntersectionTEXT(q, true);
+    int prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    float w0 = 1.0 - bary.x - bary.y;
+    int v0 = prim * 3;
+    int v1 = v0 + 1;
+    int v2 = v0 + 2;
+    hit.pos = origin + dir * t;
+    hit.normal = normalize(
+        rayVertexNormal(v0) * w0
+        + rayVertexNormal(v1) * bary.x
+        + rayVertexNormal(v2) * bary.y
+    );
+    int u0 = v0 * 9 + 6;
+    int u1 = v1 * 9 + 6;
+    int u2 = v2 * 9 + 6;
+    vec2 uv = vec2(
+        u_ray_vertices.ray_vertex_floats[u0] * w0
+            + u_ray_vertices.ray_vertex_floats[u1] * bary.x
+            + u_ray_vertices.ray_vertex_floats[u2] * bary.y,
+        u_ray_vertices.ray_vertex_floats[u0 + 1] * w0
+            + u_ray_vertices.ray_vertex_floats[u1 + 1] * bary.x
+            + u_ray_vertices.ray_vertex_floats[u2 + 1] * bary.y
+    );
+    float layer = u_ray_vertices.ray_vertex_floats[v0 * 9 + 8] * w0
+        + u_ray_vertices.ray_vertex_floats[v1 * 9 + 8] * bary.x
+        + u_ray_vertices.ray_vertex_floats[v2 * 9 + 8] * bary.y;
+    hit.albedo = textureLod(u_atlas, vec3(uv, layer), 0.0).rgb;
+    hit.t = t;
+    return true;
+}
+
 bool raycastWorldFrontface(vec3 origin, vec3 dir, float maxDist, out Hit hit) {
     bool ignored;
     return raycastWorldFrontfaceTracked(origin, dir, maxDist, hit, ignored);
+}
+
+bool raycastWorldFrontfaceOccluded(vec3 origin, vec3 dir, float maxDist) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(
+        q,
+        u_ray_accel,
+        gl_RayFlagsOpaqueEXT
+            | gl_RayFlagsCullBackFacingTrianglesEXT
+            | gl_RayFlagsTerminateOnFirstHitEXT,
+        0xff,
+        origin,
+        0.0,
+        dir,
+        maxDist
+    );
+    while (rayQueryProceedEXT(q)) {}
+    return rayQueryGetIntersectionTypeEXT(q, true)
+        == gl_RayQueryCommittedIntersectionTriangleEXT;
 }
 
 #endif

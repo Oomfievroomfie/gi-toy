@@ -2680,7 +2680,9 @@ unsafe fn create_ray_scene_resources(
         instance_custom_index_and_mask: vk::Packed24_8::new(0, 0xff),
         instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
             0,
-            vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
+            // Keep ray-query face culling active. Queries that do not request
+            // culling still see both triangle faces.
+            0,
         ),
         acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
             device_handle: blas_address,
