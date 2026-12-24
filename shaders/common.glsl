@@ -452,7 +452,7 @@ uint giRadianceSurfelBvhNodeBase() {
     return 4u;
 }
 
-uint giRadianceSurfelBvhSortBase() {
+uint giRadianceSurfelBvhNextBase() {
     return giRadianceSurfelBvhNodeBase()
         + 2u * uint(GI_RADIANCE_SURFEL_CAPACITY) * 8u;
 }
@@ -463,8 +463,8 @@ uint giRadianceSurfelCellCount() {
 }
 
 uint giRadianceSurfelCsrCountBase() {
-    return giRadianceSurfelBvhSortBase()
-        + 2u * uint(GI_RADIANCE_SURFEL_CAPACITY);
+    return giRadianceSurfelBvhNextBase()
+        + uint(GI_RADIANCE_SURFEL_CAPACITY);
 }
 
 uint giRadianceSurfelCsrOffsetBase() {
@@ -1053,6 +1053,7 @@ bool giRadianceSurfelDominated(uint recordIndex, vec3 position, vec3 normal) {
     int stack[STACK_SIZE];
     int stackSize = 0;
     stack[stackSize++] = 1;
+    uint nextBase = giRadianceSurfelBvhNextBase();
     float density = 0.0;
     float nearest2 = 1e30;
     while (stackSize > 0) {
@@ -1076,21 +1077,26 @@ bool giRadianceSurfelDominated(uint recordIndex, vec3 position, vec3 normal) {
             }
             continue;
         }
-        if (leafIndex >= recordIndex || leafIndex >= activeCount) {
-            continue;
-        }
-        RadianceSurfel other = u_surfel_records.radiance_surfels[leafIndex];
-        if (other.position.w < 0.0) {
-            continue;
-        }
-        if (dot(normal, normalize(vec3(other.normal.xyz))) < GI_SURFEL_DEDUPE_COS) {
-            continue;
-        }
-        vec3 delta = other.position.xyz - position;
-        float distance2 = dot(delta, delta);
-        if (distance2 < GI_SURFEL_DEDUPE_MAX_RADIUS2) {
-            density += giRadianceSurfelDedupeWeight(distance2);
-            nearest2 = min(nearest2, distance2);
+        uint candidateIndex = leafIndex;
+        while (candidateIndex != 0xFFFFFFFFu) {
+            if (candidateIndex < recordIndex && candidateIndex < activeCount) {
+                RadianceSurfel other =
+                    u_surfel_records.radiance_surfels[candidateIndex];
+                if (other.position.w >= 0.0
+                    && dot(normal, normalize(vec3(other.normal.xyz)))
+                        >= GI_SURFEL_DEDUPE_COS
+                ) {
+                    vec3 delta = other.position.xyz - position;
+                    float distance2 = dot(delta, delta);
+                    if (distance2 < GI_SURFEL_DEDUPE_MAX_RADIUS2) {
+                        density += giRadianceSurfelDedupeWeight(distance2);
+                        nearest2 = min(nearest2, distance2);
+                    }
+                }
+            }
+            candidateIndex = u_surfel_grid.radiance_surfel_grid[
+                nextBase + candidateIndex
+            ];
         }
     }
     float radius = giRadianceSurfelDedupeRadius(density);

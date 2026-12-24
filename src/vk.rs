@@ -62,6 +62,7 @@ const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 20;
 const SURFEL_DISCOVERY_CHUNKS: i32 = 4;
 const SURFEL_RADIANCE_TASKS: u32 = 8;
 const SURFEL_TASKS_PER_DISCOVERY_CHUNK: u32 = 3;
+const SURFEL_BVH_BUCKET_COUNT: u32 = 64 * 32 * 32;
 const SURFEL_PVS_PHASES: [i32; 17] = [
     4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21,
 ];
@@ -74,9 +75,9 @@ const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[u32; 8]>() as u64;
 const SURFEL_RADIANCE_BYTES: u64 = SURFEL_RADIANCE_CAPACITY as u64 * SURFEL_RECORD_BYTES;
 const SURFEL_COMPACT_BLOCKS: u64 = (SURFEL_RADIANCE_CAPACITY as u64 + 255) / 256;
 const SURFEL_COMPACT_SCRATCH_BYTES: u64 =
-    (SURFEL_RADIANCE_CAPACITY as u64 + SURFEL_COMPACT_BLOCKS + 2) * 4;
+    (SURFEL_RADIANCE_CAPACITY as u64 + SURFEL_COMPACT_BLOCKS + 3) * 4;
 const SURFEL_BVH_NODE_WORDS: u64 = 2 * SURFEL_RADIANCE_CAPACITY as u64 * 8;
-const SURFEL_BVH_SORT_WORDS: u64 = SURFEL_RADIANCE_CAPACITY as u64 * 2;
+const SURFEL_BVH_NEXT_WORDS: u64 = SURFEL_RADIANCE_CAPACITY as u64;
 const SURFEL_CELL_COUNT: u64 = WX as u64 * WY as u64 * WZ as u64;
 const SURFEL_CSR_WORDS: u64 = SURFEL_CELL_COUNT * 2
     + 2 * SURFEL_RADIANCE_CAPACITY as u64
@@ -94,7 +95,7 @@ const SURFEL_PVS_SH_SLOT_WORDS: u64 = SURFEL_PVS_SH_CAPACITY;
 const SURFEL_PVS_CLASS_BOUNDARY_WORDS: u64 = SURFEL_PVS_SH_CAPACITY * 6;
 const SURFEL_GRID_BUCKETS: u64 = 4
     + SURFEL_BVH_NODE_WORDS
-    + SURFEL_BVH_SORT_WORDS
+    + SURFEL_BVH_NEXT_WORDS
     + SURFEL_CSR_WORDS
     + SURFEL_CELL_BOUND_WORDS
     + SURFEL_PVS_HASH_WORDS
@@ -106,9 +107,8 @@ const SURFEL_GRID_BUCKETS: u64 = 4
     + SURFEL_PVS_SH_SLOT_WORDS
     + SURFEL_PVS_CLASS_BOUNDARY_WORDS;
 const SURFEL_GRID_BYTES: u64 = SURFEL_GRID_BUCKETS * std::mem::size_of::<u32>() as u64;
-const SURFEL_GRID_HEADER_BYTES: u64 = 16;
 const SURFEL_GRID_CSR_START_BYTES: u64 =
-    (4 + SURFEL_BVH_NODE_WORDS + SURFEL_BVH_SORT_WORDS) * 4;
+    (4 + SURFEL_BVH_NODE_WORDS + SURFEL_BVH_NEXT_WORDS) * 4;
 const SURFEL_GRID_CSR_BYTES: u64 =
     (2 * SURFEL_CELL_COUNT + 2 * SURFEL_RADIANCE_CAPACITY as u64) * 4;
 /// Three orthogonal 12-segment rings per probe sphere, two vertices per edge.
@@ -7370,53 +7370,39 @@ impl Renderer {
                     &[compute_set],
                     &[],
                 );
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [0, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                let mut k = 2u32;
-                while k <= capacity {
-                    let mut j = k >> 1;
-                    while j > 0 {
-                        dispatch_surfel_bvh_stage(
-                            dev,
-                            cb,
-                            self.gi.pipeline_layout,
-                            [1, k as i32, j as i32, 0],
-                            gi_frame,
-                            groups,
-                        );
-                        j >>= 1;
-                    }
-                    k <<= 1;
-                }
-                dispatch_surfel_bvh_stage(
-                    dev,
-                    cb,
-                    self.gi.pipeline_layout,
-                    [2, 0, 0, 0],
-                    gi_frame,
-                    groups,
-                );
-                let mut count = capacity / 2;
-                while count >= 1 {
+                if gi_frame == 0 && task == 1 {
                     dispatch_surfel_bvh_stage(
                         dev,
                         cb,
                         self.gi.pipeline_layout,
-                        [3, count as i32, 0, 0],
+                        [36, 0, 0, 0],
                         gi_frame,
-                        count.div_ceil(256),
+                        groups,
                     );
-                    if count == 1 {
-                        break;
+                    let mut count = capacity / 2;
+                    while count >= 1 {
+                        dispatch_surfel_bvh_stage(
+                            dev,
+                            cb,
+                            self.gi.pipeline_layout,
+                            [3, count as i32, 0, 0],
+                            gi_frame,
+                            count.div_ceil(256),
+                        );
+                        if count == 1 {
+                            break;
+                        }
+                        count /= 2;
                     }
-                    count /= 2;
                 }
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [37, 0, 0, 0],
+                    gi_frame,
+                    groups,
+                );
                 dispatch_surfel_bvh_stage(
                     dev,
                     cb,
@@ -7524,7 +7510,7 @@ impl Renderer {
                     dev,
                     cb,
                     self.gi.pipeline_layout,
-                    [30, 0, 0, 0],
+                    [31, 0, 0, 0],
                     gi_frame,
                     blocks,
                 );
@@ -7532,7 +7518,15 @@ impl Renderer {
                     dev,
                     cb,
                     self.gi.pipeline_layout,
-                    [31, 0, 0, 0],
+                    [32, 0, 0, 0],
+                    gi_frame,
+                    SURFEL_BVH_BUCKET_COUNT.div_ceil(256),
+                );
+                dispatch_surfel_bvh_stage(
+                    dev,
+                    cb,
+                    self.gi.pipeline_layout,
+                    [33, 0, 0, 0],
                     gi_frame,
                     blocks,
                 );
@@ -7622,6 +7616,13 @@ impl Renderer {
                 for buffer in field.grid_buffers {
                     dev.cmd_fill_buffer(cb, buffer, 0, SURFEL_GRID_BYTES, 0);
                 }
+                dev.cmd_fill_buffer(
+                    cb,
+                    field.compact_scratch_buffer,
+                    0,
+                    SURFEL_COMPACT_SCRATCH_BYTES,
+                    0,
+                );
                 dev.cmd_fill_buffer(cb, field.peak_buffer, 0, 4, 0);
             }
             barrier_memory(
@@ -7647,7 +7648,8 @@ impl Renderer {
             // advance at the next sweep boundary without a read/write race.
             if let Some(field) = &self.gi.surfel_field {
                 let records_copy = vk::BufferCopy::default().size(SURFEL_RADIANCE_BYTES);
-                let header_copy = vk::BufferCopy::default().size(SURFEL_GRID_HEADER_BYTES);
+                let bvh_copy =
+                    vk::BufferCopy::default().size(SURFEL_GRID_CSR_START_BYTES);
                 let csr_copy = vk::BufferCopy::default()
                     .src_offset(SURFEL_GRID_CSR_START_BYTES)
                     .dst_offset(SURFEL_GRID_CSR_START_BYTES)
@@ -7662,7 +7664,7 @@ impl Renderer {
                     cb,
                     field.grid_buffers[gi_front],
                     field.grid_buffers[next_front],
-                    &[header_copy, csr_copy],
+                    &[bvh_copy, csr_copy],
                 );
                 barrier_memory(
                     dev,

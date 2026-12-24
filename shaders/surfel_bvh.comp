@@ -35,22 +35,40 @@ shared uint scanValues[256];
 
 const uint BVH_CAPACITY = uint(GI_RADIANCE_SURFEL_CAPACITY);
 const float BVH_INFINITY = 1.0e30;
+const uint BVH_BUCKET_X = 64u;
+const uint BVH_BUCKET_Y = 32u;
+const uint BVH_BUCKET_Z = 32u;
+const uint BVH_BUCKET_COUNT = BVH_BUCKET_X * BVH_BUCKET_Y * BVH_BUCKET_Z;
+const float BVH_BUCKET_MARGIN = 0.001;
 
-uint bvhPart1By2(uint value) {
-    value &= 0x3FFu;
-    value = (value | (value << 16)) & 0x030000FFu;
-    value = (value | (value << 8)) & 0x0300F00Fu;
-    value = (value | (value << 4)) & 0x030C30C3u;
-    value = (value | (value << 2)) & 0x09249249u;
-    return value;
+uint bvhBucket(vec3 point) {
+    vec3 counts = vec3(
+        float(BVH_BUCKET_X),
+        float(BVH_BUCKET_Y),
+        float(BVH_BUCKET_Z)
+    );
+    uvec3 cell = uvec3(clamp(
+        ivec3(floor(point / vec3(u.dims.xyz) * counts)),
+        ivec3(0),
+        ivec3(int(BVH_BUCKET_X) - 1, int(BVH_BUCKET_Y) - 1, int(BVH_BUCKET_Z) - 1)
+    ));
+    return cell.x + BVH_BUCKET_X * (cell.y + BVH_BUCKET_Y * cell.z);
 }
 
-uint bvhMorton(vec3 point) {
+void bvhBucketBounds(uint bucket, out vec3 minBound, out vec3 maxBound) {
+    uint x = bucket % BVH_BUCKET_X;
+    uint y = (bucket / BVH_BUCKET_X) % BVH_BUCKET_Y;
+    uint z = bucket / (BVH_BUCKET_X * BVH_BUCKET_Y);
     vec3 dims = vec3(u.dims.xyz);
-    ivec3 q = clamp(ivec3(floor(point / dims * 1024.0)), ivec3(0), ivec3(1023));
-    return bvhPart1By2(uint(q.x))
-        | (bvhPart1By2(uint(q.y)) << 1)
-        | (bvhPart1By2(uint(q.z)) << 2);
+    vec3 counts = vec3(
+        float(BVH_BUCKET_X),
+        float(BVH_BUCKET_Y),
+        float(BVH_BUCKET_Z)
+    );
+    minBound = dims * vec3(float(x), float(y), float(z)) / counts
+        - vec3(BVH_BUCKET_MARGIN);
+    maxBound = dims * vec3(float(x + 1u), float(y + 1u), float(z + 1u)) / counts
+        + vec3(BVH_BUCKET_MARGIN);
 }
 
 void main() {
@@ -60,82 +78,81 @@ void main() {
         u_surfel_grid.radiance_surfel_grid[0],
         capacity
     );
-    uint sortBase = giRadianceSurfelBvhSortBase();
+    uint nextBase = giRadianceSurfelBvhNextBase();
+    uint compactBlocks = (capacity + 255u) / 256u;
+    uint treeCountSlot = capacity + compactBlocks + 2u;
+    uint treeCount = u_compact_scratch.words[treeCountSlot];
 
-    if (phase == 0u) {
+    if (phase == 36u) {
         uint i = gl_GlobalInvocationID.x;
         if (i >= capacity) {
             return;
         }
-        uint key = 0xFFFFFFFFu;
-        uint recordIndex = 0xFFFFFFFFu;
-        if (i < activeCount) {
-            RadianceSurfel surfel = u_surfel_records.radiance_surfels[i];
-            if (surfel.position.w >= 0.0) {
-                key = bvhMorton(surfel.position.xyz);
-                recordIndex = i;
-            }
-        }
-        uint at = sortBase + i * 2u;
-        u_surfel_grid.radiance_surfel_grid[at] = key;
-        u_surfel_grid.radiance_surfel_grid[at + 1u] = recordIndex;
-        return;
-    }
-
-    if (phase == 1u) {
-        uint i = gl_GlobalInvocationID.x;
-        if (i >= capacity) {
-            return;
-        }
-        uint k = uint(pc.range.y);
-        uint j = uint(pc.range.z);
-        uint other = i ^ j;
-        if (other <= i) {
-            return;
-        }
-        uint at = sortBase + i * 2u;
-        uint otherAt = sortBase + other * 2u;
-        uint key = u_surfel_grid.radiance_surfel_grid[at];
-        uint otherKey = u_surfel_grid.radiance_surfel_grid[otherAt];
-        bool ascending = (i & k) == 0u;
-        bool swapPair = ascending ? key > otherKey : key < otherKey;
-        if (swapPair) {
-            uint recordIndex = u_surfel_grid.radiance_surfel_grid[at + 1u];
-            u_surfel_grid.radiance_surfel_grid[at] = otherKey;
-            u_surfel_grid.radiance_surfel_grid[at + 1u] =
-                u_surfel_grid.radiance_surfel_grid[otherAt + 1u];
-            u_surfel_grid.radiance_surfel_grid[otherAt] = key;
-            u_surfel_grid.radiance_surfel_grid[otherAt + 1u] = recordIndex;
+        if (i < BVH_BUCKET_COUNT) {
+            vec3 minBound;
+            vec3 maxBound;
+            bvhBucketBounds(i, minBound, maxBound);
+            giRadianceSurfelBvhStoreNode(
+                capacity + i,
+                minBound,
+                maxBound,
+                0xFFFFFFFFu
+            );
+        } else {
+            giRadianceSurfelBvhStoreNode(
+                capacity + i,
+                vec3(BVH_INFINITY),
+                vec3(-BVH_INFINITY),
+                0xFFFFFFFFu
+            );
         }
         return;
     }
 
-    if (phase == 2u) {
+    if (phase == 37u) {
         uint i = gl_GlobalInvocationID.x;
-        if (i >= capacity) {
+        uint newCount = activeCount > treeCount ? activeCount - treeCount : 0u;
+        if (i >= newCount) {
             return;
         }
-        uint recordIndex = u_surfel_grid.radiance_surfel_grid[
-            sortBase + i * 2u + 1u
-        ];
-        if (recordIndex < activeCount) {
-            RadianceSurfel surfel = u_surfel_records.radiance_surfels[recordIndex];
-            if (surfel.position.w >= 0.0) {
-                giRadianceSurfelBvhStoreNode(
-                    capacity + i,
-                    surfel.position.xyz,
-                    surfel.position.xyz,
-                    recordIndex
-                );
-                return;
-            }
-        }
-        giRadianceSurfelBvhStoreNode(
-            capacity + i,
-            vec3(BVH_INFINITY),
-            vec3(-BVH_INFINITY),
-            0xFFFFFFFFu
+        uint recordIndex = treeCount + i;
+        RadianceSurfel surfel = u_surfel_records.radiance_surfels[recordIndex];
+        uint bucket = bvhBucket(surfel.position.xyz);
+        uint headWord = giRadianceSurfelBvhNodeBase()
+            + (capacity + bucket) * 8u + 3u;
+        uint oldHead = atomicExchange(
+            u_surfel_grid.radiance_surfel_grid[headWord],
+            recordIndex
         );
+        u_surfel_grid.radiance_surfel_grid[nextBase + recordIndex] = oldHead;
+        return;
+    }
+
+    if (phase == 32u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= BVH_BUCKET_COUNT) {
+            return;
+        }
+        u_surfel_grid.radiance_surfel_grid[
+            giRadianceSurfelBvhNodeBase() + (capacity + i) * 8u + 3u
+        ] = 0xFFFFFFFFu;
+        return;
+    }
+
+    if (phase == 33u) {
+        uint recordIndex = gl_GlobalInvocationID.x;
+        if (recordIndex >= activeCount) {
+            return;
+        }
+        RadianceSurfel surfel = u_surfel_records.radiance_surfels[recordIndex];
+        uint bucket = bvhBucket(surfel.position.xyz);
+        uint headWord = giRadianceSurfelBvhNodeBase()
+            + (capacity + bucket) * 8u + 3u;
+        uint oldHead = atomicExchange(
+            u_surfel_grid.radiance_surfel_grid[headWord],
+            recordIndex
+        );
+        u_surfel_grid.radiance_surfel_grid[nextBase + recordIndex] = oldHead;
         return;
     }
 
@@ -186,14 +203,8 @@ void main() {
     }
 
     if (phase == 5u) {
-        // Count live, spatially sorted surfels per one-unit cell.
-        uint i = gl_GlobalInvocationID.x;
-        if (i >= capacity) {
-            return;
-        }
-        uint recordIndex = u_surfel_grid.radiance_surfel_grid[
-            sortBase + i * 2u + 1u
-        ];
+        // Count live surfels per one-unit cell.
+        uint recordIndex = gl_GlobalInvocationID.x;
         if (recordIndex >= activeCount) {
             return;
         }
@@ -266,13 +277,7 @@ void main() {
     if (phase == 9u) {
         // Scatter one packed entry per live surfel into the contiguous per-cell
         // list. The offset becomes the cell's end pointer; counts keep its size.
-        uint i = gl_GlobalInvocationID.x;
-        if (i >= capacity) {
-            return;
-        }
-        uint recordIndex = u_surfel_grid.radiance_surfel_grid[
-            sortBase + i * 2u + 1u
-        ];
+        uint recordIndex = gl_GlobalInvocationID.x;
         if (recordIndex >= activeCount) {
             return;
         }
@@ -695,9 +700,9 @@ void main() {
         }
     }
 
-    uint compactBlocks = (capacity + 255u) / 256u;
     uint startIndex = u_surfel_grid.radiance_surfel_grid[2];
     uint compactCount = activeCount > startIndex ? activeCount - startIndex : 0u;
+
     if (phase == 25u) {
         uint i = globalIndex;
         if (i >= capacity) {
@@ -770,23 +775,7 @@ void main() {
             uint total = u_compact_scratch.words[capacity + compactBlocks];
             uint newAllocated = startIndex + total;
             u_surfel_grid.radiance_surfel_grid[0] = newAllocated;
-        }
-        return;
-    }
-
-    if (phase == 30u) {
-        uint i = globalIndex;
-        if (i >= capacity) {
-            return;
-        }
-        uint oldActive = u_compact_scratch.words[capacity + compactBlocks + 1u];
-        uint oldIndex = u_surfel_grid.radiance_surfel_grid[sortBase + i * 2u + 1u];
-        if (oldIndex != 0xFFFFFFFFu && oldIndex >= startIndex && oldIndex < oldActive) {
-            uint newIndex = u_compact_scratch.words[oldIndex - startIndex];
-            u_surfel_grid.radiance_surfel_grid[sortBase + i * 2u + 1u] = newIndex;
-            u_surfel_grid.radiance_surfel_grid[
-                giRadianceSurfelBvhNodeBase() + (capacity + i) * 8u + 3u
-            ] = newIndex;
+            u_compact_scratch.words[treeCountSlot] = newAllocated;
         }
         return;
     }
