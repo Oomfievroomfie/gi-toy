@@ -17,6 +17,10 @@ layout(std430, set = 0, binding = 47) buffer RadianceSurfelPeak {
     uint peak_allocated;
 } u_surfel_peak;
 
+layout(std430, set = 0, binding = 48) buffer RadianceSurfelCompactScratch {
+    uint words[];
+} u_compact_scratch;
+
 layout(push_constant) uniform Push {
     ivec4 range;
     uint frame;
@@ -691,7 +695,6 @@ void main() {
         }
     }
 
-    uint compactBase = giRadianceSurfelCsrCountBase();
     uint compactBlocks = (capacity + 255u) / 256u;
     uint startId = u_surfel_grid.radiance_surfel_grid[2];
     uint compactCount = activeCount > startId ? activeCount - startId : 0u;
@@ -705,18 +708,16 @@ void main() {
             RadianceSurfel surfel = u_surfel_records.radiance_surfels[startId + i];
             alive = surfel.position.w >= 0.0 ? 1u : 0u;
         }
-        u_surfel_grid.radiance_surfel_grid[compactBase + i] = alive;
+        u_compact_scratch.words[i] = alive;
         if (i == 0u) {
-            u_surfel_grid.radiance_surfel_grid[
-                compactBase + capacity + compactBlocks + 1u
-            ] = activeCount;
+            u_compact_scratch.words[capacity + compactBlocks + 1u] = activeCount;
         }
         return;
     }
 
     if (phase == 26u) {
         uint i = workgroupId * 256u + lid;
-        uint value = u_surfel_grid.radiance_surfel_grid[compactBase + i];
+        uint value = u_compact_scratch.words[i];
         scanValues[lid] = value;
         barrier();
         for (uint offset = 1u; offset < 256u; offset <<= 1u) {
@@ -725,11 +726,9 @@ void main() {
             scanValues[lid] += add;
             barrier();
         }
-        u_surfel_grid.radiance_surfel_grid[compactBase + i] = scanValues[lid] - value;
+        u_compact_scratch.words[i] = scanValues[lid] - value;
         if (lid == 255u) {
-            u_surfel_grid.radiance_surfel_grid[
-                compactBase + capacity + workgroupId
-            ] = scanValues[255];
+            u_compact_scratch.words[capacity + workgroupId] = scanValues[255];
         }
         return;
     }
@@ -738,17 +737,11 @@ void main() {
         if (gid == 0u) {
             uint total = 0u;
             for (uint b = 0u; b < compactBlocks; b++) {
-                uint value = u_surfel_grid.radiance_surfel_grid[
-                    compactBase + capacity + b
-                ];
-                u_surfel_grid.radiance_surfel_grid[
-                    compactBase + capacity + b
-                ] = total;
+                uint value = u_compact_scratch.words[capacity + b];
+                u_compact_scratch.words[capacity + b] = total;
                 total += value;
             }
-            u_surfel_grid.radiance_surfel_grid[
-                compactBase + capacity + compactBlocks
-            ] = total;
+            u_compact_scratch.words[capacity + compactBlocks] = total;
         }
         return;
     }
@@ -760,13 +753,13 @@ void main() {
         }
         RadianceSurfel surfel = u_surfel_records.radiance_surfels[startId + i];
         if (surfel.position.w < 0.0) {
-            u_surfel_grid.radiance_surfel_grid[compactBase + i] = 0xFFFFFFFFu;
+            u_compact_scratch.words[i] = 0xFFFFFFFFu;
             return;
         }
-        uint newId = startId + u_surfel_grid.radiance_surfel_grid[
-            compactBase + capacity + (i >> 8u)
-        ] + u_surfel_grid.radiance_surfel_grid[compactBase + i];
-        u_surfel_grid.radiance_surfel_grid[compactBase + i] = newId;
+        uint newId = startId
+            + u_compact_scratch.words[capacity + (i >> 8u)]
+            + u_compact_scratch.words[i];
+        u_compact_scratch.words[i] = newId;
         u_surfel_compact.radiance_surfels[newId] = surfel;
         return;
     }
@@ -774,9 +767,7 @@ void main() {
     if (phase == 29u) {
         if (gid == 0u) {
             atomicMax(u_surfel_peak.peak_allocated, activeCount);
-            uint total = u_surfel_grid.radiance_surfel_grid[
-                compactBase + capacity + compactBlocks
-            ];
+            uint total = u_compact_scratch.words[capacity + compactBlocks];
             uint newAllocated = startId + total;
             u_surfel_grid.radiance_surfel_grid[0] = newAllocated;
         }
@@ -788,14 +779,10 @@ void main() {
         if (i >= capacity) {
             return;
         }
-        uint oldActive = u_surfel_grid.radiance_surfel_grid[
-            compactBase + capacity + compactBlocks + 1u
-        ];
+        uint oldActive = u_compact_scratch.words[capacity + compactBlocks + 1u];
         uint oldId = u_surfel_grid.radiance_surfel_grid[sortBase + i * 2u + 1u];
         if (oldId != 0xFFFFFFFFu && oldId >= startId && oldId < oldActive) {
-            uint newId = u_surfel_grid.radiance_surfel_grid[
-                compactBase + (oldId - startId)
-            ];
+            uint newId = u_compact_scratch.words[oldId - startId];
             u_surfel_grid.radiance_surfel_grid[sortBase + i * 2u + 1u] = newId;
             u_surfel_grid.radiance_surfel_grid[
                 giRadianceSurfelBvhNodeBase() + (capacity + i) * 8u + 3u
@@ -805,9 +792,7 @@ void main() {
     }
 
     if (phase == 31u) {
-        uint total = u_surfel_grid.radiance_surfel_grid[
-            compactBase + capacity + compactBlocks
-        ];
+        uint total = u_compact_scratch.words[capacity + compactBlocks];
         if (gid < total) {
             u_surfel_records.radiance_surfels[startId + gid] =
                 u_surfel_compact.radiance_surfels[startId + gid];

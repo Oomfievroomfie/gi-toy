@@ -61,17 +61,20 @@ const GI_VIS_H: i32 = 8;
 const SURFEL_RADIANCE_CAPACITY: u32 = 1 << 20;
 const SURFEL_DISCOVERY_CHUNKS: i32 = 4;
 const SURFEL_RADIANCE_TASKS: u32 = 8;
+const SURFEL_TASKS_PER_DISCOVERY_CHUNK: u32 = 3;
 const SURFEL_PVS_PHASES: [i32; 17] = [
     4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21,
 ];
-const SURFEL_TASK_DEDUPE: u32 = SURFEL_DISCOVERY_CHUNKS as u32;
-const SURFEL_TASK_RADIANCE_BASE: u32 = SURFEL_TASK_DEDUPE + 1;
-const SURFEL_TASK_COMPACT: u32 = SURFEL_TASK_RADIANCE_BASE + SURFEL_RADIANCE_TASKS;
-const SURFEL_TASK_PVS_BASE: u32 = SURFEL_TASK_COMPACT + 1;
+const SURFEL_TASK_RADIANCE_BASE: u32 =
+    SURFEL_DISCOVERY_CHUNKS as u32 * SURFEL_TASKS_PER_DISCOVERY_CHUNK;
+const SURFEL_TASK_PVS_BASE: u32 = SURFEL_TASK_RADIANCE_BASE + SURFEL_RADIANCE_TASKS;
 const SURFEL_TASK_COUNT: u32 = SURFEL_TASK_PVS_BASE + SURFEL_PVS_PHASES.len() as u32;
 const SURFEL_TASK_IDLE: u32 = u32::MAX;
 const SURFEL_RECORD_BYTES: u64 = std::mem::size_of::<[u32; 8]>() as u64;
 const SURFEL_RADIANCE_BYTES: u64 = SURFEL_RADIANCE_CAPACITY as u64 * SURFEL_RECORD_BYTES;
+const SURFEL_COMPACT_BLOCKS: u64 = (SURFEL_RADIANCE_CAPACITY as u64 + 255) / 256;
+const SURFEL_COMPACT_SCRATCH_BYTES: u64 =
+    (SURFEL_RADIANCE_CAPACITY as u64 + SURFEL_COMPACT_BLOCKS + 2) * 4;
 const SURFEL_BVH_NODE_WORDS: u64 = 2 * SURFEL_RADIANCE_CAPACITY as u64 * 8;
 const SURFEL_BVH_SORT_WORDS: u64 = SURFEL_RADIANCE_CAPACITY as u64 * 2;
 const SURFEL_CELL_COUNT: u64 = WX as u64 * WY as u64 * WZ as u64;
@@ -3724,6 +3727,8 @@ struct SurfelField {
     grid_memories: [vk::DeviceMemory; 2],
     compact_buffer: vk::Buffer,
     compact_memory: vk::DeviceMemory,
+    compact_scratch_buffer: vk::Buffer,
+    compact_scratch_memory: vk::DeviceMemory,
     peak_buffer: vk::Buffer,
     peak_memory: vk::DeviceMemory,
 }
@@ -3918,6 +3923,11 @@ unsafe fn create_gi_resources(
                 | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
+        let (compact_scratch_buffer, compact_scratch_memory) = core.create_buffer(
+            SURFEL_COMPACT_SCRATCH_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
         let (peak_buffer, peak_memory) = core.create_buffer(
             4,
             vk::BufferUsageFlags::STORAGE_BUFFER
@@ -3932,6 +3942,13 @@ unsafe fn create_gi_resources(
             for buffer in grid_buffers {
                 device.cmd_fill_buffer(cb, buffer, 0, SURFEL_GRID_BYTES, 0);
             }
+            device.cmd_fill_buffer(
+                cb,
+                compact_scratch_buffer,
+                0,
+                SURFEL_COMPACT_SCRATCH_BYTES,
+                0,
+            );
             device.cmd_fill_buffer(cb, peak_buffer, 0, 4, 0);
             barrier_memory(
                 device,
@@ -3949,6 +3966,8 @@ unsafe fn create_gi_resources(
             grid_memories,
             compact_buffer,
             compact_memory,
+            compact_scratch_buffer,
+            compact_scratch_memory,
             peak_buffer,
             peak_memory,
         })
@@ -4327,6 +4346,10 @@ unsafe fn create_gi_resources(
                 Some(field) => field.peak_buffer,
                 None => scene.chunk_buffer,
             };
+            let compact_scratch_buffer = match &surfel_field {
+                Some(field) => field.compact_scratch_buffer,
+                None => scene.chunk_buffer,
+            };
             for (binding, buffer) in [
                 (42, records_front),
                 (43, records_back),
@@ -4358,6 +4381,15 @@ unsafe fn create_gi_resources(
                 47,
                 vk::DescriptorType::STORAGE_BUFFER,
                 peak_buffer,
+                0,
+                vk::WHOLE_SIZE,
+            );
+            write_buffer_descriptor(
+                &core.device,
+                set,
+                48,
+                vk::DescriptorType::STORAGE_BUFFER,
+                compact_scratch_buffer,
                 0,
                 vk::WHOLE_SIZE,
             );
@@ -5425,6 +5457,7 @@ unsafe fn create_compute_set_layout(
     bindings.push(binding(45, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(46, vk::DescriptorType::STORAGE_BUFFER, compute));
     bindings.push(binding(47, vk::DescriptorType::STORAGE_BUFFER, compute));
+    bindings.push(binding(48, vk::DescriptorType::STORAGE_BUFFER, compute));
     create_set_layout(device, &bindings)
 }
 
@@ -7278,7 +7311,10 @@ impl Renderer {
                 );
             }
         }
-        if task < SURFEL_DISCOVERY_CHUNKS as u32 {
+        if task < SURFEL_TASK_RADIANCE_BASE
+            && task % SURFEL_TASKS_PER_DISCOVERY_CHUNK == 0
+        {
+            let chunk = task / SURFEL_TASKS_PER_DISCOVERY_CHUNK;
             if let Some(pipeline) = self.gi.surfel_discovery_pipeline {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                 dev.cmd_bind_descriptor_sets(
@@ -7290,7 +7326,7 @@ impl Renderer {
                     &[],
                 );
                 let push = GiPush {
-                    range: [task as i32, GI_WZ, 0, 0],
+                    range: [chunk as i32, GI_WZ, 0, 0],
                     frame: gi_frame,
                     vis_bins: GI_VIS_W * GI_VIS_H,
                     pad: [0; 2],
@@ -7321,7 +7357,9 @@ impl Renderer {
         }
         let capacity = SURFEL_RADIANCE_CAPACITY;
         let groups = capacity.div_ceil(256);
-        if task == SURFEL_TASK_DEDUPE {
+        if task < SURFEL_TASK_RADIANCE_BASE
+            && task % SURFEL_TASKS_PER_DISCOVERY_CHUNK == 1
+        {
             if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                 dev.cmd_bind_descriptor_sets(
@@ -7390,7 +7428,7 @@ impl Renderer {
             }
             return;
         }
-        if task >= SURFEL_TASK_RADIANCE_BASE && task < SURFEL_TASK_COMPACT {
+        if task >= SURFEL_TASK_RADIANCE_BASE && task < SURFEL_TASK_PVS_BASE {
             let chunk = task - SURFEL_TASK_RADIANCE_BASE;
             let count = capacity / SURFEL_RADIANCE_TASKS;
             if let Some(pipeline) = self.gi.surfel_radiance_pipeline {
@@ -7428,7 +7466,9 @@ impl Renderer {
             }
             return;
         }
-        if task == SURFEL_TASK_COMPACT {
+        if task < SURFEL_TASK_RADIANCE_BASE
+            && task % SURFEL_TASKS_PER_DISCOVERY_CHUNK == 2
+        {
             if let Some(pipeline) = self.gi.surfel_bvh_pipeline {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                 dev.cmd_bind_descriptor_sets(
@@ -9485,6 +9525,11 @@ impl Drop for Renderer {
                     destroy_buffer(dev, field.grid_buffers[side], field.grid_memories[side]);
                 }
                 destroy_buffer(dev, field.compact_buffer, field.compact_memory);
+                destroy_buffer(
+                    dev,
+                    field.compact_scratch_buffer,
+                    field.compact_scratch_memory,
+                );
                 destroy_buffer(dev, field.peak_buffer, field.peak_memory);
             }
             dev.destroy_pipeline(self.impostor.impostor_pipeline, None);
